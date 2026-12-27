@@ -26,6 +26,8 @@ Scope of this session: the foundation for the North Star — NL intake → polic
 - **Local LLM planner:** `qwen3:14b` via `agentd runner` → valid plan in 16 s, routed by capability (learning → duet, parked manual).
 - **Orca Sentinel scheduled pull:** see §1. Task `tsk_7ab8ef53…` was created through the owner API at 12:17:20Z; no human acted after that. The cron run started 12:20:00Z, the precheck exited 0, the bot claimed the task as `agent:sentinel` and posted `started`, and the task `succeeded` at 12:20:59Z with `ACK <task id>`, the UTC time and the current branch. **Caveat:** the task was created via the API, not by tapping the dashboard; both go to the same endpoint.
 
+- **Idle cost check (12:30Z tick):** all 5 Orca automations recorded `skipped_precheck`, so no model ran with an empty mailbox. Their prechecks still reached the ledger: `agent:<id>` last_seen was refreshed within 20 s. This proves the scheduling path and liveness for Atlas/Forge/Newton/Scout, but not task execution.
+
 The 5 acceptance requests were run on synthetic data only. Only Sentinel can execute automatically today, so the end-to-end real execution of the multi-agent packs is **not verified**.
 
 ## 3. Regression
@@ -48,6 +50,7 @@ The old report said "Rust 17/17". That was a reporting error; the real baseline 
 | Duplicate execution / replay | Lease + attempt + fencing (unchanged); `event_id` dedupe; `claim_task` is the only way in. Routine fire has no idempotency key, so the lease is the fence |
 | Runaway agent quota or lockout of the owner | Agent bucket 2,000/day; owner kill switch, cancel and token endpoints are exempt from caps |
 | Stuck pipelines | Failed steps block their dependents; LLM planning times out after 150 s and falls back to rules |
+| Chained injection: step N's output becomes step N+1's input for a write-capable bot (Forge) | **Open.** Only prompt rules apply today. Proposed fix: release a dependent step to a write-capable agent only after owner review of its inputs, or strip and summarise the inputs. Decision pending with the owner |
 | Bot ignores its brief | Not technically preventable by the ledger. Mitigations: approval-class work is never dispatched; the bot runs under Orca/Claude Code native permissions; the brief marks task text as data |
 | Planner SSRF | `plan.request` calls only the fixed `127.0.0.1:11434` |
 | Secrets | Tokens live only in `~/.agentd` (0600) and Worker secrets; DO stores hashes; nothing printed (gitleaks clean) |
