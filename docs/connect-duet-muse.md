@@ -71,4 +71,13 @@ pbcopy < ~/.agentd/agents/duet.token   # 클립보드로만 옮긴다. 채팅·�
 - Meta AI가 일반 사용자에게 custom MCP, connector, webhook을 제공한다는 공식 문서를 찾지 못했다.
 - Meta의 공식 MCP 문서는 Meta 자체 서버(개발자 도구, 광고)를 **바깥 클라이언트가 호출하는 쪽**만 다룬다. Meta AI가 우리 서버를 호출하는 방법은 없다.
 - 2026년 보도(비공식)에 따르면 Tasks(반복 실행) 기능이 준비 중이라는 관측이 있다. 그 기능이 외부 MCP를 호출할 수 있는지는 확인되지 않았다.
-- **권장:** muse는 `enabled:false`로 두고, 상태는 Meta가 연결 기능을 공식 발표할 때까지 UNSUPPORTED로 간주한다. Muse가 할 일은 Dot(ChatGPT)이나 Duet으로 옮겨 배정한다.
+- 상충되는 주장: Vedetta 판매 페이지는 "Muse: MCP + 5분~4시간 간격 예약 확인"을 지원한다고 적었다. 판매사 자체 주장이라 공식 근거는 아니다. 그래도 일부 지역이나 계정에는 이미 열려 있을 수 있다.
+- **오너 확인 방법 (1분)**: Meta AI 앱 → 설정에서 connector, MCP, 앱 연결 같은 메뉴를 찾는다. 같은 위치에 Tasks(반복 작업)가 있는지도 본다.
+  - 둘 다 있으면 Duet 절차 1~4를 그대로 쓴다(토큰은 `--agent muse`, 인증은 Bearer).
+  - 없으면 아래 권장안을 따른다.
+- **권장 (메뉴가 없을 때)**: muse는 `enabled:false`로 두고 UNSUPPORTED로 간주한다. Muse가 할 일은 Dot(ChatGPT)이나 Duet으로 옮긴다.
+
+### Muse를 "입구"로 쓰는 안 (Muse가 MCP 도구를 호출할 수 있을 때만)
+- 구조: Muse를 다른 봇 위에 두지 않는다. 대신 컨트롤 플레인 MCP에 `create_request` 도구를 추가해, Muse가 오너의 말을 요청으로 넣게 한다. 계획, 배정(Orca·Duet·Dot), 승인은 지금 구조가 처리한다.
+- Dot과 Duet은 외부에서 호출할 수 있는 서버가 아니다. 그래서 Muse가 이들을 직접 부르는 계층 구조는 성립하지 않는다.
+- 안전: 에이전트가 만든 요청은 출처를 `agent:<id>`로 기록하고, 오너가 확인하기 전에는 read_only·draft 단계만 자동 실행한다. 아직 구현하지 않았다.

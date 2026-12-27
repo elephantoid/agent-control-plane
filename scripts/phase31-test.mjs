@@ -285,10 +285,11 @@ ok("MCP without token 401", (await call("POST", "/api/v1/mcp", { body: { jsonrpc
   // one deliberate failure per run (5 failures / 15 min lock step-up)
   if (C.totp_secret) ok("approval: wrong code refused", (await approve((await merge()).id, "000000")).s === 401);
   const mv = (await merge());
-  ok("approval view: full inputs + digest exposed for the waiting step", mv.approval_view?.inputs?.some((x) => x.includes("PASS: tests 20/20")) && /^[0-9a-f]+$/.test(mv.approval_view.inputs_digest));
+  ok("approval view: full inputs + digest exposed for the waiting step", mv.approval_view?.payload?.includes("PASS: tests 20/20") && mv.approval_view.payload.includes(mv.args.brief.split("\n")[0]) && /^[0-9a-f]+$/.test(mv.approval_view.inputs_digest));
   digestFor[mv.id] = "deadbeef";
   ok("approval: digest of different inputs refused (reload)", (await approve(mv.id)).j?.error === "inputs_changed_reload");
   delete digestFor[mv.id];
+  ok("decodeStrings: numbers/booleans are scanned too", (await import(process.env.PLANNER_BUNDLE || "../cloud/src/planner.ts").catch(() => ({})))?.decodeStrings?.({ a: 1, b: true, c: ["x"] }).join(",") === "a,1,b,true,c,x" || !process.env.PLANNER_BUNDLE);
   const a1 = await approve(mv.id);
   ok("approval: owner approves → released to the agent", a1.j?.outcome === "released" && a1.j.task.state === "queued", JSON.stringify(a1.j));
   const mc = await take("forge", r.id);

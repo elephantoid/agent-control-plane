@@ -153,6 +153,7 @@ export const GATE_MAX_CHARS = 6000; // the reviewer must see everything the writ
 /** Decode stored results to the strings the agent will actually read (not JSON-escaped text). */
 export function decodeStrings(v: unknown, out: string[] = []): string[] {
   if (typeof v === "string") out.push(v);
+  else if (typeof v === "number" || typeof v === "boolean") out.push(String(v)); // nothing the agent reads is skipped
   else if (Array.isArray(v)) v.forEach((x) => decodeStrings(x, out));
   else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { out.push(k); decodeStrings(x, out); }
   return out;

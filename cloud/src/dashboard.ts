@@ -138,12 +138,12 @@ async function loadRequests(now){
         const ready = t.depends_on.every(x => r.tasks.find(y => y.id === x)?.state === "succeeded");
         if (!ready) { c.append(el("div","mut", "   🔐 선행 단계가 끝나면 승인할 수 있습니다 (결과를 본 뒤 승인).")); return; }
         const row = el("div","row");
-        const view = t.approval_view || { inputs: [], inputs_digest: "" };
-        const det = el("details"); det.open = true; det.append(el("summary","", "승인 대상이 받을 입력 전체 (" + view.inputs.length + "개 조각)"));
-        det.append(el("div","", "승인할 행위: " + (view.effect || t.step)));
+        const view = t.approval_view || { payload: "", inputs_digest: "" };
+        const det = el("details"); det.open = true; det.append(el("summary","", "승인하면 에이전트가 받을 내용 전체 (제목·지시·앞 단계 결과)"));
         // Make invisible/format characters visible so nothing hidden is approved unseen.
         const vis = (x) => String(x).replace(/[\\p{Cf}\\p{Default_Ignorable_Code_Point}]|(?![\\t\\n\\r])\\p{Cc}/gu, (c) => "⟦U+" + c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "⟧");
-        view.inputs.forEach(x => det.append(el("pre","", vis(x))));
+        det.append(el("div","", "승인할 행위: " + vis(view.effect || t.step)));
+        det.append(el("pre","", vis(view.payload)));
         c.append(det);
         const code = el("input"); code.placeholder = "인증 코드 6자리"; code.inputMode = "numeric"; code.maxLength = 6; code.style.width = "9em";
         const ok = el("button","", "🔐 승인: " + t.step);
