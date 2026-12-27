@@ -76,26 +76,26 @@
       "platform": "claude",
       "role": "전략·기획",
       "capabilities": [],
-      "trigger_mode": "unsupported",
-      "result_mode": "manual",
+      "trigger_mode": "candidate: Claude Code cloud scheduled task API trigger (POST /v1/claude_code/routines/{id}/fire, per-task bearer, research preview)",
+      "result_mode": "candidate: run calls the Worker (env allowlist) or a custom connector; fire returns only a session URL",
       "interactive_input": "manual_required",
       "auth_status": "unverified",
-      "last_verified": null,
+      "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "UNVERIFIED: no official wake/trigger API checked in v0.1; MCP connection alone does not guarantee wake."
+      "reason": "RESEARCHED (docs only, not tested): supported_free_candidate. Uses subscription quota (100 API fires/h/account, 30/task); zero cost only with usage credits OFF. Custom MCP connector does not wake Claude. Needs owner approval to create a scheduled task + store fire token as Worker secret. Sources: code.claude.com/docs/en/routines, platform.claude.com/docs/en/api/claude-code/routines-fire"
     },
     {
       "id": "dot",
       "platform": "chatgpt",
       "role": "접수·운영",
       "capabilities": [],
-      "trigger_mode": "unsupported",
-      "result_mode": "manual",
+      "trigger_mode": "unsupported (event tasks only from Gmail/Slack/GitHub; no generic API/webhook)",
+      "result_mode": "chat + push/email only",
       "interactive_input": "manual_required",
       "auth_status": "unverified",
-      "last_verified": null,
+      "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "UNVERIFIED: no official free execution API; paid API excluded by zero-cost rule."
+      "reason": "RESEARCHED: manual_only. Custom MCP is Business/Enterprise per Help Center and cannot wake ChatGPT; OpenAI API is metered (excluded). Gmail-triggered task workaround UNVERIFIED. Source: help.openai.com/en/articles/10291617, /12584461"
     },
     {
       "id": "muse",
@@ -106,22 +106,22 @@
       "result_mode": "manual",
       "interactive_input": "manual_required",
       "auth_status": "unverified",
-      "last_verified": null,
+      "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "UNVERIFIED: platform/interface not confirmed in v0.1."
+      "reason": "RESEARCHED: unknown. Platform must be identified by the owner; no official 'Muse' webhook/Event Hooks API found (unofficial reports of a Meta 'Muse' agent, low confidence)."
     },
     {
       "id": "gemini",
       "platform": "gemini",
       "role": "공개 리서치",
       "capabilities": [],
-      "trigger_mode": "unsupported",
-      "result_mode": "manual",
+      "trigger_mode": "unsupported for the app (scheduled actions are in-app time-based only)",
+      "result_mode": "in-app only",
       "interactive_input": "manual_required",
       "auth_status": "unverified",
-      "last_verified": null,
+      "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "UNVERIFIED: no official free wake API checked; paid API excluded."
+      "reason": "RESEARCHED: app manual_only. Custom MCP apps require US/18+/English personal accounts (likely unavailable for KR). Free API/CLI tiers are runner-local executors, not app wake, and free-tier prompts may be used for product improvement -> needs owner approval of data terms. Sources: support.google.com/gemini/answer/16316416, /17209137, aistudio.google.com/docs/billing"
     }
   ],
   "adapters": {

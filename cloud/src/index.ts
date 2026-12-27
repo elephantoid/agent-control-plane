@@ -3,6 +3,8 @@
 // task/run/approval/lease state. Worker only routes + serves the dashboard.
 import { DurableObject } from "cloudflare:workers";
 import SCHEMA from "../../migrations/0001_ledger.sql";
+import SCHEMA_V2 from "../../migrations/0002_assignee_audit.sql";
+import REGISTRY from "../../config/agents.json"; // single source of truth shared with src/ledger.rs
 import { DASHBOARD_HTML, DASHBOARD_JS } from "./dashboard";
 
 export interface Env {
@@ -35,6 +37,20 @@ const ALLOWED: Record<string, string[]> = {
   blocked: ["cancelled"],
 };
 const allowed = (f: string, t: string) => (ALLOWED[f] ?? []).includes(t);
+
+/** null = any runner; "runner:<id>" = that runner; registry agent id = runnable only if enabled. */
+function checkAssignee(a: unknown): { assignee: string | null; manual: string | null } {
+  if (a === undefined || a === null || a === "") return { assignee: null, manual: null };
+  if (typeof a !== "string") throw new HttpError(400, "assignee");
+  if (a.startsWith("runner:")) {
+    if (!/^runner:[A-Za-z0-9_-]{1,64}$/.test(a)) throw new HttpError(400, "assignee");
+    return { assignee: a, manual: null };
+  }
+  const agent = (REGISTRY as any).agents.find((x: any) => x.id === a);
+  if (!agent) throw new HttpError(400, "unknown assignee");
+  return { assignee: a, manual: agent.enabled === true ? null : `manual_required:${a}` };
+}
+const splitSql = (sql: string) => sql.split(";").map((x) => x.replace(/--.*$/gm, "").trim()).filter(Boolean);
 
 class HttpError extends Error { constructor(public status: number, msg: string) { super(msg); } }
 
@@ -108,7 +124,13 @@ export class Ledger extends DurableObject<Env> {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     ctx.blockConcurrencyWhile(async () => {
-      for (const stmt of (SCHEMA as string).split(";").map((s) => s.replace(/--.*$/gm, "").trim()).filter(Boolean)) this.sql.exec(stmt);
+      for (const stmt of splitSql(SCHEMA as string)) this.sql.exec(stmt);
+      this.sql.exec("CREATE TABLE IF NOT EXISTS schema_meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL)");
+      const ver = this.one<any>("SELECT v FROM schema_meta WHERE k='version'")?.v ?? 1;
+      if (ver < 2) ctx.storage.transactionSync(() => {
+        for (const stmt of splitSql(SCHEMA_V2 as string)) this.sql.exec(stmt);
+        this.sql.exec("INSERT OR REPLACE INTO schema_meta(k,v) VALUES('version',2)");
+      });
       this.sql.exec("CREATE TABLE IF NOT EXISTS sessions(id_hash TEXT PRIMARY KEY, csrf TEXT NOT NULL, expires_at INTEGER NOT NULL)");
       this.sql.exec("CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, n INTEGER NOT NULL)");
       this.sql.exec("CREATE TABLE IF NOT EXISTS login_fail(at INTEGER NOT NULL)");
@@ -124,12 +146,16 @@ export class Ledger extends DurableObject<Env> {
     if (!r) return null;
     return { id: r.id, title: r.title, action: r.action, args: JSON.parse(r.args_json), args_digest: r.args_digest, state: r.state,
       reason: r.reason, attempt_id: r.attempt_id, lease_runner: r.lease_runner, lease_expires_at: r.lease_expires_at,
-      version: r.version, result: r.result_json ? JSON.parse(r.result_json) : null, created_at: r.created_at, updated_at: r.updated_at };
+      version: r.version, assignee: r.assignee ?? null, result: r.result_json ? JSON.parse(r.result_json) : null, created_at: r.created_at, updated_at: r.updated_at };
   }
   peek(bucket: string): number { return this.one<any>("SELECT n FROM usage WHERE day=?", bucket)?.n ?? 0; }
   charge(bucket: string, cap: number) {
     this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", bucket);
     if ((this.one<any>("SELECT n FROM usage WHERE day=?", bucket)?.n ?? 0) > cap) throw new HttpError(429, "daily_cap");
+  }
+  audit(actor: string, action: string, taskId: string | null, detail: string, t: number) {
+    this.sql.exec("INSERT INTO audit(at,actor,action,task_id,detail) VALUES(?,?,?,?,?)", t, actor, action, taskId, detail.slice(0, 300));
+    this.sql.exec("DELETE FROM audit WHERE id <= (SELECT max(id) FROM audit) - 5000"); // bounded
   }
   get(id: string) { return this.taskOut(this.one("SELECT * FROM tasks WHERE id=?", id)); }
 
@@ -177,6 +203,8 @@ export class Ledger extends DurableObject<Env> {
     if (url.pathname !== "/api/v1/login") this.charge(verified ? day : `${day}:anon`, verified ? Number(this.env.DAILY_REQUEST_CAP ?? "20000") : 5000);
 
     if (req.method === "GET" && url.pathname === "/health") return json({ ok: true, protocol: PROTOCOL, mode: "hybrid" });
+    const declared = req.headers.get("x-acp-protocol");
+    if (declared !== null && declared !== PROTOCOL) throw new HttpError(400, "protocol_mismatch");
 
     let body: any = {};
     if (req.method === "POST") {
@@ -217,6 +245,8 @@ export class Ledger extends DurableObject<Env> {
         }
         this.sql.exec("DELETE FROM totp_used WHERE step < ?", Math.floor(t / 30) - 10);
       }
+      const method = tokenOk || typeof body.token === "string" ? "token" : "totp";
+      this.audit("anon", okLogin ? `login_ok:${method}` : `login_fail:${method}`, null, clientKey(req.headers.get("cf-connecting-ip")), t);
       if (!okLogin) {
         for (const k of [loginKeys.client, loginKeys.all]) this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", k);
         throw new HttpError(401, "unauthorized");
@@ -253,7 +283,9 @@ export class Ledger extends DurableObject<Env> {
       return json({ protocol: PROTOCOL, now: t,
         tasks: this.sql.exec("SELECT * FROM tasks ORDER BY created_at DESC, id LIMIT 100").toArray().map((r) => this.taskOut(r)),
         approvals: this.sql.exec("SELECT nonce,task_id,attempt_id,kind,action,args_digest,expires_at,status,prompt FROM approvals WHERE status='pending'").toArray(),
-        runners: this.sql.exec("SELECT id,last_seen FROM runners ORDER BY last_seen DESC").toArray() });
+        runners: this.sql.exec("SELECT id,last_seen FROM runners ORDER BY last_seen DESC").toArray(),
+        audit: this.sql.exec("SELECT at,actor,action,task_id,detail FROM audit ORDER BY id DESC LIMIT 30").toArray(),
+        agents: (REGISTRY as any).agents.map((a: any) => ({ id: a.id, platform: a.platform, role: a.role, enabled: a.enabled === true })) });
     }
     if (req.method === "POST" && url.pathname === "/api/v1/tasks") { need("owner"); return json({ task: await this.createTask(body, t) }); }
     if (req.method === "POST" && url.pathname === "/api/v1/claim") { need("runner"); return json({ task: this.claim(body, t) }); }
@@ -273,11 +305,13 @@ export class Ledger extends DurableObject<Env> {
     if (JSON.stringify(args).length > 4096) throw new HttpError(400, "args too large");
     if (typeof action !== "string" || action.length > 64 || !/^[A-Za-z0-9._]+$/.test(action)) throw new HttpError(400, "action name");
     const safe = CAPABILITIES[action];
-    const [state, reason] = safe === undefined ? ["blocked", "capability_not_registered"] : ["queued", null];
+    const { assignee, manual } = checkAssignee(b.assignee);
+    const [state, reason] = safe === undefined ? ["blocked", "capability_not_registered"] : manual ? ["blocked", manual] : ["queued", null];
     const id = rid("tsk");
     const dg = await sha256(canon({ action, args }));
-    this.sql.exec(`INSERT INTO tasks(id,title,action,args_json,args_digest,state,reason,safe,version,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,1,?,?)`, id, title, action, JSON.stringify(args), dg, state, reason, safe ? 1 : 0, t, t);
+    this.sql.exec(`INSERT INTO tasks(id,title,action,args_json,args_digest,state,reason,safe,version,created_at,updated_at,assignee)
+      VALUES(?,?,?,?,?,?,?,?,1,?,?,?)`, id, title, action, JSON.stringify(args), dg, state, reason, safe ? 1 : 0, t, t, assignee);
+    this.audit("owner", "task_created", id, `${action} state=${state} assignee=${assignee ?? "-"}`, t);
     return this.get(id);
   }
 
@@ -287,13 +321,14 @@ export class Ledger extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       this.sweep(t);
       this.sql.exec("INSERT INTO runners(id,last_seen) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen", runner, t);
-      const row = this.one<any>("SELECT id FROM tasks WHERE state='queued' ORDER BY created_at, id LIMIT 1");
+      const row = this.one<any>("SELECT id FROM tasks WHERE state='queued' AND (assignee IS NULL OR assignee = 'runner:' || ?) ORDER BY created_at, id LIMIT 1", runner);
       if (!row) return null;
       const att = rid("att"), lease = rid("lse");
       const n = this.wrote(`UPDATE tasks SET state='leased', attempt_id=?, lease_token=?, lease_runner=?, lease_expires_at=?,
         reason=NULL, version=version+1, updated_at=? WHERE id=? AND state='queued'`, att, lease, runner, t + LEASE_SECS, t, row.id);
       if (n !== 1) throw new HttpError(409, "claim race");
       const g = this.one<any>("SELECT nonce FROM approvals WHERE task_id=? AND kind='native_approval' AND status='approved' AND expires_at>=?", row.id, t);
+      this.audit("runner", "claim", row.id, runner, t);
       return { ...this.get(row.id), lease_token: lease, grant_nonce: g?.nonce ?? null };
     });
   }
@@ -354,12 +389,21 @@ export class Ledger extends DurableObject<Env> {
           kind === "deny" ? "denied" : kind === "answer" ? "answered" : "approved", answer, s("nonce"), taskId, s("attempt_id"), wantKind, s("args_digest"), r.action, t);
         if (n !== 1 || r.args_digest !== s("args_digest")) throw new HttpError(409, "approval_mismatch_or_used");
         to = kind === "deny" ? "failed" : "queued";
+      } else if (kind === "assign") {
+        const parked = r.state === "blocked" && String(this.one<any>("SELECT reason FROM tasks WHERE id=?", taskId)?.reason ?? "").startsWith("manual_required:");
+        if (r.state !== "queued" && !parked) throw new HttpError(409, `not_assignable_from ${r.state}`);
+        const { assignee, manual } = checkAssignee(d.assignee);
+        this.sql.exec("UPDATE tasks SET assignee=?, state=?, reason=?, version=version+1, updated_at=? WHERE id=?",
+          assignee, manual ? "blocked" : "queued", manual ?? "owner:assign", t, taskId);
+        this.audit("owner", "decision:assign", taskId, String(d.assignee ?? "-"), t);
+        return this.get(taskId);
       } else if (kind === "cancel") to = "cancelled";
       else if (kind === "retry") { if (!r.safe) throw new HttpError(409, "retry_not_safe"); to = "queued"; }
       else throw new HttpError(400, "kind");
       if (!allowed(r.state, to)) throw new HttpError(409, `invalid_transition ${r.state}->${to}`);
       this.sql.exec(`UPDATE tasks SET state=?, version=version+1, updated_at=?, lease_token=NULL, lease_expires_at=NULL, reason=? WHERE id=?`,
         to, t, `owner:${kind}`, taskId);
+      this.audit("owner", `decision:${kind}`, taskId, `${r.state}->${to}`, t);
       return this.get(taskId);
     });
   }

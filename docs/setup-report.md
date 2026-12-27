@@ -31,8 +31,16 @@ Live e2e 범위: echo/sysinfo/repo_status/orca.status 왕복, 허용 경로 밖(
 
 - Orca 합성 왕복(owner 승인): repo를 Orca에 등록(`orca repo add --path`), 전용 터미널 `acp: sentinel synthetic ask` 생성, Sentinel 새 chat에 질문 1회 → 답장 `ACK tsk_f55126693d05d8e57b863c88a4b36e4b` (msg_8834f844b603 → msg_5755efaec2cd, 12초). 기존 bot 설정·Home Chat 변경 없음.
 
+## 원본 지시서 잔여 항목 완료 (2026-12-27 11:45Z)
+- **배정(Step 2)**: task `assignee`(없음=아무 runner, `runner:<id>`, registry agent id). 비활성 agent 배정 시 `blocked(manual_required:<id>)`, owner `assign` 결정으로 재배정. 대시보드 배정 선택·카드별 재배정. live에서 `runner:mac-runner-1` 배정 태스크 succeeded.
+- **구조화 감사 기록**: `audit` 테이블(task_created, claim, decision:*, login_ok/fail:*), 대시보드 "감사 로그". 비밀값·요청 본문 미기록.
+- **API 버전 검사**: `x-acp-protocol` 불일치 400, runner는 시작 시 `/health` protocol 불일치면 종료(exit 3).
+- **스키마 v2 마이그레이션**: `migrations/0002_assignee_audit.sql`, `schema_meta` 버전으로 1회 적용(Rust·DO 공통). 기존 live 데이터에 적용 확인.
+- **외부 4개 agent 조사(Step 3)**: duet=무료 후보(Claude Code scheduled task API trigger, 미테스트), dot=manual_only, gemini=앱 manual_only, muse=unknown(플랫폼 식별 필요). 출처는 `config/agents.json`.
+- 테스트: cargo 14/14 + actions 3/3, contract agentd 39/39(+1 SKIP) · local DO 50/50 · **live 50/50**, e2e local DO 17/17.
+
 ## 비용
-추가 비용 0원 근거: Workers Free 무료 한도 내 저용량(프로젝트 cap 20,000 req/일), DO SQLite·workers.dev만 사용, Queue/R2/D1/유료 API 미사용, 의존성은 crates.io/npm 무료. **Cloudflare 계정 플랜은 API로 확인 못 함(UNKNOWN)** — wrangler 토큰이 암호화 저장돼 복호화하지 않음. 대시보드 Billing에서 Workers Free/결제수단 여부 확인 필요.
+추가 비용 0원 근거: Workers Free 무료 한도 내 저용량(프로젝트 cap 20,000 req/일), DO SQLite·workers.dev만 사용, Queue/R2/D1/유료 API 미사용, 의존성은 crates.io/npm 무료. **Cloudflare 플랜 VERIFIED (2026-12-27 11:47Z)**: 대시보드 Billing › Subscriptions에서 `Workers Free — Active`, `Payment method: No payment method on file` 확인(읽기 전용 열람). 카드가 없으므로 과금 경로 없음.
 
 ## 기존 환경 변경 기록
 | 항목 | 변경 |

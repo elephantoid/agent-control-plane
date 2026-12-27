@@ -12,7 +12,7 @@ USAGE:
   agentd init                         create ~/.agentd/credentials.json (0600) if absent
   agentd serve [--port 8788]          local-mode ledger API on 127.0.0.1 (test/backup mode)
   agentd runner --url URL [--once]    hybrid runner: poll URL, execute allowlisted actions
-  agentd task add --url URL ACTION TITLE [ARGS_JSON]
+  agentd task add --url URL [--assignee runner:ID|AGENT] ACTION TITLE [ARGS_JSON]
   agentd task list --url URL
 ENV: AGENTD_HOME (default ~/.agentd), AGENTD_REPOS (colon-separated read-only repo roots), RUST_LOG";
 
@@ -99,14 +99,17 @@ async fn main() {
             let c = creds();
             let raw_url = flag(&args, "--url").unwrap_or_else(|| die("--url required"));
             let url = check_url(&raw_url);
-            let pos: Vec<&String> = args.iter().skip(2).filter(|a| !a.starts_with("--") && **a != raw_url).collect();
+            let assignee = flag(&args, "--assignee");
+            let pos: Vec<&String> = args.iter().skip(2)
+                .filter(|a| !a.starts_with("--") && **a != raw_url && Some(a.as_str()) != assignee.as_deref()).collect();
             let http = reqwest::Client::new();
             let tok = c["owner_token"].as_str().unwrap_or_else(|| die("owner_token"));
             let resp = match pos.first().map(|s| s.as_str()) {
                 Some("add") => {
                     let a: Value = pos.get(3).map(|s| serde_json::from_str(s).unwrap_or_else(|_| die("ARGS_JSON"))).unwrap_or(json!({}));
                     http.post(format!("{url}/api/v1/tasks")).bearer_auth(tok)
-                        .json(&json!({"action": pos.get(1).unwrap_or_else(|| die(USAGE)), "title": pos.get(2).unwrap_or_else(|| die(USAGE)), "args": a}))
+                        .header("x-acp-protocol", ledger::PROTOCOL)
+                        .json(&json!({"action": pos.get(1).unwrap_or_else(|| die(USAGE)), "title": pos.get(2).unwrap_or_else(|| die(USAGE)), "args": a, "assignee": assignee}))
                         .send().await
                 }
                 Some("list") => http.get(format!("{url}/api/v1/tasks")).bearer_auth(tok).send().await,

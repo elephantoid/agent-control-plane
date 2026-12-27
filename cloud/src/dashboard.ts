@@ -31,10 +31,12 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:#0b0d11;
 <section class="card"><b>새 태스크</b>
 <select id="action"><option>smoke.echo</option><option>smoke.sysinfo</option><option>smoke.repo_status</option><option>orca.status</option><option>smoke.approval_demo</option></select>
 <div class="row"><input id="title" placeholder="제목" maxlength="200"></div>
+<div class="row"><select id="assignee"><option value="">배정: 자동 (아무 runner)</option></select></div>
 <div class="row"><textarea id="args" rows="2" placeholder='args JSON, 예: {"text":"hi"}'>{}</textarea></div>
 <div class="row"><button id="create">생성</button><span id="createMsg" class="mut"></span></div></section>
 <section id="approvals"></section>
 <section id="tasks"></section>
+<details class="card"><summary><b>감사 로그</b> <span class="mut">(최근 30)</span></summary><div id="audit" class="mut"></div></details>
 <p class="mut" id="updated"></p>
 </div></main><script src="/app.js"></script></body></html>`;
 
@@ -56,6 +58,13 @@ async function load(){
   const rn = $("runners"); rn.replaceChildren();
   if (!d.runners.length) rn.textContent = "등록된 runner 없음 (Mac 오프라인 시 접수만 가능)";
   d.runners.forEach(r => { const on = d.now - r.last_seen < 180; rn.append(el("div", "", (on?"🟢 ":"⚪ ") + r.id + " · last_seen " + ago(r.last_seen, d.now))); });
+  const asel = $("assignee");
+  if (asel.options.length === 1) {
+    d.runners.forEach(r => { if (!r.id.startsWith("contract") && r.id !== "other") asel.append(new Option("배정: runner " + r.id, "runner:" + r.id)); });
+    d.agents.forEach(a => asel.append(new Option("배정: " + a.id + " · " + a.role + (a.enabled ? "" : " (수동)"), a.id)));
+  }
+  const au = $("audit"); au.replaceChildren();
+  (d.audit || []).forEach(x => au.append(el("div", "", new Date(x.at*1000).toLocaleTimeString() + " · " + x.actor + " · " + x.action + (x.task_id ? " · " + x.task_id.slice(0,12) : "") + (x.detail ? " · " + x.detail : ""))));
   const ap = $("approvals"); ap.replaceChildren();
   d.approvals.forEach(a => {
     const c = el("div","card"); c.append(el("b","", a.kind === "native_approval" ? "승인 요청" : "업무 질문"), el("div","mut", a.action+" · "+a.task_id), el("pre","",a.prompt||""), el("div","mut","digest "+a.args_digest.slice(0,16)+"… · 만료 "+new Date(a.expires_at*1000).toLocaleTimeString()));
@@ -72,11 +81,18 @@ async function load(){
   const ts = $("tasks"); ts.replaceChildren();
   d.tasks.forEach(t => {
     const c = el("div","card"); const h = el("div"); h.append(el("span","st "+t.state, t.state), document.createTextNode(" "), el("b","", t.title));
-    c.append(h, el("div","mut", t.action + " · v" + t.version + " · " + ago(t.updated_at, d.now)));
+    c.append(h, el("div","mut", t.action + " · 배정 " + (t.assignee || "자동") + " · v" + t.version + " · " + ago(t.updated_at, d.now)));
     if (t.reason) c.append(el("div","mut","사유: "+t.reason));
     if (t.result) c.append(el("pre","", JSON.stringify(t.result, null, 1)));
     const row = el("div","row");
     if (["queued","leased","waiting_approval","waiting_input","outcome_unknown","blocked"].includes(t.state)) { const b = el("button","sec","취소"); b.onclick = () => decide({task_id:t.id, kind:"cancel"}); row.append(b); }
+    if (t.state === "queued" || (t.state === "blocked" && String(t.reason || "").startsWith("manual_required:"))) {
+      const sel = el("select"); sel.style.width = "auto";
+      Array.from($("assignee").options).forEach(o => sel.append(new Option(o.text.replace("배정: ", ""), o.value)));
+      sel.value = t.assignee || "";
+      const b = el("button","sec","재배정"); b.onclick = () => decide({task_id:t.id, kind:"assign", assignee: sel.value || null});
+      row.append(sel, b);
+    }
     if (["failed","outcome_unknown"].includes(t.state)) { const b = el("button","sec","재시도(안전 작업만)"); b.onclick = () => decide({task_id:t.id, kind:"retry"}); row.append(b); }
     if (row.children.length) c.append(row);
     ts.append(c);
@@ -98,7 +114,7 @@ $("logout").onclick = async () => { await api("/api/v1/logout", {}).catch(()=>{}
 $("refresh").onclick = () => load().catch(()=>{});
 $("create").onclick = async () => {
   let args; try { args = JSON.parse($("args").value || "{}"); } catch { $("createMsg").textContent = "args JSON 오류"; return; }
-  try { const r = await api("/api/v1/tasks", {action:$("action").value, title:$("title").value || $("action").value, args}); $("createMsg").textContent = "생성: " + r.task.state; load(); }
+  try { const r = await api("/api/v1/tasks", {action:$("action").value, title:$("title").value || $("action").value, args, assignee: $("assignee").value || null}); $("createMsg").textContent = "생성: " + r.task.state; load(); }
   catch(e) { $("createMsg").textContent = e.message; }
 };
 setInterval(() => { if (!document.hidden) load().catch(()=>{}); }, 60000);

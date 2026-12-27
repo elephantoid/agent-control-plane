@@ -9,13 +9,14 @@
 - **Execution**: shell 없음. action→고정 프로그램·고정 argv, `env_clear`, 20s timeout, 출력 4KB 상한. 경로는 `canonicalize`(symlink 해석) 후 정확한 허용 repo root + `.git` 확인. git은 실행 전 config 전체(1MB, 절단 시 거절)를 검사해 filter/diff/fsmonitor/pager/credential/remote helper/include 키가 있으면 거절, fsmonitor·hooks 비활성, 시스템 config·lazy fetch·transport 차단. 외부 텍스트는 데이터로만 반환(prompt-injection 패턴은 플래그만).
 - **Rate limits**: 인증 요청 20,000/일, 익명 5,000/일(검증된 자격증명 기준 분류), 실패한 로그인만 계수: 클라이언트별(IPv4, IPv6 /64) 200/일 + 전체 2,000/일, 두 한도는 조회 후 실패 시에만 함께 증가(유효 owner token은 제외).
 - **Limits**: body 16KB(Content-Length 필수, 초과 시 읽기 전 거절), args 4KB, payload 8KB, project daily cap 20,000 req (Workers Free 100k/day보다 낮음), runner 429/5xx/offline 시 신규 작업 중지 + 지수 backoff(상한 600s).
+- **Audit**: `audit` 테이블에 생성·수임·결정·로그인 성공/실패를 구조화 기록(토큰·쿠키·본문 미기록), 5,000건 상한.
+- **Protocol**: `x-acp-protocol` 불일치 거절, runner는 원장 protocol 불일치 시 실행 거부.
 - **Network**: runner는 outbound only. `https://` 또는 loopback만 허용. local-mode API는 127.0.0.1 바인딩.
 
 ## Known gaps / residual risk
 - Owner token 하나가 전체 권한. 회전·다중 기기·폐기 UI 없음 (회전: 새 토큰으로 `wrangler secret put` + credentials 갱신).
 - TOTP 단일 요소 로그인은 편의 우선(6자리 + 전역 잠금). 기기 분실 시 `totp-enroll.mjs --rotate` 후 secret 재등록. 전체 세션 강제 로그아웃 UI 없음. 잠금은 전역이라 공격자가 owner를 일시적으로 잠글 수 있음(DoS).
 - Runner가 원장 기준 `smoke.*` 이외를 거부하지만, runner 호스트가 장악되면 runner 토큰으로 허위 결과 보고 가능.
-- Cloudflare 플랜/과금 상태를 API로 검증하지 못함(UNVERIFIED) — 대시보드 확인 필요.
 - 보안 테스트는 합성 테스트이며 외부 감사·펜테스트 아님.
 
 ## Reporting

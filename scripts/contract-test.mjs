@@ -84,6 +84,25 @@ ok("grant consumed on start", (await call("POST", "/api/v1/events", { tok: RN, b
 await call("POST", "/api/v1/events", { tok: RN, body: ev(c3, "e" + uid(), "outcome_unknown", { reason: "contract" }) });
 ok("unsafe action retry refused", (await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: t2.id, kind: "retry" } })).s === 409);
 
+// --- assignment, audit, protocol version
+const pin = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "pinned", action: "smoke.echo", args: {}, assignee: "runner:someone-else" } })).j.task;
+ok("assignee stored", pin?.assignee === "runner:someone-else" && pin.state === "queued");
+ok("task pinned to another runner is not claimed", (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j.task === null);
+const man = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "to sentinel", action: "smoke.echo", args: {}, assignee: "sentinel" } })).j.task;
+ok("assigned to non-enabled agent -> blocked manual_required", man?.state === "blocked" && man.reason === "manual_required:sentinel");
+ok("unknown assignee rejected 400", (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "x", action: "smoke.echo", assignee: "nobody" } })).s === 400);
+const re = await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: man.id, kind: "assign", assignee: "runner:" + RID } });
+ok("owner re-assigns parked task -> queued", re.j?.task?.state === "queued" && re.j.task.assignee === "runner:" + RID);
+const cm = (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j.task;
+ok("assigned runner claims it", cm?.id === man.id);
+if (cm) await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: cm.id, kind: "cancel" } });
+await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: pin.id, kind: "cancel" } });
+ok("capability block cannot be re-assigned", (await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: blk.j.task.id, kind: "assign", assignee: null } })).s === 409);
+const lst = (await call("GET", "/api/v1/tasks", { tok: O })).j;
+ok("audit log records decisions and claims", Array.isArray(lst.audit) && lst.audit.some((a) => a.action === "decision:assign") && lst.audit.some((a) => a.action === "claim"));
+ok("protocol mismatch rejected 400", (await call("GET", "/api/v1/tasks", { tok: O, headers: { "x-acp-protocol": "v0" } })).s === 400);
+ok("matching protocol header accepted", (await call("GET", "/api/v1/tasks", { tok: O, headers: { "x-acp-protocol": "v1" } })).s === 200);
+
 // --- cloud-only: browser session, Origin + CSRF
 if (mode === "hybrid") {
   if (C.totp_secret && (await call("GET", "/api/v1/login-methods")).j?.totp) {
