@@ -116,3 +116,55 @@ fn transition_table_rejects_terminal_exits() {
     assert!(allowed("outcome_unknown", "queued"));
     assert!(!allowed("outcome_unknown", "running"));
 }
+
+#[test]
+fn answered_question_is_not_an_execution_grant() {
+    let mut l = l();
+    l.create_task("demo", "smoke.approval_demo", json!({}), 100).unwrap();
+    let c = l.claim("r1", 101).unwrap().unwrap();
+    l.event(&ev(&c, "s", "started", json!({})), 102).unwrap();
+    l.event(&ev(&c, "w", "waiting_input", json!({"prompt":"which?"})), 103).unwrap();
+    let q = l.pending_approvals().unwrap().pop().unwrap();
+    assert_eq!(q["kind"], "business_question");
+    let d = json!({"task_id": c["id"], "kind":"answer", "nonce": q["nonce"], "attempt_id": q["attempt_id"], "args_digest": q["args_digest"], "answer":"A"});
+    assert_eq!(l.decide(&d, 104).unwrap()["state"], "queued");
+    let c2 = l.claim("r1", 105).unwrap().unwrap();
+    assert!(c2["grant_nonce"].is_null(), "an answer must not travel as an approval grant");
+    let forged = json!({"event_id":"s2","task_id":c2["id"],"attempt_id":c2["attempt_id"],"lease_token":c2["lease_token"],"type":"started","payload":{"grant_nonce": q["nonce"]}});
+    assert!(l.event(&forged, 106).is_err(), "answered nonce cannot be consumed as a grant");
+}
+
+#[test]
+fn assignment_routes_and_manual_agents_park() {
+    let mut l = l();
+    // pinned to another runner: r1 must not take it
+    let t = l.create_task_for("pinned", "smoke.echo", json!({}), Some("runner:r2"), 1).unwrap();
+    assert_eq!(t["assignee"], "runner:r2");
+    assert!(l.claim("r1", 2).unwrap().is_none());
+    assert_eq!(l.claim("r2", 3).unwrap().unwrap()["id"], t["id"]);
+    // registry agent that is not enabled => parked as manual_required, never claimed
+    let m = l.create_task_for("to sentinel", "smoke.echo", json!({}), Some("sentinel"), 4).unwrap();
+    assert_eq!(m["state"], "blocked");
+    assert_eq!(m["reason"], "manual_required:sentinel");
+    assert!(l.claim("r1", 5).unwrap().is_none());
+    // owner re-assigns to any runner => queued
+    let q = l.decide(&json!({"task_id": m["id"], "kind": "assign", "assignee": null}), 6).unwrap();
+    assert_eq!(q["state"], "queued");
+    assert!(l.create_task_for("x", "smoke.echo", json!({}), Some("nobody"), 7).is_err());
+    assert!(l.create_task_for("x", "smoke.echo", json!({}), Some("runner:bad id"), 7).is_err());
+    // capability blocks cannot be released by assignment
+    let b = l.create_task("sh", "shell.exec", json!({}), 8).unwrap();
+    assert!(l.decide(&json!({"task_id": b["id"], "kind": "assign", "assignee": "runner:r1"}), 9).is_err());
+    let audit = l.audit_tail(50).unwrap();
+    assert!(audit.iter().any(|a| a["action"] == "decision:assign"));
+    assert!(audit.iter().any(|a| a["action"] == "claim"));
+}
+
+#[test]
+fn migration_v2_is_idempotent_on_reopen() {
+    let p = std::env::temp_dir().join(format!("acp-mig-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    { Ledger::open(p.to_str().unwrap()).unwrap(); }
+    { let l = Ledger::open(p.to_str().unwrap()).unwrap(); assert!(l.audit_tail(1).is_ok()); }
+    let _ = std::fs::remove_file(&p);
+}

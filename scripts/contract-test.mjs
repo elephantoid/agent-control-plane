@@ -20,7 +20,8 @@ async function call(method, path, { tok, body, headers = {}, raw } = {}) {
   let j = null; try { j = await r.json(); } catch {}
   return { s: r.status, j, h: r.headers };
 }
-const O = C.owner_token, RN = C.runner_token, RID = "contract-runner";
+const O = C.owner_token, RN = C.runner_token, RID = C.runner_id || "mac-runner-1";
+const LOOPBACK = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(BASE);
 const ev = (t, id, type, payload = {}) => ({ event_id: id, task_id: t.id, attempt_id: t.attempt_id, lease_token: t.lease_token, type, payload });
 const uid = () => Math.random().toString(36).slice(2);
 
@@ -29,8 +30,13 @@ ok("health is public, non-sensitive, versioned", health.s === 200 && health.j?.p
 const mode = health.j?.mode;
 console.log(`# target ${BASE} mode=${mode}`);
 
-// Drain leftovers so claim ordering is deterministic.
-for (let i = 0; i < 50; i++) { const c = await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } }); if (!c.j?.task) break; await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: c.j.task.id, kind: "cancel" } }); }
+// Claim ordering must be deterministic. Locally, drain leftovers. On a live ledger NEVER touch
+// real work: refuse to run unless the queue is empty (use scripts/test-live.sh, which pauses the runner).
+if (!LOOPBACK) {
+  const q = (await call("GET", "/api/v1/tasks", { tok: O })).j?.tasks?.filter((t) => ["queued", "leased", "running"].includes(t.state)) ?? [];
+  if (q.length) { console.log(`ABORT: live ledger has ${q.length} active task(s); not running destructive contract steps`); process.exit(2); }
+}
+for (let i = 0; LOOPBACK && i < 50; i++) { const c = await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } }); if (!c.j?.task) break; await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: c.j.task.id, kind: "cancel" } }); }
 
 // --- authn/authz
 ok("anonymous list rejected 401", (await call("GET", "/api/v1/tasks")).s === 401);
@@ -53,7 +59,8 @@ const t1 = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "echo",
 ok("create -> queued", t1.state === "queued" && t1.version === 1);
 const c1 = (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j.task;
 ok("claim -> leased with attempt+lease", c1?.id === t1.id && c1.state === "leased" && c1.attempt_id && c1.lease_token);
-ok("no double claim", (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: "other" } })).j.task === null);
+ok("no double claim", (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j.task === null);
+ok("claim with a foreign runner_id rejected 403", (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: "impostor" } })).s === 403);
 ok("lease token not exposed in list", !JSON.stringify((await call("GET", "/api/v1/tasks", { tok: O })).j).includes(c1.lease_token));
 const forged = { ...ev(c1, "e" + uid(), "started"), lease_token: "lse_forged" };
 ok("stale/forged lease rejected 409", (await call("POST", "/api/v1/events", { tok: RN, body: forged })).s === 409);
@@ -84,7 +91,33 @@ ok("grant consumed on start", (await call("POST", "/api/v1/events", { tok: RN, b
 await call("POST", "/api/v1/events", { tok: RN, body: ev(c3, "e" + uid(), "outcome_unknown", { reason: "contract" }) });
 ok("unsafe action retry refused", (await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: t2.id, kind: "retry" } })).s === 409);
 
+// --- assignment, audit, protocol version
+const pin = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "pinned", action: "smoke.echo", args: {}, assignee: "runner:someone-else" } })).j.task;
+ok("assignee stored", pin?.assignee === "runner:someone-else" && pin.state === "queued");
+ok("task pinned to another runner is not claimed", (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j.task === null);
+const man = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "to sentinel", action: "smoke.echo", args: {}, assignee: "sentinel" } })).j.task;
+ok("assigned to non-enabled agent -> blocked manual_required", man?.state === "blocked" && man.reason === "manual_required:sentinel");
+ok("unknown assignee rejected 400", (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "x", action: "smoke.echo", assignee: "nobody" } })).s === 400);
+const re = await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: man.id, kind: "assign", assignee: "runner:" + RID } });
+ok("owner re-assigns parked task -> queued", re.j?.task?.state === "queued" && re.j.task.assignee === "runner:" + RID);
+const cm = (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j.task;
+ok("assigned runner claims it", cm?.id === man.id);
+if (cm) await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: cm.id, kind: "cancel" } });
+await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: pin.id, kind: "cancel" } });
+ok("capability block cannot be re-assigned", (await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: blk.j.task.id, kind: "assign", assignee: null } })).s === 409);
+const lst = (await call("GET", "/api/v1/tasks", { tok: O })).j;
+ok("audit log records decisions and claims", Array.isArray(lst.audit) && lst.audit.some((a) => a.action === "decision:assign") && lst.audit.some((a) => a.action === "claim"));
+ok("protocol mismatch rejected 400", (await call("GET", "/api/v1/tasks", { tok: O, headers: { "x-acp-protocol": "v0" } })).s === 400);
+ok("matching protocol header accepted", (await call("GET", "/api/v1/tasks", { tok: O, headers: { "x-acp-protocol": "v1" } })).s === 200);
+
 // --- cloud-only: browser session, Origin + CSRF
+if (mode === "hybrid") {
+  const t0 = Math.floor(Date.now() / 1000) - 1;
+  await call("POST", "/api/v1/login", { body: { token: O }, headers: { origin: BASE } });
+  const a = (await call("GET", "/api/v1/tasks", { tok: O })).j;
+  ok("successful login recorded as owner in main audit list", a.audit?.some((x) => x.actor === "owner" && x.action === "login_ok:token"));
+  ok("login successes absent from anonymous list", !(a.audit_logins ?? []).some((x) => x.at >= t0 && String(x.action).startsWith("login_ok")));
+}
 if (mode === "hybrid") {
   if (C.totp_secret && (await call("GET", "/api/v1/login-methods")).j?.totp) {
     const b32 = (s) => { const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = 0, v = 0; const o = [];
@@ -93,15 +126,20 @@ if (mode === "hybrid") {
       const h = createHmac("sha1", b32(C.totp_secret)).update(m).digest(); const o = h[19] & 15;
       return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, "0"); };
     const step = Math.floor(Date.now() / 30000);
-    ok("totp wrong code 401", (await call("POST", "/api/v1/login", { body: { totp: totp(step + 5) }, headers: { origin: BASE } })).s === 401);
+    // Only one deliberate failure per run (the replay), so test runs do not lock the owner's TOTP login.
     const good = totp(step);
     const tl = await call("POST", "/api/v1/login", { body: { totp: good }, headers: { origin: BASE } });
-    ok("totp valid code -> session", tl.s === 200 && /__Host-acp=/.test(tl.h.get("set-cookie") || ""), `got ${tl.s}`);
-    ok("totp same code replay rejected", (await call("POST", "/api/v1/login", { body: { totp: good }, headers: { origin: BASE } })).s === 401);
+    if (tl.s === 429 && tl.j?.error === "login_locked") {
+      skipT("totp login", "TOTP lockout active (recent failures); owner-token path tested below");
+    } else {
+      ok("totp valid code -> session", tl.s === 200 && /__Host-acp=/.test(tl.h.get("set-cookie") || ""), `got ${tl.s}`);
+      ok("totp same code replay rejected", (await call("POST", "/api/v1/login", { body: { totp: good }, headers: { origin: BASE } })).s === 401);
+    }
   } else skipT("totp login", "TOTP_SECRET not configured");
   ok("login wrong token 401", (await call("POST", "/api/v1/login", { body: { token: "nope" }, headers: { origin: BASE } })).s === 401);
   ok("login cross-origin 403", (await call("POST", "/api/v1/login", { body: { token: O }, headers: { origin: "https://evil.example" } })).s === 403);
   const lg = await call("POST", "/api/v1/login", { body: { token: O }, headers: { origin: BASE } });
+  ok("owner token login works even if TOTP is locked/capped", lg.s === 200, `got ${lg.s}`);
   const sc = lg.h.get("set-cookie") || "";
   ok("session cookie Secure HttpOnly SameSite=Strict __Host-", /__Host-acp=/.test(sc) && /Secure/.test(sc) && /HttpOnly/.test(sc) && /SameSite=Strict/.test(sc));
   const cookie = sc.split(";")[0];

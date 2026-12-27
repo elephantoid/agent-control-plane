@@ -66,7 +66,7 @@ pub enum NetErr {
 
 impl Runner {
     async fn post(&self, path: &str, body: &Value) -> Result<Value, NetErr> {
-        let r = self.http.post(format!("{}{}", self.base, path)).bearer_auth(&self.token).json(body)
+        let r = self.http.post(format!("{}{}", self.base, path)).bearer_auth(&self.token).header("x-acp-protocol", crate::ledger::PROTOCOL).json(body)
             .timeout(Duration::from_secs(20)).send().await.map_err(|_| NetErr::Unreachable)?;
         let code = r.status().as_u16();
         let v: Value = r.json().await.unwrap_or(Value::Null);
@@ -74,7 +74,7 @@ impl Runner {
     }
 
     async fn get_task(&self, id: &str) -> Result<Value, NetErr> {
-        let r = self.http.get(format!("{}/api/v1/tasks?id={}", self.base, id)).bearer_auth(&self.token)
+        let r = self.http.get(format!("{}/api/v1/tasks?id={}", self.base, id)).bearer_auth(&self.token).header("x-acp-protocol", crate::ledger::PROTOCOL)
             .timeout(Duration::from_secs(20)).send().await.map_err(|_| NetErr::Unreachable)?;
         if r.status().as_u16() != 200 { return Err(NetErr::Status(r.status().as_u16())); }
         r.json().await.map_err(|_| NetErr::Unreachable)
@@ -151,7 +151,25 @@ impl Runner {
         Ok(true)
     }
 
+    /// Refuse to work against a ledger speaking another protocol version. Unreachable is not a mismatch.
+    pub async fn protocol_check(&self) -> Result<(), String> {
+        // Authenticated so it is charged to the runner's bucket. Only an explicit 200 declaring another
+        // protocol is fatal; anything else is "unavailable" and left to the backoff loop.
+        let Ok(r) = self.http.get(format!("{}/health", self.base)).bearer_auth(&self.token)
+            .timeout(Duration::from_secs(10)).send().await else { return Ok(()) };
+        if r.status().as_u16() != 200 { return Ok(()); }
+        let Ok(v) = r.json::<Value>().await else { return Ok(()) };
+        match v["protocol"].as_str() {
+            Some(p) if p != crate::ledger::PROTOCOL => Err(format!("ledger protocol {p} != {}", crate::ledger::PROTOCOL)),
+            _ => Ok(()),
+        }
+    }
+
     pub async fn run_forever(&self, once: bool) {
+        if let Err(e) = self.protocol_check().await {
+            tracing::error!(%e, "protocol mismatch; refusing to run");
+            std::process::exit(3);
+        }
         let n = self.recover();
         if n > 0 {
             tracing::warn!(recovered = n, "journal recovery");

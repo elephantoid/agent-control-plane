@@ -19,6 +19,8 @@ pub struct AppState {
     pub ledger: Arc<Mutex<Ledger>>,
     pub owner_hash: [u8; 32],
     pub runner_hash: [u8; 32],
+    /// Runner identity bound to the runner token.
+    pub runner_id: String,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -27,6 +29,11 @@ pub enum Role { Owner, Runner }
 fn h(s: &str) -> [u8; 32] { Sha256::digest(s.as_bytes()).into() }
 
 /// Fail closed. Compare SHA-256 digests in constant time.
+/// Clients may declare `x-acp-protocol`; a mismatch is rejected (schema/version check).
+fn protocol_ok(hd: &HeaderMap) -> bool {
+    hd.get("x-acp-protocol").map(|v| v.as_bytes() == PROTOCOL.as_bytes()).unwrap_or(true)
+}
+
 fn role(st: &AppState, hd: &HeaderMap) -> Option<Role> {
     let tok = hd.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")?;
     let d = h(tok);
@@ -43,13 +50,14 @@ fn map(e: LedgerError) -> Response {
     }
 }
 macro_rules! need {
-    ($st:expr, $hd:expr, $($r:expr),+) => {
+    ($st:expr, $hd:expr, $($r:expr),+) => {{
+        if !protocol_ok(&$hd) { return err(StatusCode::BAD_REQUEST, "protocol_mismatch"); }
         match role(&$st, &$hd) {
             Some(r) if [$($r),+].contains(&r) => r,
             Some(_) => return err(StatusCode::FORBIDDEN, "forbidden"),
             None => return err(StatusCode::UNAUTHORIZED, "unauthorized"),
         }
-    };
+    }};
 }
 
 pub fn router(st: AppState) -> Router {
@@ -71,13 +79,14 @@ async fn list(State(st): State<AppState>, hd: HeaderMap, Query(q): Query<HashMap
     }
     if r == Role::Runner { return err(StatusCode::FORBIDDEN, "forbidden"); }
     Json(json!({"protocol": PROTOCOL, "now": now(), "tasks": l.list(100).unwrap_or_default(),
-        "approvals": l.pending_approvals().unwrap_or_default(), "runners": l.runners().unwrap_or_default()})).into_response()
+        "approvals": l.pending_approvals().unwrap_or_default(), "runners": l.runners().unwrap_or_default(),
+        "audit": l.audit_tail(30).unwrap_or_default()})).into_response()
 }
 
 async fn create(State(st): State<AppState>, hd: HeaderMap, Json(b): Json<Value>) -> Response {
     need!(st, hd, Role::Owner);
     let mut l = st.ledger.lock().unwrap();
-    match l.create_task(b["title"].as_str().unwrap_or(""), b["action"].as_str().unwrap_or(""), b.get("args").cloned().unwrap_or(json!({})), now()) {
+    match l.create_task_for(b["title"].as_str().unwrap_or(""), b["action"].as_str().unwrap_or(""), b.get("args").cloned().unwrap_or(json!({})), b["assignee"].as_str(), now()) {
         Ok(t) => Json(json!({"task": t})).into_response(),
         Err(e) => map(e),
     }
@@ -85,8 +94,10 @@ async fn create(State(st): State<AppState>, hd: HeaderMap, Json(b): Json<Value>)
 
 async fn claim(State(st): State<AppState>, hd: HeaderMap, Json(b): Json<Value>) -> Response {
     need!(st, hd, Role::Runner);
+    let rid = b["runner_id"].as_str().unwrap_or("");
+    if !rid.is_empty() && rid != st.runner_id { return err(StatusCode::FORBIDDEN, "runner_id_mismatch"); }
     let mut l = st.ledger.lock().unwrap();
-    match l.claim(b["runner_id"].as_str().unwrap_or(""), now()) { Ok(t) => Json(json!({"task": t})).into_response(), Err(e) => map(e) }
+    match l.claim(rid, now()) { Ok(t) => Json(json!({"task": t})).into_response(), Err(e) => map(e) }
 }
 
 async fn events(State(st): State<AppState>, hd: HeaderMap, Json(b): Json<Value>) -> Response {

@@ -80,16 +80,57 @@ pub struct Ledger {
 }
 
 const SCHEMA: &str = include_str!("../migrations/0001_ledger.sql");
+const SCHEMA_V2: &str = include_str!("../migrations/0002_assignee_audit.sql");
+/// Agent registry (single source of truth shared with the Worker).
+const REGISTRY: &str = include_str!("../config/agents.json");
+
+/// Validate an assignee. None = any runner. "runner:<id>" = that runner.
+/// A registry agent id is allowed; it is executable only if the registry marks it enabled.
+/// Returns (normalised assignee, Some(blocked_reason) when it cannot run automatically).
+pub fn check_assignee(a: Option<&str>) -> R<(Option<String>, Option<String>)> {
+    let Some(a) = a.filter(|a| !a.is_empty()) else { return Ok((None, None)) };
+    if let Some(r) = a.strip_prefix("runner:") {
+        if r.is_empty() || r.len() > 64 || !r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(LedgerError::BadRequest("assignee".into()));
+        }
+        return Ok((Some(a.to_string()), None));
+    }
+    let reg: Value = serde_json::from_str(REGISTRY).expect("registry json");
+    let agent = reg["agents"].as_array().and_then(|v| v.iter().find(|x| x["id"] == a)).ok_or(LedgerError::BadRequest("unknown assignee".into()))?;
+    let reason = if agent["enabled"] == true { None } else { Some(format!("manual_required:{a}")) };
+    Ok((Some(a.to_string()), reason))
+}
 
 impl Ledger {
     pub fn open(path: &str) -> R<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?;
+        let v: i64 = conn.query_row("SELECT COALESCE((SELECT v FROM schema_meta WHERE k='version'),1)", [], |r| r.get(0))?;
+        if v < 2 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V2} INSERT OR REPLACE INTO schema_meta(k,v) VALUES('version',2); COMMIT;"))?;
+        }
         Ok(Self { conn })
     }
 
+    pub fn audit(&self, actor: &str, action: &str, task: Option<&str>, detail: &str, now: i64) {
+        let _ = self.conn.execute("INSERT INTO audit(at,actor,action,task_id,detail) VALUES(?1,?2,?3,?4,?5)",
+            params![now, actor, action, task, detail.chars().take(300).collect::<String>()]);
+    }
+
+    pub fn audit_tail(&self, n: i64) -> R<Vec<Value>> {
+        let mut st = self.conn.prepare("SELECT at,actor,action,task_id,detail FROM audit ORDER BY id DESC LIMIT ?1")?;
+        let rows = st.query_map([n], |r| Ok(json!({"at": r.get::<_, i64>(0)?, "actor": r.get::<_, String>(1)?,
+            "action": r.get::<_, String>(2)?, "task_id": r.get::<_, Option<String>>(3)?, "detail": r.get::<_, String>(4)?})))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
     pub fn create_task(&mut self, title: &str, action: &str, args: Value, now: i64) -> R<Value> {
+        self.create_task_for(title, action, args, None, now)
+    }
+
+    pub fn create_task_for(&mut self, title: &str, action: &str, args: Value, assignee: Option<&str>, now: i64) -> R<Value> {
         if title.is_empty() || title.chars().count() > MAX_TITLE {
             return Err(LedgerError::BadRequest("title length".into()));
         }
@@ -102,16 +143,18 @@ impl Ledger {
         if action.len() > 64 || !action.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
             return Err(LedgerError::BadRequest("action name".into()));
         }
+        let (assignee, manual) = check_assignee(assignee)?;
         let (state, reason, safe) = match capability(action) {
-            Some(s) => ("queued", None, s),
-            None => ("blocked", Some("capability_not_registered"), false),
+            None => ("blocked", Some("capability_not_registered".to_string()), false),
+            Some(s) => match manual { Some(m) => ("blocked", Some(m), s), None => ("queued", None, s) },
         };
         let id = random_id("tsk");
         self.conn.execute(
-            "INSERT INTO tasks(id,title,action,args_json,args_digest,state,reason,safe,version,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?9)",
-            params![id, title, action, args.to_string(), digest(action, &args), state, reason, safe as i64, now],
+            "INSERT INTO tasks(id,title,action,args_json,args_digest,state,reason,safe,version,created_at,updated_at,assignee)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?9,?10)",
+            params![id, title, action, args.to_string(), digest(action, &args), state, reason, safe as i64, now, assignee],
         )?;
+        self.audit("owner", "task_created", Some(&id), &format!("{action} state={state} assignee={}", assignee.as_deref().unwrap_or("-")), now);
         self.get(&id)
     }
 
@@ -177,7 +220,8 @@ impl Ledger {
         self.touch_runner(runner, now)?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id: Option<String> = tx
-            .query_row("SELECT id FROM tasks WHERE state='queued' ORDER BY created_at, id LIMIT 1", [], |r| r.get(0))
+            .query_row("SELECT id FROM tasks WHERE state='queued' AND (assignee IS NULL OR assignee = 'runner:' || ?1)
+                        ORDER BY created_at, id LIMIT 1", [runner], |r| r.get(0))
             .optional()?;
         let Some(id) = id else { return Ok(None) };
         let attempt = random_id("att");
@@ -192,9 +236,10 @@ impl Ledger {
         }
         // An approved grant for this task travels with the lease; it is consumed on `started`.
         let grant: Option<String> = tx
-            .query_row("SELECT nonce FROM approvals WHERE task_id=?1 AND status='approved' AND expires_at>=?2",
+            .query_row("SELECT nonce FROM approvals WHERE task_id=?1 AND kind='native_approval' AND status='approved' AND expires_at>=?2",
                 params![id, now], |r| r.get(0)).optional()?;
         tx.commit()?;
+        self.audit("runner", "claim", Some(&id), runner, now);
         let mut t = self.get(&id)?;
         t["lease_token"] = json!(lease);
         t["grant_nonce"] = json!(grant);
@@ -242,7 +287,7 @@ impl Ledger {
             if capability(&action) == Some(false) {
                 if let Some(nonce) = payload.get("grant_nonce").and_then(Value::as_str) {
                     let n = tx.execute(
-                        "UPDATE approvals SET status='consumed' WHERE nonce=?1 AND task_id=?2 AND status='approved'
+                        "UPDATE approvals SET status='consumed' WHERE nonce=?1 AND task_id=?2 AND kind='native_approval' AND status='approved'
                          AND args_digest=?3 AND action=?4 AND expires_at>=?5",
                         params![nonce, task_id, adigest, action, now])?;
                     if n != 1 {
@@ -289,7 +334,8 @@ impl Ledger {
             "approve" | "deny" | "answer" => {
                 let (nonce, att, dg) = (s("nonce"), s("attempt_id"), s("args_digest"));
                 let want_kind = if kind == "answer" { "business_question" } else { "native_approval" };
-                let new_status = if kind == "deny" { "denied" } else { "approved" };
+                // Answered business questions never become an execution grant.
+                let new_status = match kind.as_str() { "deny" => "denied", "answer" => "answered", _ => "approved" };
                 let answer = d.get("answer").and_then(Value::as_str).map(|a| a.chars().take(1000).collect::<String>());
                 // Atomic one-shot match on task/run/action/args-digest/expiry/nonce.
                 let n = tx.execute(
@@ -300,6 +346,21 @@ impl Ledger {
                     return Err(LedgerError::Conflict("approval_mismatch_or_used".into()));
                 }
                 if kind == "deny" { "failed" } else { "queued" }
+            }
+            "assign" => {
+                // Re-route a queued task, or release one parked as manual_required. Capability blocks stay blocked.
+                let cur_reason: Option<String> = tx.query_row("SELECT reason FROM tasks WHERE id=?1", [&task_id], |r| r.get(0))?;
+                let parked = state == "blocked" && cur_reason.as_deref().is_some_and(|r| r.starts_with("manual_required:"));
+                if state != "queued" && !parked {
+                    return Err(LedgerError::Conflict(format!("not_assignable_from {state}")));
+                }
+                let (a, manual) = check_assignee(d.get("assignee").and_then(Value::as_str))?;
+                let to = if manual.is_some() { "blocked" } else { "queued" };
+                tx.execute("UPDATE tasks SET assignee=?2, state=?3, reason=?4, version=version+1, updated_at=?5 WHERE id=?1",
+                    params![task_id, a, to, manual.unwrap_or_else(|| "owner:assign".into()), now])?;
+                tx.commit()?;
+                self.audit("owner", "decision:assign", Some(&task_id), d.get("assignee").and_then(Value::as_str).unwrap_or("-"), now);
+                return self.get(&task_id);
             }
             "cancel" => "cancelled",
             "retry" => {
@@ -316,6 +377,7 @@ impl Ledger {
         tx.execute("UPDATE tasks SET state=?2, version=version+1, updated_at=?3, lease_token=NULL, lease_expires_at=NULL,
                     reason=?4 WHERE id=?1", params![task_id, to, now, format!("owner:{kind}")])?;
         tx.commit()?;
+        self.audit("owner", &format!("decision:{kind}"), Some(&task_id), &format!("{state}->{to}"), now);
         self.get(&task_id)
     }
 }
@@ -332,6 +394,7 @@ fn row_to_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "lease_runner": r.get::<_, Option<String>>("lease_runner")?,
         "lease_expires_at": r.get::<_, Option<i64>>("lease_expires_at")?,
         "version": r.get::<_, i64>("version")?,
+        "assignee": r.get::<_, Option<String>>("assignee")?,
         "result": result.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
         "created_at": r.get::<_, i64>("created_at")?, "updated_at": r.get::<_, i64>("updated_at")?,
     }))

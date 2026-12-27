@@ -2,18 +2,140 @@
   "schema": "agent-registry/v1",
   "note": "enabled=true only with evidence. Webhook URLs/secrets are never stored here. last_verified is when the evidence in `reason` was observed.",
   "agents": [
-    {"id": "atlas", "platform": "orca", "role": "기술 총괄", "capabilities": ["orca.status"], "trigger_mode": "manual", "result_mode": "manual", "interactive_input": "manual_required", "auth_status": "existing_orca_session", "last_verified": "2026-12-27T10:42:00Z", "enabled": false, "reason": "IDENTIFIED: `orca bot list` shows 'Atlas-Engineering Lead' (claude). No automated wake verified."},
-    {"id": "forge", "platform": "orca", "role": "소프트웨어 엔지니어링", "capabilities": [], "trigger_mode": "manual", "result_mode": "manual", "interactive_input": "manual_required", "auth_status": "existing_orca_session", "last_verified": "2026-12-27T10:42:00Z", "enabled": false, "reason": "IDENTIFIED: 'Forge — Software Engineer' in `orca bot list`. Not invoked."},
-    {"id": "newton", "platform": "orca", "role": "ML·데이터", "capabilities": [], "trigger_mode": "manual", "result_mode": "manual", "interactive_input": "manual_required", "auth_status": "existing_orca_session", "last_verified": "2026-12-27T10:42:00Z", "enabled": false, "reason": "IDENTIFIED: 'Newton — ML & Data Engineer' in `orca bot list`. Not invoked."},
-    {"id": "sentinel", "platform": "orca", "role": "보안·QA", "capabilities": [], "trigger_mode": "orca_orchestration_send (BLOCKED outside an Orca terminal)", "result_mode": "manual", "interactive_input": "manual_required", "auth_status": "existing_orca_session", "last_verified": "2026-12-27T10:47:00Z", "enabled": false, "reason": "BLOCKED: approved synthetic ask via `orca orchestration send --to bot:<id> --chat new --type question` refused with no_active_sender_terminal (caller is not an Orca terminal). Borrowing another pane's --from handle was not attempted (would act on its mailbox)."},
-    {"id": "scout", "platform": "orca", "role": "구직", "capabilities": [], "trigger_mode": "manual", "result_mode": "manual", "interactive_input": "manual_required", "auth_status": "existing_orca_session", "last_verified": "2026-12-27T10:42:00Z", "enabled": false, "reason": "IDENTIFIED: 'Scout' in `orca bot list`. Guardrail: never modify ~/code/playground/cv-agent raw/facts/Notion or its auto-collection."},
-    {"id": "duet", "platform": "claude", "role": "전략·기획", "capabilities": [], "trigger_mode": "unsupported", "result_mode": "manual", "interactive_input": "manual_required", "auth_status": "unverified", "last_verified": null, "enabled": false, "reason": "UNVERIFIED: no official wake/trigger API checked in v0.1; MCP connection alone does not guarantee wake."},
-    {"id": "dot", "platform": "chatgpt", "role": "접수·운영", "capabilities": [], "trigger_mode": "unsupported", "result_mode": "manual", "interactive_input": "manual_required", "auth_status": "unverified", "last_verified": null, "enabled": false, "reason": "UNVERIFIED: no official free execution API; paid API excluded by zero-cost rule."},
-    {"id": "muse", "platform": "unknown", "role": "개인 지원 및 웹 작업", "capabilities": [], "trigger_mode": "unsupported", "result_mode": "manual", "interactive_input": "manual_required", "auth_status": "unverified", "last_verified": null, "enabled": false, "reason": "UNVERIFIED: platform/interface not confirmed in v0.1."},
-    {"id": "gemini", "platform": "gemini", "role": "공개 리서치", "capabilities": [], "trigger_mode": "unsupported", "result_mode": "manual", "interactive_input": "manual_required", "auth_status": "unverified", "last_verified": null, "enabled": false, "reason": "UNVERIFIED: no official free wake API checked; paid API excluded."}
+    {
+      "id": "atlas",
+      "platform": "orca",
+      "role": "기술 총괄",
+      "capabilities": [
+        "orca.status"
+      ],
+      "trigger_mode": "manual",
+      "result_mode": "manual",
+      "interactive_input": "manual_required",
+      "auth_status": "existing_orca_session",
+      "last_verified": "2026-12-27T10:42:00Z",
+      "enabled": false,
+      "reason": "IDENTIFIED: `orca bot list` shows 'Atlas-Engineering Lead' (claude). No automated wake verified."
+    },
+    {
+      "id": "forge",
+      "platform": "orca",
+      "role": "소프트웨어 엔지니어링",
+      "capabilities": [],
+      "trigger_mode": "manual",
+      "result_mode": "manual",
+      "interactive_input": "manual_required",
+      "auth_status": "existing_orca_session",
+      "last_verified": "2026-12-27T10:42:00Z",
+      "enabled": false,
+      "reason": "IDENTIFIED: 'Forge — Software Engineer' in `orca bot list`. Not invoked."
+    },
+    {
+      "id": "newton",
+      "platform": "orca",
+      "role": "ML·데이터",
+      "capabilities": [],
+      "trigger_mode": "manual",
+      "result_mode": "manual",
+      "interactive_input": "manual_required",
+      "auth_status": "existing_orca_session",
+      "last_verified": "2026-12-27T10:42:00Z",
+      "enabled": false,
+      "reason": "IDENTIFIED: 'Newton — ML & Data Engineer' in `orca bot list`. Not invoked."
+    },
+    {
+      "id": "sentinel",
+      "platform": "orca",
+      "role": "보안·QA",
+      "capabilities": [
+        "orca.bot_ask(read_only_synthetic)"
+      ],
+      "trigger_mode": "orca orchestration send from an Orca terminal (scripts/orca-ask-sentinel.sh)",
+      "result_mode": "orca orchestration check --wait (reply to sender terminal)",
+      "interactive_input": "manual_required",
+      "auth_status": "existing_orca_session",
+      "last_verified": "2026-12-27T11:28:06Z",
+      "enabled": false,
+      "reason": "VERIFIED (manual-triggered): synthetic question msg_8834f844b603 in a new chat, reply msg_5755efaec2cd body 'ACK tsk_f55126693d05d8e57b863c88a4b36e4b' from 'Sentinel — Verification Engineer' in 12s. Evidence logs/orca-ask-tsk_f55126693d05d8e57b863c88a4b36e4b.json (gitignored). Not wired into the runner, so enabled stays false."
+    },
+    {
+      "id": "scout",
+      "platform": "orca",
+      "role": "구직",
+      "capabilities": [],
+      "trigger_mode": "manual",
+      "result_mode": "manual",
+      "interactive_input": "manual_required",
+      "auth_status": "existing_orca_session",
+      "last_verified": "2026-12-27T10:42:00Z",
+      "enabled": false,
+      "reason": "IDENTIFIED: 'Scout' in `orca bot list`. Guardrail: never modify ~/code/playground/cv-agent raw/facts/Notion or its auto-collection."
+    },
+    {
+      "id": "duet",
+      "platform": "claude",
+      "role": "전략·기획",
+      "capabilities": [],
+      "trigger_mode": "candidate: Claude Code cloud scheduled task API trigger (POST /v1/claude_code/routines/{id}/fire, per-task bearer, research preview)",
+      "result_mode": "candidate: run calls the Worker (env allowlist) or a custom connector; fire returns only a session URL",
+      "interactive_input": "manual_required",
+      "auth_status": "unverified",
+      "last_verified": "2026-12-27T11:45:00Z",
+      "enabled": false,
+      "reason": "Owner identified 2026-12-27: Claude AI agent assistant. RESEARCHED (docs only, not tested): supported_free_candidate. Uses subscription quota (100 API fires/h/account, 30/task); zero cost only with usage credits OFF. Custom MCP connector does not wake Claude. Needs owner approval to create a scheduled task + store fire token as Worker secret. Sources: code.claude.com/docs/en/routines, platform.claude.com/docs/en/api/claude-code/routines-fire"
+    },
+    {
+      "id": "dot",
+      "platform": "chatgpt",
+      "role": "접수·운영",
+      "capabilities": [],
+      "trigger_mode": "unsupported (event tasks only from Gmail/Slack/GitHub; no generic API/webhook)",
+      "result_mode": "chat + push/email only",
+      "interactive_input": "manual_required",
+      "auth_status": "unverified",
+      "last_verified": "2026-12-27T11:45:00Z",
+      "enabled": false,
+      "reason": "RESEARCHED: manual_only. Custom MCP is Business/Enterprise per Help Center and cannot wake ChatGPT; OpenAI API is metered (excluded). Gmail-triggered task workaround UNVERIFIED. Source: help.openai.com/en/articles/10291617, /12584461"
+    },
+    {
+      "id": "muse",
+      "platform": "meta",
+      "role": "개인 지원 및 웹 작업",
+      "capabilities": [],
+      "trigger_mode": "unsupported (no official external trigger/webhook API found)",
+      "result_mode": "in-app only",
+      "interactive_input": "manual_required",
+      "auth_status": "unverified",
+      "last_verified": "2026-12-27T11:45:00Z",
+      "enabled": false,
+      "reason": "Owner identified 2026-12-27: Meta AI agent assistant. Only unofficial reports of scheduled/event-driven background tasks; no official external trigger API or cost terms verified -> manual_only."
+    },
+    {
+      "id": "gemini",
+      "platform": "gemini",
+      "role": "공개 리서치",
+      "capabilities": [],
+      "trigger_mode": "unsupported for the app (scheduled actions are in-app time-based only)",
+      "result_mode": "in-app only",
+      "interactive_input": "manual_required",
+      "auth_status": "unverified",
+      "last_verified": "2026-12-27T11:45:00Z",
+      "enabled": false,
+      "reason": "RESEARCHED: app manual_only. Custom MCP apps require US/18+/English personal accounts (likely unavailable for KR). Free API/CLI tiers are runner-local executors, not app wake, and free-tier prompts may be used for product improvement -> needs owner approval of data terms. Sources: support.google.com/gemini/answer/16316416, /17209137, aistudio.google.com/docs/billing"
+    }
   ],
   "adapters": {
-    "mock": {"status": "VERIFIED", "evidence": "agentd runner executes smoke.* via fixed argv; contract + e2e tests"},
-    "orca_runtime_readonly": {"status": "VERIFIED", "evidence": "orca.status action ran `orca status --json` (fixed argv, minimised output) in live e2e"}
+    "mock": {
+      "status": "VERIFIED",
+      "evidence": "agentd runner executes smoke.* via fixed argv; contract + e2e tests"
+    },
+    "orca_runtime_readonly": {
+      "status": "VERIFIED",
+      "evidence": "orca.status action ran `orca status --json` (fixed argv, minimised output) in live e2e"
+    },
+    "orca_bot_roundtrip": {
+      "status": "VERIFIED_MANUAL",
+      "evidence": "sentinel synthetic ask/ACK, ledger anchor task tsk_f55126693d05d8e57b863c88a4b36e4b"
+    }
   }
 }
