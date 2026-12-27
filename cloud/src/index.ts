@@ -63,6 +63,17 @@ const json = (body: unknown, status = 200, extra: Record<string, string> = {}) =
 
 type Role = "owner" | "runner";
 
+/** Rate-limit key: IPv4 as-is, IPv6 reduced to its /64 prefix. */
+function clientKey(ip: string | null): string {
+  if (!ip) return "local";
+  if (!ip.includes(":")) return ip.slice(0, 15);
+  const [head, tail] = ip.split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail !== undefined ? (tail ? tail.split(":") : []) : [];
+  const full = tail !== undefined ? [...h, ...Array(8 - h.length - t.length).fill("0"), ...t] : h;
+  return full.slice(0, 4).map((x) => (parseInt(x || "0", 16) || 0).toString(16)).join(":") + "::/64";
+}
+
 // RFC 6238 TOTP (SHA-1, 6 digits, 30s), window ±1 step. Returns the matched step or null.
 function b32decode(s: string): Uint8Array {
   const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -184,8 +195,11 @@ export class Ledger extends DurableObject<Env> {
       const tokenOk = typeof body.token === "string" && !!this.env.OWNER_TOKEN && (await ctEq(body.token, this.env.OWNER_TOKEN));
       if (!tokenOk) {
         // CF-Connecting-IP is set by Cloudflare's edge (client-supplied values are overwritten).
-        const ip = (req.headers.get("cf-connecting-ip") ?? "local").slice(0, 64);
-        this.charge(`${new Date().toISOString().slice(0, 10)}:login:${ip}`, 200);
+        // Global cap for non-token login attempts first (checked before any per-IP row is created),
+        // then per client: IPv4 address or IPv6 /64 prefix, so address rotation within a prefix does not help.
+        const d = new Date().toISOString().slice(0, 10);
+        this.charge(`${d}:login:all`, 2000);
+        this.charge(`${d}:login:${clientKey(req.headers.get("cf-connecting-ip"))}`, 200);
       }
       if (tokenOk) {
         okLogin = true;

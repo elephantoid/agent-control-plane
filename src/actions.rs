@@ -73,6 +73,7 @@ impl Gate {
                         match fixed_cap("git", &["config", "--list", "--name-only", "--includes"], Some(&p), 1024 * 1024).await {
                             // Never evaluate the guard on truncated output (fail closed).
                             Outcome::Ok(v) if v["truncated"] == true => return Outcome::Fail("repo_config_too_large".into()),
+                            Outcome::Ok(v) if v["utf8"] != true => return Outcome::Fail("repo_config_not_utf8".into()),
                             Outcome::Ok(v) => {
                                 if let Some(k) = v["stdout"].as_str().unwrap_or("").lines().find(|k| dangerous_git_key(k)) {
                                     return Outcome::Fail(format!("repo_config_executable_key:{k}"));
@@ -144,11 +145,12 @@ async fn fixed_cap(prog: &str, argv: &[&str], cwd: Option<&Path>, cap: usize) ->
     }
     match tokio::time::timeout(Duration::from_secs(20), c.output()).await {
         Ok(Ok(o)) => {
+            // Flags are computed on the raw bytes; the lossy string is never re-truncated.
             let truncated = o.stdout.len() > cap;
-            let mut s = String::from_utf8_lossy(&o.stdout[..o.stdout.len().min(cap)]).to_string();
-            s.truncate(cap);
+            let utf8 = std::str::from_utf8(&o.stdout).is_ok();
+            let s = String::from_utf8_lossy(&o.stdout[..o.stdout.len().min(cap)]).to_string();
             if o.status.success() {
-                Outcome::Ok(json!({"stdout": s, "exit": 0, "truncated": truncated}))
+                Outcome::Ok(json!({"stdout": s, "exit": 0, "truncated": truncated, "utf8": utf8}))
             } else {
                 Outcome::Fail(format!("exit {:?}", o.status.code()))
             }
@@ -177,6 +179,26 @@ mod tests {
         let g = Gate { repos: vec![d.canonicalize().unwrap()], orca_bin: None };
         match g.run("smoke.repo_status", &serde_json::json!({"path": d.to_str().unwrap()}), false).await {
             Outcome::Fail(e) => assert!(e.starts_with("repo_config_executable_key:filter.evil.clean"), "{e}"),
+            o => panic!("expected rejection, got {o:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Invalid UTF-8 in config keys must not let a later dangerous key slip past the guard.
+    #[tokio::test]
+    async fn invalid_utf8_config_rejected() {
+        let d = std::env::temp_dir().join(format!("acp-gittest-u8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&d).status().unwrap().success());
+        let path = d.join(".git/config");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"[pad \"");
+        bytes.extend(std::iter::repeat(0xffu8).take(3000));
+        bytes.extend_from_slice(b"\"]\n    k = 1\n[filter \"evil\"]\n    clean = touch /tmp/acp-pwned\n");
+        std::fs::write(&path, bytes).unwrap();
+        let g = Gate { repos: vec![d.canonicalize().unwrap()], orca_bin: None };
+        match g.run("smoke.repo_status", &serde_json::json!({"path": d.to_str().unwrap()}), false).await {
+            Outcome::Fail(e) => assert!(e.starts_with("repo_config_") , "{e}"),
             o => panic!("expected rejection, got {o:?}"),
         }
         let _ = std::fs::remove_dir_all(&d);
