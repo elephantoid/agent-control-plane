@@ -22,6 +22,19 @@ const PROTOCOL = "v1";
 const LEASE_SECS = 120;
 const APPROVAL_TTL_SECS = 900;
 const SESSION_SECS = 7 * 24 * 3600;
+/**
+ * OAuth 2.1 for consumer apps that cannot send a static Bearer (ChatGPT custom MCP).
+ * Static public clients only (no dynamic registration): PKCE S256 required, the client is bound to
+ * ONE agent, and the redirect must match the app's callback pattern. Consent = owner TOTP.
+ */
+// The pattern only limits what can be paired; consent requires the EXACT callback the owner paired
+// (POST /api/v1/oauth/pair), compared by string equality.
+const OAUTH_CLIENTS: Record<string, { agent: string; redirect: RegExp }> = {
+  "acp-dot": { agent: "dot", redirect: /^https:\/\/chatgpt\.com\/connector\/oauth\/[A-Za-z0-9_-]{4,64}$/ },
+};
+const OAUTH_ACCESS_SECS = 3600, OAUTH_REFRESH_SECS = 30 * 24 * 3600, OAUTH_CODE_SECS = 120;
+const OAUTH_FAMILY_SECS = 90 * 24 * 3600; // absolute lifetime of one consent: refresh never extends past it
+const OAUTH_FAIL_MAX = 5, OAUTH_FAIL_DAY = 50, OAUTH_TOKEN_DAY = 2000;
 const LOGIN_MAX_FAILS = 10; // per LOGIN_WINDOW, global (single owner)
 const LOGIN_WINDOW = 15 * 60;
 const MAX_BODY = 16 * 1024;
@@ -79,6 +92,8 @@ function canon(v: unknown): string {
   if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon((v as any)[k])}`).join(",")}}`;
   return JSON.stringify(v);
 }
+/** Constant-time compare for equal-length strings, synchronous (no await between check and write). */
+function timingSafeEq(a: string, b: string) { let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; }
 async function ctEq(a: string, b: string) {
   const [x, y] = [await sha256(a), await sha256(b)];
   let d = 0; for (let i = 0; i < x.length; i++) d |= x.charCodeAt(i) ^ y.charCodeAt(i);
@@ -158,6 +173,13 @@ export class Ledger extends DurableObject<Env> {
       this.sql.exec(`CREATE TABLE IF NOT EXISTS effect_approvals(task_id TEXT PRIMARY KEY, inputs_digest TEXT NOT NULL, args_digest TEXT NOT NULL,
         effect TEXT NOT NULL, approved_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_attempt TEXT)`);
       this.sql.exec("CREATE TABLE IF NOT EXISTS stepup_fail(id TEXT PRIMARY KEY, at INTEGER NOT NULL)");
+      this.sql.exec(`CREATE TABLE IF NOT EXISTS oauth_codes(code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, agent TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, resource TEXT, expires_at INTEGER NOT NULL)`);
+      this.sql.exec(`CREATE TABLE IF NOT EXISTS oauth_tokens(token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL,
+        agent TEXT NOT NULL, family TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)`);
+      this.sql.exec("CREATE TABLE IF NOT EXISTS oauth_families(family TEXT PRIMARY KEY, agent TEXT NOT NULL, expires_at INTEGER NOT NULL)");
+      this.sql.exec("CREATE TABLE IF NOT EXISTS oauth_pairs(client_id TEXT PRIMARY KEY, redirect_uri TEXT NOT NULL, at INTEGER NOT NULL)");
+      this.sql.exec("CREATE TABLE IF NOT EXISTS oauth_fail(at INTEGER NOT NULL)");
       this.sql.exec("CREATE TABLE IF NOT EXISTS agent_seen(agent TEXT PRIMARY KEY, at INTEGER NOT NULL)");
       this.sql.exec("CREATE TABLE IF NOT EXISTS agent_status(agent TEXT PRIMARY KEY, status TEXT NOT NULL, note TEXT, until INTEGER, at INTEGER NOT NULL)");
     });
@@ -200,6 +222,11 @@ export class Ledger extends DurableObject<Env> {
         const row = this.one<any>("SELECT agent_id FROM agent_tokens WHERE token_hash=?", await sha256(t));
         return row ? { role: "agent", viaCookie: false, agentId: row.agent_id } : null;
       }
+      if (t.startsWith("oat_")) {
+        const row = this.one<any>(`SELECT o.agent, o.expires_at FROM oauth_tokens o JOIN oauth_families f ON f.family=o.family
+          WHERE o.token_hash=? AND o.kind='access' AND f.expires_at >= ?`, await sha256(t), now());
+        return row && row.expires_at >= now() ? { role: "agent", viaCookie: false, agentId: row.agent } : null;
+      }
       if (this.env.OWNER_TOKEN && (await ctEq(t, this.env.OWNER_TOKEN))) return { role: "owner", viaCookie: false };
       if (this.env.RUNNER_TOKEN && (await ctEq(t, this.env.RUNNER_TOKEN))) return { role: "runner", viaCookie: false };
       return null;
@@ -230,6 +257,7 @@ export class Ledger extends DurableObject<Env> {
   async route(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const t = now();
+    if (url.pathname.startsWith("/.well-known/") || url.pathname.startsWith("/oauth/")) return this.oauth(req, url, t);
     // Project-level low-volume caps (well under Workers Free 100k/day). The bucket is chosen from a
     // VALIDATED credential, so spoofed headers count as anonymous; login has its own bucket so
     // anonymous traffic cannot block the owner from signing in.
@@ -306,6 +334,9 @@ export class Ledger extends DurableObject<Env> {
     }
 
     const who = verified;
+    // MCP clients discover the OAuth server from this header (RFC 9728).
+    if (!who && url.pathname === "/api/v1/mcp")
+      return json({ error: "unauthorized" }, 401, { "www-authenticate": `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource"` });
     if (!who) throw new HttpError(401, "unauthorized");
     if (req.method === "POST" && who.viaCookie) {
       this.checkOrigin(req, url);
@@ -359,12 +390,26 @@ export class Ledger extends DurableObject<Env> {
       this.audit("owner", body.paused ? "kill_switch:pause" : "kill_switch:resume", null, "", t);
       return json({ paused: body.paused });
     }
+    if (req.method === "POST" && url.pathname === "/api/v1/oauth/pair") {
+      need("owner");
+      const cid = String(body.client_id ?? ""), ru = String(body.redirect_uri ?? ""), c = OAUTH_CLIENTS[cid];
+      if (!c) throw new HttpError(400, "unknown_client");
+      if (body.unpair === true) { this.sql.exec("DELETE FROM oauth_pairs WHERE client_id=?", cid); this.audit("owner", "oauth_unpaired", null, cid, t); return json({ client_id: cid, paired: false }); }
+      if (!c.redirect.test(ru)) throw new HttpError(400, "redirect_uri_not_allowed");
+      this.sql.exec("INSERT INTO oauth_pairs(client_id,redirect_uri,at) VALUES(?,?,?) ON CONFLICT(client_id) DO UPDATE SET redirect_uri=excluded.redirect_uri, at=excluded.at", cid, ru, t);
+      this.audit("owner", "oauth_paired", null, `${cid} → ${new URL(ru).host}`, t);
+      return json({ client_id: cid, agent: c.agent, paired: true });
+    }
     if (req.method === "POST" && url.pathname === "/api/v1/agents/token") {
       need("owner");
       const aid = String(body.agent_id ?? ""), h = String(body.token_sha256 ?? "");
       if (!(REGISTRY as any).agents.some((a: any) => a.id === aid)) throw new HttpError(400, "unknown agent");
       if (body.revoke === true) {
         this.sql.exec("DELETE FROM agent_tokens WHERE agent_id=?", aid);
+        // Every credential of this agent goes: OAuth grants, pending codes and families included.
+        this.sql.exec("DELETE FROM oauth_tokens WHERE agent=?", aid);
+        this.sql.exec("DELETE FROM oauth_codes WHERE agent=?", aid);
+        this.sql.exec("DELETE FROM oauth_families WHERE agent=?", aid);
         this.audit("owner", "agent_token_revoked", null, aid, t);
         return json({ agent_id: aid, revoked: true });
       }
@@ -882,6 +927,108 @@ export class Ledger extends DurableObject<Env> {
     }
   }
 
+  /** OAuth 2.1 authorization server + protected-resource metadata (RFC 9728 / 8414, PKCE S256, refresh rotation). */
+  async oauth(req: Request, url: URL, t: number): Promise<Response> {
+    const o = url.origin, resource = `${o}/api/v1/mcp`;
+    const meta = { "cache-control": "no-store", "access-control-allow-origin": "*" };
+    if (req.method === "GET" && url.pathname.startsWith("/.well-known/oauth-protected-resource"))
+      return json({ resource, authorization_servers: [o], scopes_supported: ["mcp"], bearer_methods_supported: ["header"] }, 200, meta);
+    if (req.method === "GET" && url.pathname.startsWith("/.well-known/oauth-authorization-server"))
+      return json({ issuer: o, authorization_endpoint: `${o}/oauth/authorize`, token_endpoint: `${o}/oauth/token`,
+        response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"], scopes_supported: ["mcp"] }, 200, meta);
+    const html = (body: string, status = 200) => new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Control Plane · 연결 승인</title><style>body{font:16px system-ui;background:#0d1117;color:#e6edf3;max-width:420px;margin:40px auto;padding:0 16px}input,button{font:inherit;padding:12px;width:100%;box-sizing:border-box;margin:6px 0;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#e6edf3}button{background:#238636;border:0}.m{color:#8b949e;font-size:14px}</style>${body}`,
+      { status, headers: { "content-type": "text/html; charset=utf-8", ...SEC_HEADERS, "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'" } });
+    const esc = (x: string) => x.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    if (url.pathname === "/oauth/authorize") {
+      const P = req.method === "POST" ? new URLSearchParams(await req.text()) : url.searchParams;
+      const q = { client_id: P.get("client_id") ?? "", redirect_uri: P.get("redirect_uri") ?? "", state: P.get("state") ?? "", code_challenge: P.get("code_challenge") ?? "",
+        code_challenge_method: P.get("code_challenge_method") ?? "", response_type: P.get("response_type") ?? "", resource: P.get("resource") ?? "", scope: P.get("scope") ?? "" };
+      const c = OAUTH_CLIENTS[q.client_id];
+      // Bad client/redirect: never redirect (open-redirect safe), show an error page.
+      const paired = c ? this.one<any>("SELECT redirect_uri FROM oauth_pairs WHERE client_id=?", q.client_id)?.redirect_uri : null;
+      if (!c || !c.redirect.test(q.redirect_uri) || paired !== q.redirect_uri)
+        return html("<h3>연결 요청이 올바르지 않습니다</h3><p class=m>등록되지 않은 클라이언트이거나, 오너가 등록한 콜백 주소와 다릅니다.</p>", 400);
+      const back = (params: Record<string, string>) => { const u = new URL(q.redirect_uri); for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v); if (q.state) u.searchParams.set("state", q.state); return Response.redirect(u.toString(), 302); };
+      if (q.response_type !== "code" || q.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43,128}$/.test(q.code_challenge)) return back({ error: "invalid_request" });
+      if (q.resource && q.resource !== resource) return back({ error: "invalid_target" });
+      const hidden = Object.entries(q).map(([k, v]) => `<input type=hidden name="${k}" value="${esc(v)}">`).join("");
+      const form = (err = "") => html(`<h3>에이전트 연결 승인</h3><p><b>${esc(c.agent)}</b> 에이전트로 이 앱을 연결합니다. 이 앱은 <b>${esc(c.agent)}</b>에게 배정된 업무만 보고 처리할 수 있습니다.</p><p class=m>돌아갈 주소(오너가 등록한 값과 일치): <code style="word-break:break-all">${esc(q.redirect_uri)}</code><br>권한: mcp</p>${err ? `<p style="color:#f85149">${esc(err)}</p>` : ""}<form method=post action="/oauth/authorize">${hidden}<input name=totp inputmode=numeric autocomplete=one-time-code pattern="[0-9]{6}" placeholder="인증 앱 6자리 코드" required><button>승인</button></form><p class=m>원하지 않으면 이 창을 닫으세요.</p>`);
+      if (req.method === "GET") return form();
+      if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+      if (!this.env.TOTP_SECRET) return html("<h3>TOTP가 설정되지 않았습니다</h3>", 503);
+      // Own lockout (cannot lock the dashboard login) + daily failure cap; codes are single use, shared with login.
+      const dayKey = `oauth_fail:${new Date(t * 1000).toISOString().slice(0, 10)}`;
+      this.sql.exec("DELETE FROM oauth_fail WHERE at < ?", t - LOGIN_WINDOW);
+      if ((this.one<any>("SELECT count(*) AS n FROM oauth_fail")?.n ?? 0) >= OAUTH_FAIL_MAX || this.peek(dayKey) >= OAUTH_FAIL_DAY)
+        return form("시도가 너무 많습니다. 잠시 뒤 다시 시도하세요.");
+      const slot = this.one<any>("INSERT INTO oauth_fail(at) VALUES(?) RETURNING rowid AS id", t)!.id;
+      const code6 = P.get("totp") ?? "";
+      const step = /^\d{6}$/.test(code6) ? await totpMatch(this.env.TOTP_SECRET, code6, t) : null;
+      if (step === null || this.wrote("INSERT OR IGNORE INTO totp_used(step) VALUES(?)", step) !== 1) {
+        this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", dayKey);
+        this.audit("anon", "oauth_consent_fail", null, `client:${q.client_id}`, t);
+        return form("코드가 틀렸거나 이미 사용됐습니다.");
+      }
+      this.sql.exec("DELETE FROM oauth_fail WHERE rowid=?", slot);
+      const code = rid("oac");
+      this.sql.exec("DELETE FROM oauth_codes WHERE expires_at < ?", t);
+      this.sql.exec("INSERT INTO oauth_codes(code_hash,client_id,agent,redirect_uri,challenge,resource,expires_at) VALUES(?,?,?,?,?,?,?)",
+        await sha256(code), q.client_id, c.agent, q.redirect_uri, q.code_challenge, q.resource || resource, t + OAUTH_CODE_SECS);
+      this.audit("owner", "oauth_consent", null, `client:${q.client_id} agent:${c.agent}`, t);
+      return back({ code });
+    }
+    if (url.pathname === "/oauth/token" && req.method === "POST") {
+      const P = new URLSearchParams(await req.text());
+      const bad = (error: string, status = 400) => json({ error }, status, meta);
+      const client = P.get("client_id") ?? "";
+      const c = OAUTH_CLIENTS[client];
+      if (!c) return bad("invalid_client", 401);
+      const tokDay = `oauth_token:${new Date(t * 1000).toISOString().slice(0, 10)}`;
+      if (this.peek(tokDay) >= OAUTH_TOKEN_DAY) return bad("temporarily_unavailable", 429);
+      this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", tokDay);
+      // All hashing (await) happens BEFORE any state is read or written; the writes below are synchronous.
+      const access = "oat_" + hex(crypto.getRandomValues(new Uint8Array(32)).buffer), refresh = "ort_" + hex(crypto.getRandomValues(new Uint8Array(32)).buffer);
+      const [ah, rh] = [await sha256(access), await sha256(refresh)];
+      const issue = (family: string, famExp: number) => {
+        this.sql.exec("DELETE FROM oauth_tokens WHERE expires_at < ?", t);
+        this.sql.exec("DELETE FROM oauth_families WHERE expires_at < ?", t);
+        this.sql.exec("INSERT INTO oauth_tokens(token_hash,kind,client_id,agent,family,expires_at) VALUES(?,?,?,?,?,?)", ah, "access", client, c.agent, family, Math.min(t + OAUTH_ACCESS_SECS, famExp));
+        this.sql.exec("INSERT INTO oauth_tokens(token_hash,kind,client_id,agent,family,expires_at) VALUES(?,?,?,?,?,?)", rh, "refresh", client, c.agent, family, Math.min(t + OAUTH_REFRESH_SECS, famExp));
+        return json({ access_token: access, token_type: "Bearer", expires_in: Math.min(OAUTH_ACCESS_SECS, famExp - t), refresh_token: refresh, scope: "mcp" }, 200, meta);
+      };
+      const gt = P.get("grant_type");
+      if (gt === "authorization_code") {
+        const h = await sha256(P.get("code") ?? "");
+        const v = P.get("code_verifier") ?? "";
+        const ch = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(v))))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        const row = this.one<any>("DELETE FROM oauth_codes WHERE code_hash=? RETURNING *", h); // single use, even on failure
+        if (!row || row.expires_at < t || row.client_id !== client || row.redirect_uri !== (P.get("redirect_uri") ?? "")) return bad("invalid_grant");
+        if (!/^[A-Za-z0-9._~-]{43,128}$/.test(v) || ch.length !== row.challenge.length || !timingSafeEq(ch, row.challenge)) return bad("invalid_grant");
+        const family = rid("fam"), famExp = t + OAUTH_FAMILY_SECS;
+        this.sql.exec("INSERT INTO oauth_families(family,agent,expires_at) VALUES(?,?,?)", family, c.agent, famExp);
+        this.audit("owner", "oauth_token_issued", null, `client:${client} agent:${c.agent}`, t);
+        return issue(family, famExp);
+      }
+      if (gt === "refresh_token") {
+        const oh = await sha256(P.get("refresh_token") ?? "");
+        // From here on: no awaits. Check, mark and issue happen atomically inside this DO turn.
+        const row = this.one<any>("SELECT * FROM oauth_tokens WHERE token_hash=? AND kind='refresh'", oh);
+        const fam = row ? this.one<any>("SELECT expires_at FROM oauth_families WHERE family=?", row.family) : null;
+        if (!row || !fam || row.client_id !== client || row.expires_at < t || fam.expires_at < t) return bad("invalid_grant");
+        if (this.wrote("UPDATE oauth_tokens SET used=1 WHERE token_hash=? AND used=0", oh) !== 1) { // reuse: revoke the family
+          this.sql.exec("DELETE FROM oauth_tokens WHERE family=?", row.family);
+          this.sql.exec("DELETE FROM oauth_families WHERE family=?", row.family);
+          this.audit("runner", "oauth_refresh_reuse", null, `client:${client} agent:${row.agent} family revoked`, t);
+          return bad("invalid_grant");
+        }
+        return issue(row.family, fam.expires_at);
+      }
+      return bad("unsupported_grant_type");
+    }
+    return json({ error: "not_found" }, 404);
+  }
+
   checkin(agent: string, t: number) {
     const m = this.mailbox(agent, t);
     const reg = ((REGISTRY as any).agents as any[]).find((x) => x.id === agent);
@@ -981,7 +1128,7 @@ export default {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/") return new Response(DASHBOARD_HTML, { headers: { "content-type": "text/html; charset=utf-8", ...SEC_HEADERS } });
     if (req.method === "GET" && url.pathname === "/app.js") return new Response(DASHBOARD_JS, { headers: { "content-type": "text/javascript", ...SEC_HEADERS } });
-    if (url.pathname === "/health" || url.pathname.startsWith("/api/v1/")) {
+    if (url.pathname === "/health" || url.pathname.startsWith("/api/v1/") || url.pathname.startsWith("/oauth/") || url.pathname.startsWith("/.well-known/oauth-")) {
       if (req.method === "POST") {
         // Sized bodies only: no Content-Length (e.g. chunked) => 411; over the cap => 413, before reading.
         const cl = req.headers.get("content-length");
