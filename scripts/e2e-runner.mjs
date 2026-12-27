@@ -35,7 +35,7 @@ ok("echo round trip succeeded", a.state === "succeeded" && a.result?.echo === "h
 ok("sysinfo succeeded", b.state === "succeeded" && /Darwin/.test(b.result?.stdout || ""));
 ok("repo_status inside allowlist succeeded", c.state === "succeeded" && /## /.test(c.result?.stdout || ""), JSON.stringify(c.result));
 ok("repo_status outside allowlist failed closed", d.state === "failed" && d.result?.error === "path_outside_allowlist", JSON.stringify(d.result));
-ok("orca.status minimised output", e.state === "succeeded" && "runtime_state" in (e.result || {}) && !JSON.stringify(e.result).includes("token"), JSON.stringify(e.result));
+ok("orca.status minimised output", e.state === "succeeded" && typeof e.result?.runtime_state === "string" && !JSON.stringify(e.result).includes("token"), JSON.stringify(e.result));
 
 // 2. cloud offline: runner must not execute, tasks stay queued in cloud
 const tOff = await add("smoke.echo", "queued while runner offline", { text: "later" });

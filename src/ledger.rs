@@ -192,7 +192,7 @@ impl Ledger {
         }
         // An approved grant for this task travels with the lease; it is consumed on `started`.
         let grant: Option<String> = tx
-            .query_row("SELECT nonce FROM approvals WHERE task_id=?1 AND status='approved' AND expires_at>=?2",
+            .query_row("SELECT nonce FROM approvals WHERE task_id=?1 AND kind='native_approval' AND status='approved' AND expires_at>=?2",
                 params![id, now], |r| r.get(0)).optional()?;
         tx.commit()?;
         let mut t = self.get(&id)?;
@@ -242,7 +242,7 @@ impl Ledger {
             if capability(&action) == Some(false) {
                 if let Some(nonce) = payload.get("grant_nonce").and_then(Value::as_str) {
                     let n = tx.execute(
-                        "UPDATE approvals SET status='consumed' WHERE nonce=?1 AND task_id=?2 AND status='approved'
+                        "UPDATE approvals SET status='consumed' WHERE nonce=?1 AND task_id=?2 AND kind='native_approval' AND status='approved'
                          AND args_digest=?3 AND action=?4 AND expires_at>=?5",
                         params![nonce, task_id, adigest, action, now])?;
                     if n != 1 {
@@ -289,7 +289,8 @@ impl Ledger {
             "approve" | "deny" | "answer" => {
                 let (nonce, att, dg) = (s("nonce"), s("attempt_id"), s("args_digest"));
                 let want_kind = if kind == "answer" { "business_question" } else { "native_approval" };
-                let new_status = if kind == "deny" { "denied" } else { "approved" };
+                // Answered business questions never become an execution grant.
+                let new_status = match kind.as_str() { "deny" => "denied", "answer" => "answered", _ => "approved" };
                 let answer = d.get("answer").and_then(Value::as_str).map(|a| a.chars().take(1000).collect::<String>());
                 // Atomic one-shot match on task/run/action/args-digest/expiry/nonce.
                 let n = tx.execute(

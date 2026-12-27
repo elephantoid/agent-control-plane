@@ -20,6 +20,8 @@ Mac: agentd runner ──outbound HTTPS polling (Bearer runner)─────�
 ./scripts/start.sh                         # runner -> http://127.0.0.1:8787 (current session only)
 ./scripts/start.sh https://agent-control-plane.finnews-rec-worker.workers.dev   # runner -> live
 ./scripts/stop.sh
+./scripts/launchd-install.sh <URL>     # 로그인 시 자동 시작 (LaunchAgent dev.agent-control-plane.runner, log ~/.agentd/logs/runner.log)
+./scripts/launchd-uninstall.sh
 ./scripts/test-all.sh [BASE_URL]           # cargo + contract(local agentd & DO) + runner e2e
 ```
 

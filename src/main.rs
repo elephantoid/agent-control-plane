@@ -27,6 +27,15 @@ fn creds() -> Value {
     serde_json::from_str(&s).unwrap_or_else(|_| die("bad credentials file"))
 }
 
+/// Credentials are only ever sent over https, or plain http to an exact loopback host. No userinfo.
+fn check_url(raw: &str) -> String {
+    let u = reqwest::Url::parse(raw).unwrap_or_else(|_| die("invalid --url"));
+    let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    let ok = (u.scheme() == "https" || (u.scheme() == "http" && loopback)) && u.username().is_empty() && u.password().is_none();
+    if !ok { die("--url must be https:// or http:// to an exact loopback host, without userinfo"); }
+    raw.trim_end_matches('/').to_string()
+}
+
 fn die(m: &str) -> ! { eprintln!("agentd: {m}"); std::process::exit(2) }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
@@ -71,10 +80,7 @@ async fn main() {
         }
         Some("runner") => {
             let c = creds();
-            let url = flag(&args, "--url").unwrap_or_else(|| die("--url required"));
-            if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")) {
-                die("runner URL must be https:// or loopback http");
-            }
+            let url = check_url(&flag(&args, "--url").unwrap_or_else(|| die("--url required")));
             let repos = std::env::var("AGENTD_REPOS").unwrap_or_else(|_| std::env::current_dir().unwrap().display().to_string());
             let gate = actions::Gate { repos: repos.split(':').filter_map(|r| std::fs::canonicalize(r).ok()).collect(), orca_bin: actions::resolve_bin("orca") };
             let j = runner::Journal::open(home().join("journal.db").to_str().unwrap()).unwrap();
@@ -91,8 +97,9 @@ async fn main() {
         }
         Some("task") => {
             let c = creds();
-            let url = flag(&args, "--url").unwrap_or_else(|| die("--url required"));
-            let pos: Vec<&String> = args.iter().skip(2).filter(|a| !a.starts_with("--") && Some(*a) != flag(&args, "--url").as_ref()).collect();
+            let raw_url = flag(&args, "--url").unwrap_or_else(|| die("--url required"));
+            let url = check_url(&raw_url);
+            let pos: Vec<&String> = args.iter().skip(2).filter(|a| !a.starts_with("--") && **a != raw_url).collect();
             let http = reqwest::Client::new();
             let tok = c["owner_token"].as_str().unwrap_or_else(|| die("owner_token"));
             let resp = match pos.first().map(|s| s.as_str()) {

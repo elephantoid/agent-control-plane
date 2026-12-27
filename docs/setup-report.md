@@ -20,7 +20,11 @@ Live e2e 범위: echo/sysinfo/repo_status/orca.status 왕복, 허용 경로 밖(
 ## Follow-up (2026-12-27, owner 요청)
 - TOTP 로그인 추가(Authy/Google Authenticator), 세션 7일, 로그인 잠금. 계약 테스트 local DO 40/40, **live 40/40**.
 - Owner 실기기 모바일 로그인(owner token) 확인 완료 → iPhone PENDING 해소.
-- 커밋·GitHub 공개 push·MIT 라이선스·launchd 상주: owner 승인.
+- 커밋·GitHub 공개 push·MIT 라이선스·launchd 상주: owner 승인 → 완료. Repo https://github.com/elephantoid/agent-control-plane (branch `feat/phase3-bootstrap`, PR 미생성).
+- launchd: `dev.agent-control-plane.runner` (바이너리 `~/.agentd/bin/agentd`, KeepAlive). live `orca.status` → `runtime_state: ready` 확인.
+- 자동 보안 리뷰 9건 반영: 승인/답변 kind 분리(답변은 실행 grant 불가), TOTP 실패 슬롯 동기 예약(TOCTOU), 잠금은 TOTP에만, 익명/인증 cap 분리, Content-Length 선검사, git `core.fsmonitor`/hooks 비활성 + 정확한 repo root만, URL 파싱 검증(https 또는 정확한 loopback, userinfo 금지).
+- 버그 수정: `orca status` 출력이 4KB 절단 후 파싱돼 null 반환 → 전체 파싱(256KB 상한) + 파싱 실패 시 failed. 이전 e2e가 키 존재만 확인해 놓쳤음 → 타입 검증으로 강화.
+- 테스트: cargo 9/9, contract local DO 40/40 · agentd 29/29(+1 SKIP) · **live 40/40**, e2e local DO 17/17. live e2e는 상주 runner와 경합하므로 local DO에서만 실행.
 
 ## 비용
 추가 비용 0원 근거: Workers Free 무료 한도 내 저용량(프로젝트 cap 20,000 req/일), DO SQLite·workers.dev만 사용, Queue/R2/D1/유료 API 미사용, 의존성은 crates.io/npm 무료. **Cloudflare 계정 플랜은 API로 확인 못 함(UNKNOWN)** — wrangler 토큰이 암호화 저장돼 복호화하지 않음. 대시보드 Billing에서 Workers Free/결제수단 여부 확인 필요.

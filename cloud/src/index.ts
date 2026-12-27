@@ -151,11 +151,14 @@ export class Ledger extends DurableObject<Env> {
   async route(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const t = now();
-    // Project-level low-volume cap (well under Workers Free 100k/day).
+    // Project-level low-volume caps (well under Workers Free 100k/day). Anonymous traffic has its own
+    // smaller bucket so it cannot exhaust the owner/runner budget.
     const day = new Date().toISOString().slice(0, 10);
-    this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", day);
-    const cap = Number(this.env.DAILY_REQUEST_CAP ?? "20000");
-    if ((this.one<any>("SELECT n FROM usage WHERE day=?", day)?.n ?? 0) > cap) throw new HttpError(429, "daily_cap");
+    const authed = (req.headers.get("authorization") ?? "").startsWith("Bearer ") || /__Host-acp=/.test(req.headers.get("cookie") ?? "");
+    const bucket = authed ? day : `${day}:anon`;
+    this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", bucket);
+    const cap = authed ? Number(this.env.DAILY_REQUEST_CAP ?? "20000") : 5000;
+    if ((this.one<any>("SELECT n FROM usage WHERE day=?", bucket)?.n ?? 0) > cap) throw new HttpError(429, "daily_cap");
 
     if (req.method === "GET" && url.pathname === "/health") return json({ ok: true, protocol: PROTOCOL, mode: "hybrid" });
 
@@ -170,19 +173,25 @@ export class Ledger extends DurableObject<Env> {
 
     if (req.method === "POST" && url.pathname === "/api/v1/login") {
       this.checkOrigin(req, url);
-      // Brute-force guard: global failure budget (single owner) for both factors.
-      this.sql.exec("DELETE FROM login_fail WHERE at < ?", t - LOGIN_WINDOW);
-      if ((this.one<any>("SELECT count(*) AS n FROM login_fail")?.n ?? 0) >= LOGIN_MAX_FAILS) throw new HttpError(429, "login_locked");
+      // Brute-force guard for the 6-digit factor: the failure slot is reserved synchronously
+      // (before any await) so concurrent requests cannot all pass the count check; it is released on success.
+      // The 128-bit owner token is not locked, so the owner keeps a recovery path.
       let okLogin = false;
       if (typeof body.totp === "string" && this.env.TOTP_SECRET) {
+        this.sql.exec("DELETE FROM login_fail WHERE at < ?", t - LOGIN_WINDOW);
+        if ((this.one<any>("SELECT count(*) AS n FROM login_fail")?.n ?? 0) >= LOGIN_MAX_FAILS) throw new HttpError(429, "login_locked");
+        const slot = this.one<any>("INSERT INTO login_fail(at) VALUES(?) RETURNING rowid AS id", t)!.id;
         const step = await totpMatch(this.env.TOTP_SECRET, body.totp, t);
         // Each 30s step is accepted once (replay protection).
-        if (step !== null && this.wrote("INSERT OR IGNORE INTO totp_used(step) VALUES(?)", step) === 1) okLogin = true;
+        if (step !== null && this.wrote("INSERT OR IGNORE INTO totp_used(step) VALUES(?)", step) === 1) {
+          okLogin = true;
+          this.sql.exec("DELETE FROM login_fail WHERE rowid=?", slot);
+        }
         this.sql.exec("DELETE FROM totp_used WHERE step < ?", Math.floor(t / 30) - 10);
       } else if (typeof body.token === "string" && this.env.OWNER_TOKEN) {
         okLogin = await ctEq(body.token, this.env.OWNER_TOKEN);
       }
-      if (!okLogin) { this.sql.exec("INSERT INTO login_fail(at) VALUES(?)", t); throw new HttpError(401, "unauthorized"); }
+      if (!okLogin) throw new HttpError(401, "unauthorized");
       const sid = rid("ses"), csrf = rid("csrf");
       this.sql.exec("DELETE FROM sessions WHERE expires_at < ?", t);
       this.sql.exec("INSERT INTO sessions(id_hash,csrf,expires_at) VALUES(?,?,?)", await sha256(sid), csrf, t + SESSION_SECS);
@@ -255,7 +264,7 @@ export class Ledger extends DurableObject<Env> {
       const n = this.wrote(`UPDATE tasks SET state='leased', attempt_id=?, lease_token=?, lease_runner=?, lease_expires_at=?,
         reason=NULL, version=version+1, updated_at=? WHERE id=? AND state='queued'`, att, lease, runner, t + LEASE_SECS, t, row.id);
       if (n !== 1) throw new HttpError(409, "claim race");
-      const g = this.one<any>("SELECT nonce FROM approvals WHERE task_id=? AND status='approved' AND expires_at>=?", row.id, t);
+      const g = this.one<any>("SELECT nonce FROM approvals WHERE task_id=? AND kind='native_approval' AND status='approved' AND expires_at>=?", row.id, t);
       return { ...this.get(row.id), lease_token: lease, grant_nonce: g?.nonce ?? null };
     });
   }
@@ -277,7 +286,7 @@ export class Ledger extends DurableObject<Env> {
       if (!to) throw new HttpError(400, "event type");
       if (typ !== "heartbeat" && !allowed(r.state, to)) throw new HttpError(409, `invalid_transition ${r.state}->${to}`);
       if (typ === "started" && CAPABILITIES[r.action] === false && typeof payload.grant_nonce === "string") {
-        const n = this.wrote(`UPDATE approvals SET status='consumed' WHERE nonce=? AND task_id=? AND status='approved'
+        const n = this.wrote(`UPDATE approvals SET status='consumed' WHERE nonce=? AND task_id=? AND kind='native_approval' AND status='approved'
           AND args_digest=? AND action=? AND expires_at>=?`, payload.grant_nonce, taskId, r.args_digest, r.action, t);
         if (n !== 1) throw new HttpError(409, "grant_invalid_or_consumed");
       }
@@ -313,7 +322,7 @@ export class Ledger extends DurableObject<Env> {
         const answer = typeof d.answer === "string" ? d.answer.slice(0, 1000) : null;
         const n = this.wrote(`UPDATE approvals SET status=?, answer=? WHERE nonce=? AND task_id=? AND attempt_id=? AND kind=?
           AND args_digest=? AND action=? AND status='pending' AND expires_at>=?`,
-          kind === "deny" ? "denied" : "approved", answer, s("nonce"), taskId, s("attempt_id"), wantKind, s("args_digest"), r.action, t);
+          kind === "deny" ? "denied" : kind === "answer" ? "answered" : "approved", answer, s("nonce"), taskId, s("attempt_id"), wantKind, s("args_digest"), r.action, t);
         if (n !== 1 || r.args_digest !== s("args_digest")) throw new HttpError(409, "approval_mismatch_or_used");
         to = kind === "deny" ? "failed" : "queued";
       } else if (kind === "cancel") to = "cancelled";
@@ -333,6 +342,10 @@ export default {
     if (req.method === "GET" && url.pathname === "/") return new Response(DASHBOARD_HTML, { headers: { "content-type": "text/html; charset=utf-8", ...SEC_HEADERS } });
     if (req.method === "GET" && url.pathname === "/app.js") return new Response(DASHBOARD_JS, { headers: { "content-type": "text/javascript", ...SEC_HEADERS } });
     if (url.pathname === "/health" || url.pathname.startsWith("/api/v1/")) {
+      const len = Number(req.headers.get("content-length") ?? "0");
+      if (req.method === "POST" && (!Number.isFinite(len) || len > MAX_BODY || (len === 0 && req.headers.has("transfer-encoding")))) {
+        return json({ error: "body_too_large_or_unsized" }, 413);
+      }
       if (!env.OWNER_TOKEN || !env.RUNNER_TOKEN) {
         // Fail closed: no secrets configured => only health answers.
         if (url.pathname !== "/health") return json({ error: "not_configured" }, 503);

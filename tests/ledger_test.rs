@@ -116,3 +116,20 @@ fn transition_table_rejects_terminal_exits() {
     assert!(allowed("outcome_unknown", "queued"));
     assert!(!allowed("outcome_unknown", "running"));
 }
+
+#[test]
+fn answered_question_is_not_an_execution_grant() {
+    let mut l = l();
+    l.create_task("demo", "smoke.approval_demo", json!({}), 100).unwrap();
+    let c = l.claim("r1", 101).unwrap().unwrap();
+    l.event(&ev(&c, "s", "started", json!({})), 102).unwrap();
+    l.event(&ev(&c, "w", "waiting_input", json!({"prompt":"which?"})), 103).unwrap();
+    let q = l.pending_approvals().unwrap().pop().unwrap();
+    assert_eq!(q["kind"], "business_question");
+    let d = json!({"task_id": c["id"], "kind":"answer", "nonce": q["nonce"], "attempt_id": q["attempt_id"], "args_digest": q["args_digest"], "answer":"A"});
+    assert_eq!(l.decide(&d, 104).unwrap()["state"], "queued");
+    let c2 = l.claim("r1", 105).unwrap().unwrap();
+    assert!(c2["grant_nonce"].is_null(), "an answer must not travel as an approval grant");
+    let forged = json!({"event_id":"s2","task_id":c2["id"],"attempt_id":c2["attempt_id"],"lease_token":c2["lease_token"],"type":"started","payload":{"grant_nonce": q["nonce"]}});
+    assert!(l.event(&forged, 106).is_err(), "answered nonce cannot be consumed as a grant");
+}

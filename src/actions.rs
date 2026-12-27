@@ -44,7 +44,8 @@ impl Gate {
             return Err("path_not_absolute".into());
         }
         let c = p.canonicalize().map_err(|_| "path_not_found".to_string())?;
-        if !self.repos.iter().any(|r| c == *r || c.starts_with(r)) {
+        // Exact allowlisted roots only (no nested paths) to keep repo config under owner control.
+        if !self.repos.iter().any(|r| c == *r) {
             return Err("path_outside_allowlist".into());
         }
         if !c.join(".git").exists() {
@@ -67,17 +68,19 @@ impl Gate {
             "smoke.repo_status" => {
                 let raw = args.get("path").and_then(Value::as_str).unwrap_or("");
                 match self.check_repo(raw) {
-                    Ok(p) => fixed("git", &["status", "--porcelain=v1", "-b"], Some(&p)).await,
+                    Ok(p) => fixed("git", &["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
+                        "--no-optional-locks", "status", "--porcelain=v1", "-b"], Some(&p)).await,
                     Err(e) => Outcome::Fail(e),
                 }
             }
             "orca.status" => match &self.orca_bin {
                 None => Outcome::Fail("orca_not_installed".into()),
-                Some(bin) => match fixed(bin.to_str().unwrap_or("orca"), &["status", "--json"], None).await {
+                Some(bin) => match fixed_cap(bin.to_str().unwrap_or("orca"), &["status", "--json"], None, 256 * 1024).await {
                 // Data minimisation: forward only readiness fields.
                 Outcome::Ok(v) => {
                     let raw = v["stdout"].as_str().unwrap_or("");
-                    let j: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+                    let Ok(j) = serde_json::from_str::<Value>(raw) else { return Outcome::Fail("orca_output_unparseable".into()) };
+                    if !j["result"]["runtime"]["state"].is_string() { return Outcome::Fail("orca_status_shape_unknown".into()); }
                     Outcome::Ok(json!({
                         "ok": j["ok"], "runtime_state": j["result"]["runtime"]["state"],
                         "app_running": j["result"]["app"]["running"], "app_version": j["result"]["runtime"]["appVersion"],
@@ -98,8 +101,13 @@ impl Gate {
 }
 
 async fn fixed(prog: &str, argv: &[&str], cwd: Option<&Path>) -> Outcome {
+    fixed_cap(prog, argv, cwd, MAX_OUTPUT).await
+}
+
+async fn fixed_cap(prog: &str, argv: &[&str], cwd: Option<&Path>, cap: usize) -> Outcome {
     let mut c = tokio::process::Command::new(prog);
-    c.args(argv).kill_on_drop(true).env_clear().env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    c.args(argv).kill_on_drop(true).env_clear().env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0");
     if let Ok(h) = std::env::var("HOME") {
         c.env("HOME", h);
     }
@@ -109,7 +117,7 @@ async fn fixed(prog: &str, argv: &[&str], cwd: Option<&Path>) -> Outcome {
     match tokio::time::timeout(Duration::from_secs(20), c.output()).await {
         Ok(Ok(o)) => {
             let mut s = String::from_utf8_lossy(&o.stdout).to_string();
-            s.truncate(MAX_OUTPUT);
+            s.truncate(cap);
             if o.status.success() {
                 Outcome::Ok(json!({"stdout": s, "exit": 0}))
             } else {
