@@ -11,7 +11,7 @@
 | scout | Orca | 구직 | 식별만 | manual | manual_required | false | cv-agent raw/facts/Notion 수정 금지 가드 |
 | duet | Claude | 전략·기획 | 조사: **무료 후보** | Claude Code cloud scheduled task API trigger (preview) | manual_required | false | 구독 쿼터 사용, usage credits OFF 필수, 결과는 run이 Worker 호출. 테스트는 별도 승인 |
 | dot | ChatGPT | 접수·운영 | 조사: manual_only | Gmail/Slack/GitHub 이벤트 task만 | manual_required | false | 범용 trigger API 없음, custom MCP는 Business+, OpenAI API는 유료 |
-| muse | 미확정 | 개인 지원·웹 | 조사: unknown | 미확인 | manual_required | false | owner가 플랫폼 식별 필요 |
+| muse | Meta | 개인 지원·웹 | 식별됨(owner), 조사: manual_only | 공식 외부 trigger API 없음 | manual_required | false | 비공식 보도상 예약 작업 존재, 공식 API·과금 미확인 |
 | gemini | Gemini | 공개 리서치 | 조사: manual_only (앱) | 앱 내부 예약만 | manual_required | false | custom MCP는 미국 계정 한정, free API/CLI는 데이터 학습 조건 승인 필요 |
 
 ## Adapters

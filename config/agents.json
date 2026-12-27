@@ -82,7 +82,7 @@
       "auth_status": "unverified",
       "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "RESEARCHED (docs only, not tested): supported_free_candidate. Uses subscription quota (100 API fires/h/account, 30/task); zero cost only with usage credits OFF. Custom MCP connector does not wake Claude. Needs owner approval to create a scheduled task + store fire token as Worker secret. Sources: code.claude.com/docs/en/routines, platform.claude.com/docs/en/api/claude-code/routines-fire"
+      "reason": "Owner identified 2026-12-27: Claude AI agent assistant. RESEARCHED (docs only, not tested): supported_free_candidate. Uses subscription quota (100 API fires/h/account, 30/task); zero cost only with usage credits OFF. Custom MCP connector does not wake Claude. Needs owner approval to create a scheduled task + store fire token as Worker secret. Sources: code.claude.com/docs/en/routines, platform.claude.com/docs/en/api/claude-code/routines-fire"
     },
     {
       "id": "dot",
@@ -99,16 +99,16 @@
     },
     {
       "id": "muse",
-      "platform": "unknown",
+      "platform": "meta",
       "role": "개인 지원 및 웹 작업",
       "capabilities": [],
-      "trigger_mode": "unsupported",
-      "result_mode": "manual",
+      "trigger_mode": "unsupported (no official external trigger/webhook API found)",
+      "result_mode": "in-app only",
       "interactive_input": "manual_required",
       "auth_status": "unverified",
       "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "RESEARCHED: unknown. Platform must be identified by the owner; no official 'Muse' webhook/Event Hooks API found (unofficial reports of a Meta 'Muse' agent, low confidence)."
+      "reason": "Owner identified 2026-12-27: Meta AI agent assistant. Only unofficial reports of scheduled/event-driven background tasks; no official external trigger API or cost terms verified -> manual_only."
     },
     {
       "id": "gemini",
