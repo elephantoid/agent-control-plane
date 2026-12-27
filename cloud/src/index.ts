@@ -344,9 +344,11 @@ export default {
     if (req.method === "GET" && url.pathname === "/") return new Response(DASHBOARD_HTML, { headers: { "content-type": "text/html; charset=utf-8", ...SEC_HEADERS } });
     if (req.method === "GET" && url.pathname === "/app.js") return new Response(DASHBOARD_JS, { headers: { "content-type": "text/javascript", ...SEC_HEADERS } });
     if (url.pathname === "/health" || url.pathname.startsWith("/api/v1/")) {
-      const len = Number(req.headers.get("content-length") ?? "0");
-      if (req.method === "POST" && (!Number.isFinite(len) || len > MAX_BODY || (len === 0 && req.headers.has("transfer-encoding")))) {
-        return json({ error: "body_too_large_or_unsized" }, 413);
+      if (req.method === "POST") {
+        // Sized bodies only: no Content-Length (e.g. chunked) => 411; over the cap => 413, before reading.
+        const cl = req.headers.get("content-length");
+        if (cl === null || !/^\d+$/.test(cl)) return json({ error: "length_required" }, 411);
+        if (Number(cl) > MAX_BODY) return json({ error: "body_too_large" }, 413);
       }
       if (!env.OWNER_TOKEN || !env.RUNNER_TOKEN) {
         // Fail closed: no secrets configured => only health answers.

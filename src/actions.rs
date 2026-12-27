@@ -68,8 +68,19 @@ impl Gate {
             "smoke.repo_status" => {
                 let raw = args.get("path").and_then(Value::as_str).unwrap_or("");
                 match self.check_repo(raw) {
-                    Ok(p) => fixed("git", &["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
-                        "--no-optional-locks", "status", "--porcelain=v1", "-b"], Some(&p)).await,
+                    Ok(p) => {
+                        // Fail closed if repo/global config defines anything git could execute during status.
+                        match fixed("git", &["config", "--list", "--name-only", "--includes"], Some(&p)).await {
+                            Outcome::Ok(v) => {
+                                if let Some(k) = v["stdout"].as_str().unwrap_or("").lines().find(|k| dangerous_git_key(k)) {
+                                    return Outcome::Fail(format!("repo_config_executable_key:{k}"));
+                                }
+                            }
+                            _ => return Outcome::Fail("repo_config_unreadable".into()),
+                        }
+                        fixed("git", &["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
+                            "--no-optional-locks", "status", "--porcelain=v1", "-b", "--ignore-submodules=all"], Some(&p)).await
+                    }
                     Err(e) => Outcome::Fail(e),
                 }
             }
@@ -100,6 +111,14 @@ impl Gate {
     }
 }
 
+/// Config keys that make git run external programs during a worktree comparison.
+pub fn dangerous_git_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    (k.starts_with("filter.") && (k.ends_with(".clean") || k.ends_with(".smudge") || k.ends_with(".process")))
+        || (k.starts_with("diff.") && (k.ends_with(".textconv") || k.ends_with(".command")))
+        || matches!(k.as_str(), "core.fsmonitor" | "core.sshcommand" | "core.pager" | "diff.external" | "core.askpass")
+}
+
 async fn fixed(prog: &str, argv: &[&str], cwd: Option<&Path>) -> Outcome {
     fixed_cap(prog, argv, cwd, MAX_OUTPUT).await
 }
@@ -126,5 +145,15 @@ async fn fixed_cap(prog: &str, argv: &[&str], cwd: Option<&Path>, cap: usize) ->
         }
         Ok(Err(e)) => Outcome::Fail(format!("spawn: {}", e.kind())),
         Err(_) => Outcome::Fail("timeout".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dangerous_git_key;
+    #[test]
+    fn flags_executable_git_config() {
+        for k in ["filter.lfs.clean", "filter.x.process", "core.fsmonitor", "diff.foo.textconv", "core.sshCommand"] { assert!(dangerous_git_key(k), "{k}"); }
+        for k in ["user.name", "core.editor", "remote.origin.url", "filter.lfs.required"] { assert!(!dangerous_git_key(k), "{k}"); }
     }
 }
