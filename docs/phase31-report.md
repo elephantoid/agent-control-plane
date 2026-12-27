@@ -101,3 +101,12 @@ Findings from real use:
 - The `*/10` cron with precheck stays on as a backstop.
 - Measured on a real Sentinel task: registration → woken +18 s → running +31 s → succeeded **+41 s** (before: up to 10 min per step).
 - Emoji: a single U+FE0F after a pictograph or keycap, and a ZWJ between pictographs, are no longer flagged. Stacked selectors, the U+E0100–E01EF supplement and a ZWJ next to letters still go to review.
+
+### Newton verified (eval task, 2026-12-27)
+- `tsk_674013ef…`: registered at 14:41:29Z → woken +22 s → running +40 s → succeeded **+133 s**. All five Orca bots are now VERIFIED_SCHEDULED. The finance path still has no real-data run, because the owner chooses that data.
+- Newton's findings on the local planner (qwen3:14b, n=1 per request, temperature 0):
+  - Format is solid: 5/5 valid JSON, every capability tag in the registered list, warm latency 3–9 s.
+  - Routing meaning is weak: "신규 JD 검토" went to `review` (Atlas) instead of `career` (Scout). `validate()` only checks that the tag exists, so this passes the gate.
+  - Plans are shallow: they come out as single tasks instead of following the pack chains.
+  - The clarifying question came back in English.
+- Implication: when a workflow pack matches, the deterministic pack plan is better than the LLM plan. Candidate change: rules first, LLM only when no pack matches.
