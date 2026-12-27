@@ -28,7 +28,8 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:#0b0d11;
 <p class="mut">세션: HttpOnly · Secure · SameSite=Strict 쿠키, 7일. 15분 내 10회 실패 시 잠금.</p><p id="loginErr" class="mut"></p></section>
 <div id="app" class="hidden">
 <section class="card"><b>무엇을 해드릴까요?</b>
-<div class="row"><textarea id="nl" rows="3" maxlength="2000" placeholder="예: 이 저장소의 문제를 분석하고 수정한 뒤 보안 검증까지 해줘"></textarea></div>
+<div class="row"><textarea id="nl" rows="3" maxlength="2000" aria-describedby="nlHint" placeholder="예: 이 저장소의 문제를 분석하고 수정한 뒤 보안 검증까지 해줘"></textarea></div>
+<p id="nlHint" class="mut">금지 사항(전송·게시·삭제·결제·push·merge·제출)은 적지 않아도 됩니다. 모든 작업에 봇 공통 안전 규칙으로 함께 전달되고, 필요하면 봇이 먼저 묻습니다.</p>
 <div class="row"><button id="nlGo">요청</button><label class="mut"><input type="checkbox" id="nlRules"> 규칙 기반만</label><span id="nlMsg" class="mut"></span></div></section>
 <section class="card"><b>요청·계획</b><div id="requests"></div></section>
 <section class="card"><b>에이전트·Runner</b> <button id="pause" class="sec">전체 일시정지</button><div id="paused" class="mut"></div><div id="runners" class="mut"></div></section>
