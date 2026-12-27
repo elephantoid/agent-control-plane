@@ -570,7 +570,7 @@ export class Ledger extends DurableObject<Env> {
     if (!WRITERS.has(r.assignee) || !this.one("SELECT 1 AS x FROM task_deps WHERE task_id=?", taskId)) return true;
     if (!String(r.reason ?? "").startsWith("input_gate:passed")) return false;
     const want = String(r.reason).split("|digest=")[1];
-    return !want || want === this.inputsDigestSync(taskId);
+    return !!want && want === this.inputsDigestSync(taskId); // no digest ⇒ not approved (fail closed)
   }
   inputsDigestSync(taskId: string): string {
     // cheap, synchronous FNV-1a over the decoded inputs; binds an approval to the exact bytes reviewed
@@ -582,7 +582,8 @@ export class Ledger extends DurableObject<Env> {
     const r = this.one<any>("SELECT state, assignee, reason, request_id FROM tasks WHERE id=?", taskId);
     if (!r || r.state !== "queued" || !WRITERS.has(r.assignee)) return;
     if (!this.one("SELECT 1 AS x FROM task_deps WHERE task_id=?", taskId)) return;          // no upstream output
-    if (String(r.reason ?? "").startsWith("input_gate:passed")) return;
+    const prev = String(r.reason ?? "");
+    if (prev.startsWith("input_gate:passed") && prev.split("|digest=")[1] === this.inputsDigestSync(taskId)) return; // else re-evaluate
     const inputs = this.depInputs(taskId);
     const g = inputGate(inputs);
     const dg = this.inputsDigestSync(taskId);

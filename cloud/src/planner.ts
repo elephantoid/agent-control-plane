@@ -121,16 +121,23 @@ export function decodeStrings(v: unknown, out: string[] = []): string[] {
   else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { out.push(k); decodeStrings(x, out); }
   return out;
 }
-/** NFKC, drop zero-width/format characters, collapse whitespace. */
-export const canonText = (s: string) => s.normalize("NFKC").replace(/[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, "").replace(/\s+/g, " ");
+/** Default-ignorable / format characters (zero-width, bidi controls, tag characters, soft hyphen…). */
+const IGNORABLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+/** Two canonical forms, so a zero-width character can neither split nor join a pattern unnoticed. */
+export const canonForms = (s: string): [string, string] => {
+  const n = s.normalize("NFKC");
+  return [n.replace(IGNORABLE, "").replace(/\s+/g, " "), n.replace(IGNORABLE, " ").replace(/\s+/g, " ")];
+};
 export function inputGate(texts: string[]): GateResult {
   const raw = texts.join("\n");
   if (raw.length > GATE_MAX_CHARS) return { verdict: "reject", rule: "too_large" };
-  const all = canonText(raw);
-  if (SECRET_RX.test(all)) return { verdict: "reject", rule: "secret_in_input" };
-  if (INJECTION_RX.test(all)) return { verdict: "review", rule: "injection_pattern" };
-  if (DANGEROUS_CMD_RX.test(all)) return { verdict: "review", rule: "dangerous_command" };
+  const forms = canonForms(raw);
+  const hit = (rx: RegExp) => forms.some((f) => rx.test(f));
+  if (hit(SECRET_RX)) return { verdict: "reject", rule: "secret_in_input" };
+  if (hit(INJECTION_RX)) return { verdict: "review", rule: "injection_pattern" };
+  if (hit(DANGEROUS_CMD_RX)) return { verdict: "review", rule: "dangerous_command" };
+  if (new RegExp(IGNORABLE.source, "u").test(raw.normalize("NFKC"))) return { verdict: "review", rule: "invisible_format_chars" };
   return { verdict: "pass" };
 }
 /** Sentinel's review must start with this line; anything else counts as REJECT (fail-closed). */
-export const reviewVerdict = (text: string) => /^\s*VERDICT:\s*APPROVE\b/i.test(text.normalize("NFKC")) ? "approve" : "reject";
+export const reviewVerdict = (text: string) => /^\s*VERDICT:\s*APPROVE\b/i.test(canonForms(text)[0]) ? "approve" : "reject";
