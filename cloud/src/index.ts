@@ -252,7 +252,8 @@ export class Ledger extends DurableObject<Env> {
         this.sql.exec("DELETE FROM totp_used WHERE step < ?", Math.floor(t / 30) - 10);
       }
       if (method === "none" && typeof body.token === "string") method = "token";
-      this.audit("anon", okLogin ? `login_ok:${method}` : `login_fail:${method}`, null, clientKey(req.headers.get("cf-connecting-ip")), t);
+      // Success is an owner action (owner retention class, main audit list); only failures are anonymous.
+      this.audit(okLogin ? "owner" : "anon", okLogin ? `login_ok:${method}` : `login_fail:${method}`, null, clientKey(req.headers.get("cf-connecting-ip")), t);
       if (!okLogin) {
         for (const k of [loginKeys.client, loginKeys.all]) this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", k);
         throw new HttpError(401, "unauthorized");

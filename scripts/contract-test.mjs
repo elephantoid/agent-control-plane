@@ -112,6 +112,13 @@ ok("matching protocol header accepted", (await call("GET", "/api/v1/tasks", { to
 
 // --- cloud-only: browser session, Origin + CSRF
 if (mode === "hybrid") {
+  const t0 = Math.floor(Date.now() / 1000) - 1;
+  await call("POST", "/api/v1/login", { body: { token: O }, headers: { origin: BASE } });
+  const a = (await call("GET", "/api/v1/tasks", { tok: O })).j;
+  ok("successful login recorded as owner in main audit list", a.audit?.some((x) => x.actor === "owner" && x.action === "login_ok:token"));
+  ok("login successes absent from anonymous list", !(a.audit_logins ?? []).some((x) => x.at >= t0 && String(x.action).startsWith("login_ok")));
+}
+if (mode === "hybrid") {
   if (C.totp_secret && (await call("GET", "/api/v1/login-methods")).j?.totp) {
     const b32 = (s) => { const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = 0, v = 0; const o = [];
       for (const c of s) { v = (v << 5) | A.indexOf(c); bits += 5; if (bits >= 8) { o.push((v >>> (bits - 8)) & 255); bits -= 8; } } return Buffer.from(o); };
