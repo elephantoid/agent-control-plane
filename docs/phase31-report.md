@@ -110,3 +110,9 @@ Findings from real use:
   - Plans are shallow: they come out as single tasks instead of following the pack chains.
   - The clarifying question came back in English.
 - Implication: when a workflow pack matches, the deterministic pack plan is better than the LLM plan. Candidate change: rules first, LLM only when no pack matches.
+
+### Approval release flow + Duet/Muse connection check (2026-12-27)
+- `approval_required` → dashboard **승인** (TOTP step-up) → released to the agent with a single-use approval bound to the inputs digest; **거절** → cancelled, and dependents are blocked. Tests: 124/124 (13 new, covering approval).
+- The 5 ACP mailbox Orca prompts got rule 2a: act on `approved_effect` only, and payments, a direct push to main, installs and permission changes stay forbidden even with approval.
+- MCP tools now declare `readOnlyHint`/`destructiveHint`, which the Claude connector docs require. A local mock handshake (initialize → initialized 202 → tools/list → tools/call, GET 405) passed.
+- Duet (Claude): connectable through a custom connector (static Bearer) plus a scheduled task; there is no external wake, so latency equals the schedule. Muse (Meta AI): no end-user MCP, connector or webhook is documented, so treat it as UNSUPPORTED for now. See `docs/connect-duet-muse.md`.

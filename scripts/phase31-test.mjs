@@ -5,7 +5,7 @@
 // NOTE: registers throwaway sentinel (and forge/atlas, revoked at the end) mailbox tokens. On a live ledger, re-run
 // `agentd agent-token issue --agent sentinel --url <URL>` afterwards.
 import { readFileSync } from "node:fs";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 
 const BASE = (process.argv[2] || "http://127.0.0.1:8787").replace(/\/$/, "");
@@ -248,6 +248,64 @@ ok("MCP without token 401", (await call("POST", "/api/v1/mcp", { body: { jsonrpc
   ok("wakeups: empty while paused", (await call("GET", "/api/v1/wakeups", { tok: RN })).j.wake?.length === 0);
   await call("POST", "/api/v1/control", { tok: O, body: { paused: false } });
   await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: r.id } });
+}
+
+// --- Owner approval of external effects (dashboard flow, TOTP step-up)
+{
+  const b32 = (x) => { const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = 0, v = 0; const o = [];
+    for (const c of x) { v = (v << 5) | A.indexOf(c); bits += 5; if (bits >= 8) { o.push((v >>> (bits - 8)) & 255); bits -= 8; } } return Buffer.from(o); };
+  const code = (step) => { if (!C.totp_secret) return ""; const m = Buffer.alloc(8); m.writeUInt32BE(Math.floor(step / 2 ** 32), 0); m.writeUInt32BE(step >>> 0, 4);
+    const h = createHmac("sha1", b32(C.totp_secret)).update(m).digest(); const o = h[19] & 15; return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, "0"); };
+  // Step-up codes are single use (also across runs): try the ±1 window, else wait for the next 30 s step.
+  const approve = async (id, totp) => {
+    const send = (c) => call("POST", "/api/v1/decisions", { tok: O, body: { task_id: id, kind: "approve_effect", totp: c } });
+    if (totp !== undefined || !C.totp_secret) return send(totp ?? "");
+    for (let k = 0; k < 3; k++) {
+      const cur = Math.floor(Date.now() / 30000);
+      for (const st of [cur - 1, cur, cur + 1]) { const x = await send(code(st)); if (x.s !== 401) return x; }
+      await new Promise((res) => setTimeout(res, 30000 - (Date.now() % 30000) + 200));
+    }
+    return send(code(Math.floor(Date.now() / 30000)));
+  };
+  const tok = {};
+  for (const a of ["atlas", "forge"]) { tok[a] = "agt_" + randomBytes(32).toString("hex");
+    await call("POST", "/api/v1/agents/token", { tok: O, body: { agent_id: a, token_sha256: createHash("sha256").update(tok[a]).digest("hex") } }); }
+  tok.sentinel = AG;
+  const take = async (agent, reqId) => { let c = (await call("POST", "/api/v1/mailbox/claim", { tok: tok[agent] })).j?.task;
+    while (c && c.request_id !== reqId) { await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: c.id, kind: "cancel" } }); c = (await call("POST", "/api/v1/mailbox/claim", { tok: tok[agent] })).j?.task; }
+    return c; };
+  const finish = async (agent, c, text) => { for (const [type, payload] of [["started", {}], ["succeeded", { text }]])
+    await call("POST", "/api/v1/mailbox/events", { tok: tok[agent], body: { task_id: c.id, lease_token: c.lease_token, attempt_id: c.attempt_id, event_id: "evt_" + randomBytes(8).toString("hex"), type, payload } }); };
+  const r = await req("이 저장소의 버그를 수정해줘", "rules");
+  const merge = () => call("GET", `/api/v1/requests?id=${r.id}`, { tok: O }).then((x) => byStep(x.j.request, "merge"));
+  ok("approval: cannot approve before upstream steps finish", (await approve((await merge()).id)).j?.error === "dependencies_not_done");
+  for (const [agent, step, text] of [["atlas", "design", "design: bounds check in parser"], ["forge", "implement", "draft on branch fix/x"], ["sentinel", "verify", "PASS: tests 20/20"]]) {
+    const c = await take(agent, r.id); ok(`approval chain: ${agent} runs ${step}`, c?.step === step, JSON.stringify(c && { s: c.step })); if (c) await finish(agent, c, text);
+  }
+  ok("approval: forge does not see the unapproved effect step", !((await call("GET", "/api/v1/mailbox", { tok: tok.forge })).j.tasks.some((x) => x.step === "merge")));
+  if (C.totp_secret) ok("approval: wrong / missing code refused", (await approve((await merge()).id, "000000")).s === 401 && (await approve((await merge()).id, "")).s === 401);
+  const a1 = await approve((await merge()).id);
+  ok("approval: owner approves → released to the agent", a1.j?.outcome === "released" && a1.j.task.state === "queued", JSON.stringify(a1.j));
+  const mc = await take("forge", r.id);
+  ok("approval: claim carries the approved effect and the scoped rule", mc?.step === "merge" && mc.approved_effect?.effect && /OWNER APPROVED/.test(mc.rules) && /Never pay/.test(mc.rules));
+  if (mc) for (const [type, payload] of [["started", {}], ["failed", { error: "simulated" }]])
+    await call("POST", "/api/v1/mailbox/events", { tok: tok.forge, body: { task_id: mc.id, lease_token: mc.lease_token, attempt_id: mc.attempt_id, event_id: "evt_" + randomBytes(8).toString("hex"), type, payload } });
+  await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: mc?.id, kind: "retry" } });
+  ok("approval: single use — a retried effect needs a new approval", !((await call("GET", "/api/v1/mailbox", { tok: tok.forge })).j.tasks.some((x) => x.id === mc?.id)));
+  // direct tasks get the same risk rule; money movement is never handed to an agent
+  const mk = (title, brief, risk = "draft", assignee = "sentinel") => call("POST", "/api/v1/tasks", { tok: O, body: { title, action: "agent.work", assignee, args: { brief, risk } } }).then((x) => x.j.task);
+  const d1 = await mk("결과 정리", "메일로 발송");
+  ok("direct task with effect wording → approval_required", d1.state === "blocked" && d1.reason === "approval_required:external_effect" && d1.args.risk === "external_effect");
+  const d2 = await mk("구독 결제 진행", "월 구독료 결제");
+  const a2 = await approve(d2.id);
+  ok("approval: money movement → owner_manual, never released to an agent", a2.j?.outcome === "owner_manual" && a2.j.task.state === "blocked");
+  const dn = await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: d1.id, kind: "deny_effect" } });
+  ok("approval: deny → cancelled", dn.j?.task?.state === "cancelled");
+  ok("approval: approving a non-waiting task is refused", (await approve(d1.id)).j?.error === "not_awaiting_approval");
+  ok("approval: agents cannot approve", (await call("POST", "/api/v1/decisions", { tok: tok.forge, body: { task_id: d2.id, kind: "approve_effect" } })).s === 403);
+  for (const x of [d2]) await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: x.id, kind: "cancel" } });
+  await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: r.id } });
+  for (const a of ["atlas", "forge"]) await call("POST", "/api/v1/agents/token", { tok: O, body: { agent_id: a, revoke: true } });
 }
 
 // --- A runner cannot buy policy trust by labelling its proposal "rules"

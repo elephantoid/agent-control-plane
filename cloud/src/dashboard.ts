@@ -134,6 +134,21 @@ async function loadRequests(now){
       if (basis) c.append(el("div","mut", "   근거: " + basis));
       if (t.result?.text) c.append(el("pre","mut", String(t.result.text).slice(0, 800)));
       if (t.result?.error) c.append(el("div","mut", "   실패: " + t.result.error));
+      if (t.state === "blocked" && String(t.reason || "").startsWith("approval_required:")) {
+        const ready = t.depends_on.every(x => r.tasks.find(y => y.id === x)?.state === "succeeded");
+        if (!ready) { c.append(el("div","mut", "   🔐 선행 단계가 끝나면 승인할 수 있습니다 (결과를 본 뒤 승인).")); return; }
+        const row = el("div","row");
+        const code = el("input"); code.placeholder = "인증 코드 6자리"; code.inputMode = "numeric"; code.maxLength = 6; code.style.width = "9em";
+        const ok = el("button","", "🔐 승인: " + t.step);
+        ok.onclick = async () => {
+          try { const x = await api("/api/v1/decisions", { task_id: t.id, kind: "approve_effect", totp: code.value.trim() });
+            $("nlMsg").textContent = { released: " 승인됨 → 에이전트에 전달", owner_manual: " 승인됨 → 금전 이동은 오너가 직접 처리", manual_required: " 승인됨 → 자동 실행 불가 에이전트, 수동 처리" }[x.outcome] || " 승인됨"; }
+          catch (e) { alert(e.message === "totp_required" ? "인증 코드가 틀렸거나 이미 사용됐습니다. 다음 코드를 기다려 주세요." : e.message); }
+          load().catch(()=>{});
+        };
+        const no = el("button","sec","거절"); no.onclick = () => decide({ task_id: t.id, kind: "deny_effect" });
+        row.append(code, ok, no); c.append(el("div","mut","   승인하면 위 결과(현재 입력) 그대로 1회만 실행됩니다. 24시간 유효. 결제·송금은 승인해도 자동 실행하지 않습니다."), row);
+      }
     });
     if (!["cancelled"].includes(r.state)) { const b = el("button","sec","요청 중지"); b.onclick = async () => { await api("/api/v1/requests/cancel", {request_id: r.id}).catch(e => alert(e.message)); load().catch(()=>{}); }; c.append(b); }
     box.append(c);
