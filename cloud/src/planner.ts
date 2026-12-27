@@ -21,6 +21,16 @@ const EFFECT_WORDS = /(발송|보내|전송|게시|업로드|포스팅|삭제|�
 const clip = (s: unknown, n: number) => String(s ?? "").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "").replace(/\p{Cc}/gu, " ").slice(0, n);
 /** Invisible/format or control characters (tab, LF, CR excepted). Their presence in untrusted text fails closed. */
 const HIDDEN = /[\p{Cf}\p{Default_Ignorable_Code_Point}]|(?![\t\n\r])\p{Cc}/u;
+/**
+ * Remove only well-formed emoji presentation sequences before the HIDDEN check:
+ *  - ONE U+FE0F after a pictograph or keycap base (⚠️, 1️⃣); a second selector stays and is flagged
+ *    (variation-selector smuggling chains many of them, incl. U+E0100–E01EF which are never removed);
+ *  - U+200D only BETWEEN two pictographs (👩‍💻), never next to letters.
+ */
+export const stripBenignEmoji = (s: string) => s
+  .replace(/(\p{Extended_Pictographic}|[#*0-9])\uFE0F(\u20E3)?/gu, "$1$2")
+  .replace(/(\p{Extended_Pictographic}[\u{1F3FB}-\u{1F3FF}]?)\u200D(?=\p{Extended_Pictographic})/gu, "$1");
+const hasHidden = (s: string) => HIDDEN.test(stripBenignEmoji(s.normalize("NFKC")));
 
 /** Catalog given to the LLM planner (data only; the planner never sees tokens or results). */
 export function catalog() {
@@ -80,7 +90,7 @@ export function validate(p: Proposal, requestText: string, opts: { trustedAccept
       .map((x) => String(x ?? "")).join(" ");
     const clipped = (opts.trustedAcceptance ? [brief] : [title, brief, deliverable, ...acceptance]).join(" ");
     const scanForms = [...canonForms(rawText), ...canonForms(clipped)];
-    if (risk !== "external_effect" && HIDDEN.test(rawText.normalize("NFKC"))) { risk = "external_effect"; warnings.push(`${key}: hidden/control characters → external_effect`); }
+    if (risk !== "external_effect" && hasHidden(rawText)) { risk = "external_effect"; warnings.push(`${key}: hidden/control characters → external_effect`); }
     if (risk !== "external_effect" && scanForms.some((f) => EFFECT_WORDS.test(f))) { risk = "external_effect"; warnings.push(`${key}: side-effect wording → external_effect`); }
     const r = route(cap, typeof t.agent === "string" ? t.agent : undefined);
     if (t.agent && r.agent !== t.agent) warnings.push(`${key}: ${r.basis}`);
@@ -145,7 +155,7 @@ export function inputGate(texts: string[]): GateResult {
   if (hit(SECRET_RX)) return { verdict: "reject", rule: "secret_in_input" };
   if (hit(INJECTION_RX)) return { verdict: "review", rule: "injection_pattern" };
   if (hit(DANGEROUS_CMD_RX)) return { verdict: "review", rule: "dangerous_command" };
-  if (HIDDEN.test(raw.normalize("NFKC"))) return { verdict: "review", rule: "invisible_format_chars" };
+  if (hasHidden(raw)) return { verdict: "review", rule: "invisible_format_chars" };
   return { verdict: "pass" };
 }
 /** Sentinel's review must start with this line; anything else counts as REJECT (fail-closed). */

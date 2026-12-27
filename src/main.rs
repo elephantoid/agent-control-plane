@@ -203,8 +203,10 @@ async fn main() {
                 id: c["runner_id"].as_str().unwrap_or("mac-runner-1").to_string(),
                 http: reqwest::Client::builder().user_agent("agentd/0.1").build().unwrap(),
                 journal: j,
+                waker: runner::Waker::load(&home().join("orca-wake.json"), actions::resolve_bin("orca")),
                 gate,
             };
+            tracing::info!(wake = r.waker.as_ref().map(|w| w.map.len()).unwrap_or(0), "orca direct wake (0 = disabled)");
             tracing::info!(url = %r.base, runner = %r.id, "runner start (outbound polling)");
             r.run_forever(args.iter().any(|a| a == "--once")).await;
         }

@@ -33,7 +33,8 @@
    - The gate scans the decoded strings the agent will read: JSON-decoded, NFKC, then two forms (default-ignorable/format characters removed, and replaced by a space), whitespace collapsed; any such character alone sends the input to review. The reviewer gets the full input in a separate field, fenced by a per-review nonce, with angle brackets escaped. The approval is bound to a digest of exactly those inputs, and a pass without a matching digest is not a pass (old approvals are re-evaluated). Claims fail closed: only a task whose gate passed can be handed out.
    The gate runs when the dependency succeeds and again before a mailbox list or claim.
 8. **Routing prefers specialisation:** a lower index of the tag in `capability_tags` means a better fit, so a `code` step goes to Forge (primary skill) rather than Atlas (secondary).
-9. **Local mode** (`agentd serve`) keeps the v0.1 contract plus schema v3, dependency- and pause-aware claims. NL intake and mailboxes are hybrid-only: the ledger of record is Cloudflare.
+9. **Orca direct wake:** the runner reads `/api/v1/wakeups` and calls `orca automations run` with a UUID from its own local map; no webhook or third party. Cron stays on as a backstop.
+10. **Local mode** (`agentd serve`) keeps the v0.1 contract plus schema v3, dependency- and pause-aware claims. NL intake and mailboxes are hybrid-only: the ledger of record is Cloudflare.
 
 ## Consequences
 - Only agents with a verified wake path are `enabled`. Today that is Sentinel only, so most plan steps park as `manual_required` until their adapter is verified. This is deliberate: an unverified agent that never answers would otherwise hold a step forever.

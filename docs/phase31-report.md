@@ -91,3 +91,13 @@ Findings from real use:
 - The gate flagged U+FE0F (emoji variation selector) in Atlas's report. This is deliberately kept: variation selectors are a known channel for smuggling hidden payloads. Cost: one Sentinel review (~10 min).
 - Latency: one cron tick (≤10 min) per step; a 4-step chain took 42 min. Sentinel noted it cannot re-fetch raw bytes for code-point scanning (inputs arrive escaped).
 - Status changes: atlas, forge and scout move from UNVERIFIED to VERIFIED_SCHEDULED. Newton is still UNVERIFIED: its finance pack needs owner-chosen local data.
+
+### Orca direct wake (2026-12-27, owner request: no webhook or external tool)
+- The local runner polls `GET /api/v1/wakeups` every 30 s. This endpoint is runner-only; owners and agents get 403, and it returns nothing while the ledger is paused.
+- For each agent that has a claimable task (gate-passed, deps done) and nothing leased or running, the runner calls `orca automations run <uuid> --json`:
+  - The UUID comes only from the local `~/.agentd/orca-wake.json` (0600). The server sends agent ids, and the runner only looks them up.
+  - The command uses fixed argv, a cleared env and no shell.
+  - Each agent has a 5-minute cooldown.
+- The `*/10` cron with precheck stays on as a backstop.
+- Measured on a real Sentinel task: registration → woken +18 s → running +31 s → succeeded **+41 s** (before: up to 10 min per step).
+- Emoji: a single U+FE0F after a pictograph or keycap, and a ZWJ between pictographs, are no longer flagged. Stacked selectors, the U+E0100–E01EF supplement and a ZWJ next to letters still go to review.
