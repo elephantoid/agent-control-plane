@@ -45,7 +45,7 @@ impl Gate {
         }
         let c = p.canonicalize().map_err(|_| "path_not_found".to_string())?;
         // Exact allowlisted roots only (no nested paths) to keep repo config under owner control.
-        if !self.repos.iter().any(|r| c == *r) {
+        if !self.repos.contains(&c) {
             return Err("path_outside_allowlist".into());
         }
         if !c.join(".git").exists() {
@@ -325,7 +325,7 @@ mod tests {
         let path = d.join(".git/config");
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend_from_slice(b"[pad \"");
-        bytes.extend(std::iter::repeat(0xffu8).take(3000));
+        bytes.extend(std::iter::repeat_n(0xffu8, 3000));
         bytes.extend_from_slice(b"\"]\n    k = 1\n[filter \"evil\"]\n    clean = touch /tmp/acp-pwned\n");
         std::fs::write(&path, bytes).unwrap();
         let g = Gate { repos: vec![d.canonicalize().unwrap()], orca_bin: None };

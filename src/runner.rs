@@ -103,6 +103,9 @@ pub struct Runner {
 #[derive(Debug)]
 pub enum NetErr {
     Unreachable,
+    // Read only through the derived `Debug` in `run_forever`'s `tracing::warn!(?e, ..)`;
+    // dead_code ignores derived impls, but the status code is the operational signal in that log.
+    #[allow(dead_code, reason = "read via derived Debug in the backoff log")]
     Status(u16),
 }
 
