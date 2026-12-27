@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex, nofollow">
+<title>Agent Control Plane</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<!-- LOGIN (server-side TOTP / owner token session; nothing here is mocked) -->
+<div class="login-wrap hidden" id="loginView">
+  <section class="card login-card" aria-labelledby="loginHeading">
+    <div class="card-header"><span class="fw-600" id="loginHeading">Owner 로그인</span><span class="xs mono mut">ACP v2.1</span></div>
+    <div class="card-body stack" style="gap:12px">
+      <div id="totpBox" class="stack" style="gap:6px">
+        <label class="xs sec" for="totp">인증 앱(Authy · Google Authenticator)의 6자리 코드</label>
+        <input id="totp" class="input" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="6" placeholder="123456">
+        <div class="row"><button type="button" class="btn btn-approve" id="totpBtn">로그인</button><button type="button" class="btn btn-sm" id="useTok">owner token 사용</button></div>
+      </div>
+      <div id="tokBox" class="stack hidden" style="gap:6px">
+        <label class="xs sec" for="tok">Owner token (비상용)</label>
+        <input id="tok" class="input" type="password" autocomplete="off">
+        <div class="row"><button type="button" class="btn btn-approve" id="loginBtn">로그인</button></div>
+      </div>
+      <p class="xs mut">세션: HttpOnly · Secure · SameSite=Strict 쿠키, 7일. 15분 내 10회 실패 시 잠금.</p>
+      <p class="xs" id="loginErr" role="alert"></p>
+    </div>
+  </section>
+</div>
+
+<div id="appView" class="hidden">
+  <header class="topbar" role="banner">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 12 12" fill="none"><rect x="1.5" y="1.5" width="4" height="4" stroke="#EDEDED" stroke-width="1.2"/><rect x="6.5" y="6.5" width="4" height="4" fill="#66C2A5"/></svg></span>
+      <span class="brand-full">AGENT CONTROL PLANE</span><span class="brand-short" title="Agent Control Plane">ACP</span>
+    </div>
+    <div class="topbar-right">
+      <button type="button" class="pill-btn" id="pollBtn" title="지금 새로고침"><span class="dot dot-off" id="pollDot"></span><span id="pollText">POLL</span></button>
+      <button type="button" class="pause-btn" id="pauseBtn" aria-pressed="false" aria-describedby="pauseScope"><span class="dot dot-success" id="pauseDot"></span><span id="pauseText">PAUSE ALL</span></button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="탐색">
+      <div><div class="nav-label">Navigation</div><nav class="nav-list" id="sidebarNav"></nav></div>
+      <div><div class="nav-label">Domain Workspaces</div><div class="nav-list" id="workspaceList"></div></div>
+    </aside>
+
+    <main class="center-pane" id="centerPane">
+      <div class="paused-banner" id="pausedBanner" role="status">
+        <span><strong>전체 일시정지 중</strong> — <span id="pauseScope">새 수임(claim)과 에이전트 깨우기만 멈춥니다. 이미 실행 중인 작업은 끝까지 진행되고, 요청 접수·승인·취소는 계속 가능합니다.</span></span>
+        <button type="button" class="btn btn-sm" id="resumeBtn">재개</button>
+      </div>
+      <div class="err-banner hidden" id="netErr" role="alert"></div>
+      <div id="centerRoot" aria-live="polite"></div>
+    </main>
+
+    <aside class="detail-pane" id="detailPane" aria-label="승인 상세">
+      <div class="row-between" style="border-bottom:1px solid var(--border);padding-bottom:10px">
+        <span class="xs mono sec fw-600" id="detailTitle">APPROVAL DETAIL</span>
+        <button type="button" class="btn btn-sm mobile-close-btn" id="closeDetailBtn">닫기</button>
+      </div>
+      <div id="detailRoot" class="stack"></div>
+    </aside>
+  </div>
+
+  <footer class="health-strip" role="contentinfo" aria-label="원장 상태">
+    <div class="health-items" id="healthStrip"></div>
+    <span class="xs mut" id="updatedAt"></span>
+  </footer>
+
+  <nav class="bottom-nav" aria-label="모바일 탐색"><div class="bottom-nav-inner" id="bottomNav"></div></nav>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

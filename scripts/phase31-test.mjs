@@ -415,6 +415,22 @@ for (const r of [llm, pk, nopk]) if (r?.id) await call("POST", "/api/v1/requests
   let parsed = true; try { new Function(src); } catch { parsed = false; }
   ok("dashboard app.js parses", parsed && src.includes("\\p{Cf}")); }
 
+// --- UI v2.1: static assets, CSP unchanged, no mock / unsafe sinks, agent status fields
+{ const page = await fetch(BASE + "/"), html = await page.text();
+  const css = await fetch(BASE + "/app.css"), js = await fetch(BASE + "/app.js").then((x) => x.text());
+  const csp = page.headers.get("content-security-policy") || "";
+  ok("ui: CSP keeps script-src 'self' only", /script-src 'self';/.test(csp) && !/unsafe-eval/.test(csp) && /frame-ancestors 'none'/.test(csp));
+  ok("ui: no inline <script> body in HTML", !/<script>(?!\s*<\/script>)/.test(html) && html.includes('<script src="/app.js"></script>'));
+  ok("ui: /app.css served as text/css with security headers", css.ok && /text\/css/.test(css.headers.get("content-type") || "") && css.headers.get("x-content-type-options") === "nosniff");
+  ok("ui: no innerHTML / eval / external URLs in client", !/innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function/.test(js) && !/https?:\/\/(?!www\.w3\.org)/.test(js + html));
+  ok("ui: no prototype mock leftovers", !/Simulate|mockDigest|auditor|Math\.random/.test(js + html));
+  ok("ui: failed step-up (401 totp_required) does not log the owner out", /r\.status === 401 && j\.error !== "totp_required"/.test(js));
+  ok("ui: TOTP cleared when the approval target changes", /if \(S\.sel !== it\.key\) \{ S\.totp = ""/.test(js) && /prev && prev !== dg/.test(js));
+  ok("ui: approve_effect echoes server inputs_digest + totp", /kind: "approve_effect", totp: S\.totp, inputs_digest: view\.inputs_digest/.test(js));
+  const st = await call("GET", "/api/v1/tasks", { tok: O });
+  const a0 = st.j.agents?.[0] || {};
+  ok("ui: agents carry runnability + liveness fields", ["last_pull", "last_checkin", "availability", "current_task", "queued"].every((k) => k in a0) && st.j.agents.length === 9); }
+
 // Cleanup: leave no synthetic work parked in the ledger.
 for (const r of [...Object.values(made), unk, inj, rr]) if (r?.id) await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: r.id } });
 console.log(`\n# ${pass} passed, ${fail} failed`);

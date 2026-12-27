@@ -5,7 +5,7 @@
   "compatibility_date": "2025-09-01",
   "workers_dev": true,
   "preview_urls": false,
-  "rules": [{ "type": "Text", "globs": ["**/*.sql"], "fallthrough": true }],
+  "rules": [{ "type": "Text", "globs": ["**/*.sql", "**/ui/*.html", "**/ui/*.css", "**/ui/*.txt"], "fallthrough": true }],
   "durable_objects": { "bindings": [{ "name": "LEDGER", "class_name": "Ledger" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Ledger"] }],
   "vars": { "DAILY_REQUEST_CAP": "20000", "RUNNER_ID": "mac-runner-1" },
