@@ -151,13 +151,15 @@ export class Ledger extends DurableObject<Env> {
   async route(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const t = now();
-    // Project-level low-volume caps (well under Workers Free 100k/day). Anonymous traffic has its own
-    // smaller bucket so it cannot exhaust the owner/runner budget.
+    // Project-level low-volume caps (well under Workers Free 100k/day). The bucket is chosen from a
+    // VALIDATED credential, so spoofed headers count as anonymous; login has its own bucket so
+    // anonymous traffic cannot block the owner from signing in.
     const day = new Date().toISOString().slice(0, 10);
-    const authed = (req.headers.get("authorization") ?? "").startsWith("Bearer ") || /__Host-acp=/.test(req.headers.get("cookie") ?? "");
-    const bucket = authed ? day : `${day}:anon`;
+    const verified = await this.auth(req, url);
+    const isLogin = url.pathname === "/api/v1/login";
+    const [bucket, cap] = verified ? [day, Number(this.env.DAILY_REQUEST_CAP ?? "20000")]
+      : isLogin ? [`${day}:login`, 2000] : [`${day}:anon`, 5000];
     this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", bucket);
-    const cap = authed ? Number(this.env.DAILY_REQUEST_CAP ?? "20000") : 5000;
     if ((this.one<any>("SELECT n FROM usage WHERE day=?", bucket)?.n ?? 0) > cap) throw new HttpError(429, "daily_cap");
 
     if (req.method === "GET" && url.pathname === "/health") return json({ ok: true, protocol: PROTOCOL, mode: "hybrid" });
@@ -201,7 +203,7 @@ export class Ledger extends DurableObject<Env> {
       return json({ totp: !!this.env.TOTP_SECRET, token: true });
     }
 
-    const who = await this.auth(req, url);
+    const who = verified;
     if (!who) throw new HttpError(401, "unauthorized");
     if (req.method === "POST" && who.viaCookie) {
       this.checkOrigin(req, url);
