@@ -24,6 +24,9 @@ pub const CAPABILITIES: &[(&str, bool)] = &[
     ("agent.work", true),
 ];
 
+// Items allowed as `only used by tests/ledger_test.rs` are ledger contract surface the agentd
+// binary never calls; that test crate compiles this file via `#[path]`, so the lint fires only here.
+#[allow(dead_code, reason = "only used by tests/ledger_test.rs")]
 pub const STATES: &[&str] = &[
     "queued", "leased", "running", "waiting_input", "waiting_approval", "succeeded",
     "failed", "blocked", "outcome_unknown", "cancelled",
@@ -132,6 +135,7 @@ impl Ledger {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    #[allow(dead_code, reason = "only used by tests/ledger_test.rs")]
     pub fn create_task(&mut self, title: &str, action: &str, args: Value, now: i64) -> R<Value> {
         self.create_task_for(title, action, args, None, now)
     }
@@ -218,12 +222,14 @@ impl Ledger {
     }
 
     /// Record that `task_id` must wait for `depends_on` to succeed before it can be claimed.
+    #[allow(dead_code, reason = "only used by tests/ledger_test.rs")]
     pub fn add_dep(&self, task_id: &str, depends_on: &str) -> R<()> {
         self.conn.execute("INSERT OR IGNORE INTO task_deps(task_id,depends_on) VALUES(?1,?2)", params![task_id, depends_on])?;
         Ok(())
     }
 
     /// Kill switch: while paused, `claim` hands out nothing.
+    #[allow(dead_code, reason = "only used by tests/ledger_test.rs")]
     pub fn set_paused(&self, paused: bool) -> R<()> {
         self.conn.execute("INSERT INTO control(k,v) VALUES('paused',?1) ON CONFLICT(k) DO UPDATE SET v=?1", [if paused { "1" } else { "0" }])?;
         Ok(())
@@ -283,7 +289,16 @@ impl Ledger {
         if dup.is_some() {
             return Ok(json!({"duplicate": true}));
         }
-        let row: Option<(String, Option<String>, Option<String>, Option<i64>, String, String)> = tx
+        /// (state, attempt_id, lease_token, lease_expires_at, action, args_digest)
+        type TaskLeaseRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            String,
+            String,
+        );
+        let row: Option<TaskLeaseRow> = tx
             .query_row("SELECT state,attempt_id,lease_token,lease_expires_at,action,args_digest FROM tasks WHERE id=?1", [&task_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
             .optional()?;
