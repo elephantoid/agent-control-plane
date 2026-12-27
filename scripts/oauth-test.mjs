@@ -20,10 +20,18 @@ ok("AS metadata: S256 only, public client, no registration endpoint", as.code_ch
 const un = await fetch(BASE + "/api/v1/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
 ok("unauthenticated MCP → 401 with resource_metadata", un.status === 401 && /resource_metadata=/.test(un.headers.get("www-authenticate") ?? ""));
 
+const OWNER = vars.match(/^OWNER_TOKEN=(.*)$/m)?.[1].trim();
+const pair = (body) => fetch(BASE + "/api/v1/oauth/pair", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${OWNER}` }, body: JSON.stringify(body) });
 const verifier = b64u(randomBytes(32)), challenge = b64u(createHash("sha256").update(verifier).digest());
 const q = { client_id: "acp-dot", redirect_uri: REDIR, response_type: "code", code_challenge: challenge, code_challenge_method: "S256", state: "st123", resource: BASE + "/api/v1/mcp", scope: "mcp" };
+await pair({ client_id: "acp-dot", unpair: true });
+ok("before pairing: even a valid-looking chatgpt callback is refused", (await fetch(BASE + "/oauth/authorize?" + form(q), { redirect: "manual" })).status === 400);
+ok("pairing refuses a callback outside the client's pattern", (await pair({ client_id: "acp-dot", redirect_uri: "https://evil.example/cb" })).status === 400);
+ok("owner pairs the exact callback", (await (await pair({ client_id: "acp-dot", redirect_uri: REDIR })).json()).paired === true);
+ok("another chatgpt callback (not the paired one) is refused", (await fetch(BASE + "/oauth/authorize?" + form({ ...q, redirect_uri: "https://chatgpt.com/connector/oauth/OtherOne99" }), { redirect: "manual" })).status === 400);
 const g = await fetch(BASE + "/oauth/authorize?" + form(q), { redirect: "manual" });
-ok("authorize GET shows the TOTP consent page for agent dot", g.status === 200 && (await g.text()).includes("<b>dot</b>"));
+const gt = await g.text();
+ok("authorize GET shows the consent page: agent dot + the full callback", g.status === 200 && gt.includes("<b>dot</b>") && gt.includes(REDIR));
 ok("unknown client → error page, no redirect", (await fetch(BASE + "/oauth/authorize?" + form({ ...q, client_id: "evil" }), { redirect: "manual" })).status === 400);
 ok("foreign redirect_uri → error page, no redirect", (await fetch(BASE + "/oauth/authorize?" + form({ ...q, redirect_uri: "https://evil.example/cb" }), { redirect: "manual" })).status === 400);
 const plain = await fetch(BASE + "/oauth/authorize?" + form({ ...q, code_challenge_method: "plain" }), { redirect: "manual" });
@@ -48,4 +56,11 @@ const r1 = await (await post("/oauth/token", form({ grant_type: "refresh_token",
 ok("refresh rotates tokens", r1.access_token && r1.refresh_token && r1.refresh_token !== tk.refresh_token);
 ok("reusing the old refresh token → refused and family revoked", (await post("/oauth/token", form({ grant_type: "refresh_token", client_id: "acp-dot", refresh_token: tk.refresh_token }))).status === 400
   && (await fetch(BASE + "/api/v1/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${r1.access_token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) })).status === 401);
+// revoking the agent kills its OAuth grants too
+const a3 = await post("/oauth/authorize", form({ ...q, totp: await freshCode() }));
+const tk3 = await (await post("/oauth/token", form({ grant_type: "authorization_code", client_id: "acp-dot", code: new URL(a3.headers.get("location")).searchParams.get("code"), redirect_uri: REDIR, code_verifier: verifier }))).json();
+await fetch(BASE + "/api/v1/agents/token", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${OWNER}` }, body: JSON.stringify({ agent_id: "dot", revoke: true }) });
+ok("agent revoke also revokes OAuth access + refresh", (await fetch(BASE + "/api/v1/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${tk3.access_token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) })).status === 401
+  && (await post("/oauth/token", form({ grant_type: "refresh_token", client_id: "acp-dot", refresh_token: tk3.refresh_token }))).status === 400);
+await pair({ client_id: "acp-dot", unpair: true });
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
