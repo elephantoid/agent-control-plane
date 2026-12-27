@@ -353,6 +353,18 @@ export class Ledger extends DurableObject<Env> {
       this.audit("owner", "agent_token_registered", null, aid, t);
       return json({ agent_id: aid, registered: true });
     }
+    // Wake hints for the local runner: which agents have a task they could claim right now.
+    // The runner maps agent ids to Orca automations from its OWN local file; nothing here is executed.
+    if (req.method === "GET" && url.pathname === "/api/v1/wakeups") {
+      need("runner");
+      this.sweep(t);
+      const paused = this.one<any>("SELECT v FROM control WHERE k='paused'")?.v === "1";
+      const out = paused ? [] : (this.sql.exec("SELECT DISTINCT assignee AS a FROM tasks WHERE state='queued' AND action='agent.work' AND assignee IS NOT NULL").toArray() as any[])
+        .map((r) => ({ agent: String(r.a), ready: this.mailbox(String(r.a), t).tasks.length,
+          busy: !!this.one("SELECT 1 AS x FROM tasks WHERE assignee=? AND state IN ('leased','running')", r.a) }))
+        .filter((x) => x.ready > 0);
+      return json({ paused, wake: out });
+    }
     if (url.pathname.startsWith("/api/v1/mailbox") || url.pathname === "/api/v1/mcp") {
       need("agent");
       const agent = who.agentId!;

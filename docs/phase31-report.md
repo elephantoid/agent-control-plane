@@ -78,3 +78,26 @@ Worktrees are not treated as a sandbox.
 4. ChatGPT MCP Events wake; Claude Code routine fire for urgent work.
 5. Web Push for approvals and completions; per-agent usage view.
 6. Consider Workflows `waitForEvent` once a request spans days.
+
+## Addendum 2026-12-27 — first real multi-agent runs (owner API submission, Orca cron pickup)
+
+| Request | Steps (agent → result, UTC) |
+|---|---|
+| `req_001ee0c9…` clippy 경고 수정안 | design atlas ✅ 13:24:18 → input gate flagged `invisible_format_chars` → Sentinel review `VERDICT: APPROVE` 13:41 → implement forge ✅ 13:51:14 (worktree `fix/clippy-warnings`, uncommitted) → verify sentinel **PASS** 14:02 (clippy 0 warnings, 20/20 tests, gitleaks clean) → merge `approval_required` (parked) |
+| `req_8e494005…` 최근 JD 적합도 | review scout ✅ 13:22:05 (read-only, no collection, no Notion writes) → verify sentinel **PASS with one corrected sub-claim** 13:32 |
+
+Findings from real use:
+- Negative instructions ("push 하지 마", "제출 금지") trip the side-effect scan, so all steps park. Fail-closed by design; the owner does not need to write prohibitions, because the bot prompts already carry them.
+- The gate flagged U+FE0F (emoji variation selector) in Atlas's report. This is deliberately kept: variation selectors are a known channel for smuggling hidden payloads. Cost: one Sentinel review (~10 min).
+- Latency: one cron tick (≤10 min) per step; a 4-step chain took 42 min. Sentinel noted it cannot re-fetch raw bytes for code-point scanning (inputs arrive escaped).
+- Status changes: atlas, forge and scout move from UNVERIFIED to VERIFIED_SCHEDULED. Newton is still UNVERIFIED: its finance pack needs owner-chosen local data.
+
+### Orca direct wake (2026-12-27, owner request: no webhook or external tool)
+- The local runner polls `GET /api/v1/wakeups` every 30 s. This endpoint is runner-only; owners and agents get 403, and it returns nothing while the ledger is paused.
+- For each agent that has a claimable task (gate-passed, deps done) and nothing leased or running, the runner calls `orca automations run <uuid> --json`:
+  - The UUID comes only from the local `~/.agentd/orca-wake.json` (0600). The server sends agent ids, and the runner only looks them up.
+  - The command uses fixed argv, a cleared env and no shell.
+  - Each agent has a 5-minute cooldown.
+- The `*/10` cron with precheck stays on as a backstop.
+- Measured on a real Sentinel task: registration → woken +18 s → running +31 s → succeeded **+41 s** (before: up to 10 min per step).
+- Emoji: a single U+FE0F after a pictograph or keycap, and a ZWJ between pictographs, are no longer flagged. Stacked selectors, the U+E0100–E01EF supplement and a ZWJ next to letters still go to review.

@@ -10,6 +10,47 @@ use std::time::Duration;
 pub const IDLE_POLL: u64 = 60;
 pub const ACTIVE_POLL: u64 = 15;
 pub const MAX_BACKOFF: u64 = 600;
+/// How often the runner asks which agents have claimable work.
+pub const WAKE_EVERY: u64 = 30;
+/// Do not re-wake the same agent sooner than this (a woken run needs time to boot and claim).
+pub const WAKE_COOLDOWN: i64 = 300;
+
+/// Wakes Orca bot automations directly with `orca automations run <uuid>` (no webhook, no third party).
+/// The agent→automation map comes ONLY from the local file ~/.agentd/orca-wake.json; the server
+/// supplies agent ids, which are looked up, never executed.
+pub struct Waker {
+    pub orca_bin: std::path::PathBuf,
+    pub map: std::collections::HashMap<String, String>,
+    pub last: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+}
+
+impl Waker {
+    pub fn load(path: &std::path::Path, orca_bin: Option<std::path::PathBuf>) -> Option<Waker> {
+        let orca_bin = orca_bin?;
+        let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let uuid = regex_lite_uuid;
+        let map = v.as_object()?.iter()
+            .filter_map(|(k, x)| x.as_str().map(|u| (k.clone(), u.to_string())))
+            .filter(|(k, u)| k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && uuid(u))
+            .collect::<std::collections::HashMap<_, _>>();
+        if map.is_empty() { return None; }
+        Some(Waker { orca_bin, map, last: Default::default() })
+    }
+    /// Which agents to wake now: has claimable work, not already running something, mapped, past cooldown.
+    pub fn due(&self, wake: &Value, now: i64) -> Vec<String> {
+        let last = self.last.lock().unwrap();
+        wake.as_array().into_iter().flatten()
+            .filter(|w| w["ready"].as_u64().unwrap_or(0) > 0 && !w["busy"].as_bool().unwrap_or(true))
+            .filter_map(|w| w["agent"].as_str().map(str::to_string))
+            .filter(|a| self.map.contains_key(a) && last.get(a).is_none_or(|t| now - t >= WAKE_COOLDOWN))
+            .collect()
+    }
+}
+
+fn regex_lite_uuid(u: &str) -> bool {
+    let p: Vec<&str> = u.split('-').collect();
+    p.len() == 5 && [8, 4, 4, 4, 12].iter().zip(&p).all(|(n, s)| s.len() == *n && s.chars().all(|c| c.is_ascii_hexdigit()))
+}
 
 pub struct Journal {
     pub conn: Connection,
@@ -56,6 +97,7 @@ pub struct Runner {
     pub http: reqwest::Client,
     pub journal: Journal,
     pub gate: Gate,
+    pub waker: Option<Waker>,
 }
 
 #[derive(Debug)]
@@ -165,6 +207,26 @@ impl Runner {
         }
     }
 
+    /// Ask the ledger who has claimable work and start those Orca automations now.
+    pub async fn wake_check(&self) -> Result<usize, NetErr> {
+        let Some(w) = &self.waker else { return Ok(0) };
+        let r = self.http.get(format!("{}/api/v1/wakeups", self.base)).bearer_auth(&self.token).header("x-acp-protocol", crate::ledger::PROTOCOL)
+            .timeout(Duration::from_secs(20)).send().await.map_err(|_| NetErr::Unreachable)?;
+        if r.status().as_u16() != 200 { return Err(NetErr::Status(r.status().as_u16())); }
+        let v: Value = r.json().await.map_err(|_| NetErr::Unreachable)?;
+        let t = now();
+        let mut n = 0;
+        for agent in w.due(&v["wake"], t) {
+            let uuid = w.map[&agent].clone();
+            w.last.lock().unwrap().insert(agent.clone(), t); // cooldown starts even if the run fails
+            match crate::actions::fixed_cap(w.orca_bin.to_str().unwrap_or("orca"), &["automations", "run", &uuid, "--json"], None, 4096).await {
+                Outcome::Ok(_) => { n += 1; tracing::info!(%agent, "woke orca automation"); }
+                o => tracing::warn!(%agent, outcome = ?matches!(o, Outcome::Fail(_)), "orca wake failed; cron backstop remains"),
+            }
+        }
+        Ok(n)
+    }
+
     pub async fn run_forever(&self, once: bool) {
         if let Err(e) = self.protocol_check().await {
             tracing::error!(%e, "protocol mismatch; refusing to run");
@@ -175,7 +237,12 @@ impl Runner {
             tracing::warn!(recovered = n, "journal recovery");
         }
         let mut backoff = 5u64;
+        let mut next_wake = 0i64;
         loop {
+            if now() >= next_wake {
+                next_wake = now() + WAKE_EVERY as i64;
+                if let Err(e) = self.wake_check().await { tracing::warn!(?e, "wake check failed"); }
+            }
             let sleep = match self.tick().await {
                 Ok(true) => { backoff = 5; ACTIVE_POLL }
                 Ok(false) => { backoff = 5; if once { return; } IDLE_POLL }
@@ -187,7 +254,34 @@ impl Runner {
                 }
             };
             if once { continue; }
-            tokio::time::sleep(Duration::from_secs(sleep)).await;
+            tokio::time::sleep(Duration::from_secs(sleep.min(if self.waker.is_some() { WAKE_EVERY } else { sleep }))).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    fn w() -> Waker {
+        let mut map = std::collections::HashMap::new();
+        map.insert("forge".to_string(), "a43b6ed8-afae-42fc-bdca-734120dc5cb4".to_string());
+        Waker { orca_bin: "/usr/bin/true".into(), map, last: Default::default() }
+    }
+    #[test]
+    fn wakes_only_mapped_ready_idle_agents_past_cooldown() {
+        let k = w();
+        let v = json!([{"agent":"forge","ready":1,"busy":false},{"agent":"evil; rm -rf /","ready":1,"busy":false},{"agent":"atlas","ready":1,"busy":false}]);
+        assert_eq!(k.due(&v, 1000), vec!["forge".to_string()]);
+        assert!(k.due(&json!([{"agent":"forge","ready":1,"busy":true}]), 1000).is_empty());
+        assert!(k.due(&json!([{"agent":"forge","ready":0,"busy":false}]), 1000).is_empty());
+        k.last.lock().unwrap().insert("forge".into(), 1000);
+        assert!(k.due(&v, 1000 + WAKE_COOLDOWN - 1).is_empty());
+        assert_eq!(k.due(&v, 1000 + WAKE_COOLDOWN).len(), 1);
+    }
+    #[test]
+    fn uuid_check() {
+        assert!(regex_lite_uuid("a43b6ed8-afae-42fc-bdca-734120dc5cb4"));
+        assert!(!regex_lite_uuid("a43b6ed8-afae-42fc-bdca-734120dc5cb4 --pairing-code x"));
+        assert!(!regex_lite_uuid("--help"));
     }
 }

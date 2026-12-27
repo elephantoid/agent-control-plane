@@ -244,7 +244,7 @@ async fn fixed(prog: &str, argv: &[&str], cwd: Option<&Path>) -> Outcome {
     fixed_cap(prog, argv, cwd, MAX_OUTPUT).await
 }
 
-async fn fixed_cap(prog: &str, argv: &[&str], cwd: Option<&Path>, cap: usize) -> Outcome {
+pub(crate) async fn fixed_cap(prog: &str, argv: &[&str], cwd: Option<&Path>, cap: usize) -> Outcome {
     let mut c = tokio::process::Command::new(prog);
     c.args(argv).kill_on_drop(true).env_clear().env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
         .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0")
