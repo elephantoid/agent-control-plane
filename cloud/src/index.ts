@@ -126,6 +126,7 @@ export class Ledger extends DurableObject<Env> {
       reason: r.reason, attempt_id: r.attempt_id, lease_runner: r.lease_runner, lease_expires_at: r.lease_expires_at,
       version: r.version, result: r.result_json ? JSON.parse(r.result_json) : null, created_at: r.created_at, updated_at: r.updated_at };
   }
+  peek(bucket: string): number { return this.one<any>("SELECT n FROM usage WHERE day=?", bucket)?.n ?? 0; }
   charge(bucket: string, cap: number) {
     this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", bucket);
     if ((this.one<any>("SELECT n FROM usage WHERE day=?", bucket)?.n ?? 0) > cap) throw new HttpError(429, "daily_cap");
@@ -192,14 +193,15 @@ export class Ledger extends DurableObject<Env> {
       // (before any await) so concurrent requests cannot all pass the count check; it is released on success.
       // The 128-bit owner token is not locked, so the owner keeps a recovery path.
       let okLogin = false;
+      const ld = new Date().toISOString().slice(0, 10);
+      const loginKeys = { client: `${ld}:login:${clientKey(req.headers.get("cf-connecting-ip"))}`, all: `${ld}:login:all` };
       const tokenOk = typeof body.token === "string" && !!this.env.OWNER_TOKEN && (await ctEq(body.token, this.env.OWNER_TOKEN));
       if (!tokenOk) {
         // CF-Connecting-IP is set by Cloudflare's edge (client-supplied values are overwritten).
-        // Global cap for non-token login attempts first (checked before any per-IP row is created),
-        // then per client: IPv4 address or IPv6 /64 prefix, so address rotation within a prefix does not help.
-        const d = new Date().toISOString().slice(0, 10);
-        this.charge(`${d}:login:all`, 2000);
-        this.charge(`${d}:login:${clientKey(req.headers.get("cf-connecting-ip"))}`, 200);
+        // Daily caps on FAILED non-token logins: per client (IPv4, or IPv6 /64) and global.
+        // Both are only read here; they are incremented together after a failure, so requests
+        // refused by one cap never consume the other, and successful logins consume nothing.
+        if (this.peek(loginKeys.client) >= 200 || this.peek(loginKeys.all) >= 2000) throw new HttpError(429, "login_daily_cap");
       }
       if (tokenOk) {
         okLogin = true;
@@ -215,7 +217,10 @@ export class Ledger extends DurableObject<Env> {
         }
         this.sql.exec("DELETE FROM totp_used WHERE step < ?", Math.floor(t / 30) - 10);
       }
-      if (!okLogin) throw new HttpError(401, "unauthorized");
+      if (!okLogin) {
+        for (const k of [loginKeys.client, loginKeys.all]) this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", k);
+        throw new HttpError(401, "unauthorized");
+      }
       const sid = rid("ses"), csrf = rid("csrf");
       this.sql.exec("DELETE FROM sessions WHERE expires_at < ?", t);
       this.sql.exec("INSERT INTO sessions(id_hash,csrf,expires_at) VALUES(?,?,?)", await sha256(sid), csrf, t + SESSION_SECS);
