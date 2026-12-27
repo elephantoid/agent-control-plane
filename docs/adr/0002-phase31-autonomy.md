@@ -35,7 +35,14 @@
    The gate runs when the dependency succeeds and again before a mailbox list or claim.
 8. **Routing prefers specialisation:** a lower index of the tag in `capability_tags` means a better fit, so a `code` step goes to Forge (primary skill) rather than Atlas (secondary).
 9. **Orca direct wake:** the runner reads `/api/v1/wakeups` and calls `orca automations run` with a UUID from its own local map; no webhook or third party. Cron stays on as a backstop.
-10. **Local mode** (`agentd serve`) keeps the v0.1 contract plus schema v3, dependency- and pause-aware claims. NL intake and mailboxes are hybrid-only: the ledger of record is Cloudflare.
+10. **Owner approval of external effects (2026-12-27):** an `approval_required` step is released from the dashboard. The release is guarded as follows:
+   - Approval is possible only after every upstream step has succeeded, so the owner approves what they can see.
+   - It needs a fresh TOTP code (step-up, single use, separate from login codes).
+   - It is bound to the step's args digest and inputs digest, is valid for 24 h, and is consumed by the claim, so a retry needs a new approval.
+   - Claim hands the agent `approved_effect` and a rule scoped to that single effect.
+   - Money movement is never released to an agent (`approved:owner_manual:money`). A non-auto assignee becomes `approved:manual_required`.
+   - Owner-created `agent.work` tasks now get the same risk rule as planned steps.
+11. **Local mode** (`agentd serve`) keeps the v0.1 contract plus schema v3, dependency- and pause-aware claims. NL intake and mailboxes are hybrid-only: the ledger of record is Cloudflare.
 
 ## Consequences
 - Only agents with a verified wake path are `enabled`. Today that is Sentinel only, so most plan steps park as `manual_required` until their adapter is verified. This is deliberate: an unverified agent that never answers would otherwise hold a step forever.

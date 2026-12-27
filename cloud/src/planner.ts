@@ -16,6 +16,9 @@ const MAX_TASKS = 8;
 const agents = (REGISTRY as any).agents as any[];
 const TAGS: string[] = (REGISTRY as any).capability_tags;
 // Deterministic safety net: these words make a task an external effect no matter what the planner said.
+/** Money movement is never handed to an agent, even after owner approval (directive: no payment/transfer automation). */
+const MONEY_RX = /(송금|결제|구매|이체|입금|출금|pay\b|payment|purchase|transfer|buy\b|checkout|wire\b)/i;
+export const movesMoney = (text: string) => canonForms(text).some((f) => MONEY_RX.test(f));
 const EFFECT_WORDS = /(발송|보내|전송|게시|업로드|포스팅|삭제|송금|결제|구매|해지|제출|지원서|병합|merge|push|publish|post\b|send|delete|pay|purchase|submit|transfer|unsubscribe|dm\b|댓글 달)/i;
 // Agents receive exactly what was checked: invisible/format characters are stripped at intake.
 const clip = (s: unknown, n: number) => String(s ?? "").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "").replace(/\p{Cc}/gu, " ").slice(0, n);
@@ -112,6 +115,14 @@ export function validate(p: Proposal, requestText: string, opts: { trustedAccept
     deadline: null, warnings } };
 }
 
+/** Same risk rule as validate(), for a task the owner creates directly (no plan). */
+export function directRisk(title: unknown, args: any): Risk {
+  const raw = [title, args?.brief, args?.deliverable].map((x) => String(x ?? "")).join(" ");
+  if (!["read_only", "draft"].includes(args?.risk)) return "external_effect";
+  if (hasHidden(raw) || canonForms(raw).some((f) => EFFECT_WORDS.test(f))) return "external_effect";
+  return args.risk as Risk;
+}
+
 /** The workflow pack whose keywords best match the request, or null. */
 export function matchPack(text: string): any {
   const low = text.toLowerCase();
@@ -142,6 +153,7 @@ export const GATE_MAX_CHARS = 6000; // the reviewer must see everything the writ
 /** Decode stored results to the strings the agent will actually read (not JSON-escaped text). */
 export function decodeStrings(v: unknown, out: string[] = []): string[] {
   if (typeof v === "string") out.push(v);
+  else if (typeof v === "number" || typeof v === "boolean") out.push(String(v)); // nothing the agent reads is skipped
   else if (Array.isArray(v)) v.forEach((x) => decodeStrings(x, out));
   else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { out.push(k); decodeStrings(x, out); }
   return out;
