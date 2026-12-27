@@ -143,9 +143,9 @@ fn assignment_routes_and_manual_agents_park() {
     assert!(l.claim("r1", 2).unwrap().is_none());
     assert_eq!(l.claim("r2", 3).unwrap().unwrap()["id"], t["id"]);
     // registry agent that is not enabled => parked as manual_required, never claimed
-    let m = l.create_task_for("to sentinel", "smoke.echo", json!({}), Some("sentinel"), 4).unwrap();
+    let m = l.create_task_for("to sentinel", "smoke.echo", json!({}), Some("duet"), 4).unwrap();
     assert_eq!(m["state"], "blocked");
-    assert_eq!(m["reason"], "manual_required:sentinel");
+    assert_eq!(m["reason"], "manual_required:duet");
     assert!(l.claim("r1", 5).unwrap().is_none());
     // owner re-assigns to any runner => queued
     let q = l.decide(&json!({"task_id": m["id"], "kind": "assign", "assignee": null}), 6).unwrap();
@@ -167,4 +167,56 @@ fn migration_v2_is_idempotent_on_reopen() {
     { Ledger::open(p.to_str().unwrap()).unwrap(); }
     { let l = Ledger::open(p.to_str().unwrap()).unwrap(); assert!(l.audit_tail(1).is_ok()); }
     let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn unfinished_dependency_blocks_claim_until_succeeded() {
+    let mut l = l();
+    let a = l.create_task("a", "smoke.echo", json!({}), 100).unwrap();
+    let b = l.create_task("b", "smoke.echo", json!({}), 101).unwrap();
+    l.add_dep(b["id"].as_str().unwrap(), a["id"].as_str().unwrap()).unwrap();
+    let ca = l.claim("r1", 102).unwrap().unwrap();
+    assert_eq!(ca["id"], a["id"]);
+    assert!(l.claim("r1", 102).unwrap().is_none(), "b waits for a");
+    l.event(&ev(&ca, "e1", "started", json!({})), 103).unwrap();
+    assert!(l.claim("r1", 103).unwrap().is_none(), "a running is not succeeded");
+    l.event(&ev(&ca, "e2", "succeeded", json!({})), 104).unwrap();
+    assert_eq!(l.claim("r1", 105).unwrap().unwrap()["id"], b["id"]);
+}
+
+#[test]
+fn paused_control_blocks_claim() {
+    let mut l = l();
+    l.create_task("a", "smoke.echo", json!({}), 100).unwrap();
+    l.set_paused(true).unwrap();
+    assert!(l.claim("r1", 101).unwrap().is_none());
+    l.set_paused(false).unwrap();
+    assert!(l.claim("r1", 102).unwrap().is_some());
+}
+
+#[test]
+fn new_capabilities_registered_and_schema_v3() {
+    let l = l();
+    assert_eq!(capability("plan.request"), Some(true));
+    assert_eq!(capability("agent.work"), Some(true));
+    let v: i64 = l.conn.query_row("SELECT v FROM schema_meta WHERE k='version'", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, 3);
+}
+
+#[test]
+fn v2_db_upgrades_to_v3_preserving_data() {
+    let path = std::env::temp_dir().join(format!("acp-v2-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let p = path.to_str().unwrap();
+    {
+        let c = rusqlite::Connection::open(p).unwrap();
+        c.execute_batch(include_str!("../migrations/0001_ledger.sql")).unwrap();
+        c.execute_batch("CREATE TABLE schema_meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL)").unwrap();
+        c.execute_batch(&format!("{} INSERT INTO schema_meta VALUES('version',2);", include_str!("../migrations/0002_assignee_audit.sql"))).unwrap();
+        c.execute("INSERT INTO tasks(id,title,action,args_json,args_digest,state,safe,version,created_at,updated_at) VALUES('t1','x','smoke.echo','{}','d','queued',1,1,1,1)", []).unwrap();
+    }
+    let l = Ledger::open(p).unwrap();
+    assert_eq!(l.get("t1").unwrap()["state"], "queued");
+    l.add_dep("t1", "t0").unwrap();
+    let _ = std::fs::remove_file(&path);
 }

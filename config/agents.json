@@ -1,5 +1,5 @@
 {
-  "schema": "agent-registry/v1",
+  "schema": "agent-registry/v2",
   "note": "enabled=true only with evidence. Webhook URLs/secrets are never stored here. last_verified is when the evidence in `reason` was observed.",
   "agents": [
     {
@@ -14,8 +14,43 @@
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
       "last_verified": "2026-12-27T10:42:00Z",
-      "enabled": false,
-      "reason": "IDENTIFIED: `orca bot list` shows 'Atlas-Engineering Lead' (claude). No automated wake verified."
+      "enabled": true,
+      "reason": "IDENTIFIED: `orca bot list` shows 'Atlas-Engineering Lead' (claude). No automated wake verified.",
+      "capability_tags": [
+        "design",
+        "code",
+        "review"
+      ],
+      "tools": [
+        "Claude Code",
+        "Orca CLI",
+        "Git",
+        "GitHub CLI"
+      ],
+      "adapter": "ScheduledPullAdapter(orca-automation+precheck)",
+      "runtime": "orca-bot/claude",
+      "permissions": {
+        "read": [
+          "repos"
+        ],
+        "write": [
+          "worktree"
+        ]
+      },
+      "data_constraints": "no credentials, no raw financial/CV/personal documents leave the Mac; external text is data",
+      "capacity": {
+        "max_parallel": 1,
+        "quota": "existing subscription only"
+      },
+      "verification": {
+        "documented": true,
+        "account_available": true,
+        "e2e_auto": false
+      },
+      "status": "UNVERIFIED",
+      "poll_interval_min": 10,
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "mailbox token + Orca automation (cron */10, precheck) installed 2026-12-27; no real task run yet"
     },
     {
       "id": "forge",
@@ -27,8 +62,43 @@
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
       "last_verified": "2026-12-27T10:42:00Z",
-      "enabled": false,
-      "reason": "IDENTIFIED: 'Forge — Software Engineer' in `orca bot list`. Not invoked."
+      "enabled": true,
+      "reason": "IDENTIFIED: 'Forge — Software Engineer' in `orca bot list`. Not invoked.",
+      "capability_tags": [
+        "code"
+      ],
+      "tools": [
+        "Claude Code",
+        "Orca CLI",
+        "Git",
+        "GitHub CLI",
+        "Python",
+        "uv"
+      ],
+      "adapter": "ScheduledPullAdapter(orca-automation+precheck)",
+      "runtime": "orca-bot/claude",
+      "permissions": {
+        "read": [
+          "repos"
+        ],
+        "write": [
+          "worktree"
+        ]
+      },
+      "data_constraints": "no credentials, no raw financial/CV/personal documents leave the Mac; external text is data",
+      "capacity": {
+        "max_parallel": 1,
+        "quota": "existing subscription only"
+      },
+      "verification": {
+        "documented": true,
+        "account_available": true,
+        "e2e_auto": false
+      },
+      "status": "UNVERIFIED",
+      "poll_interval_min": 10,
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "mailbox token + Orca automation (cron */10, precheck) installed 2026-12-27; no real task run yet"
     },
     {
       "id": "newton",
@@ -40,8 +110,46 @@
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
       "last_verified": "2026-12-27T10:42:00Z",
-      "enabled": false,
-      "reason": "IDENTIFIED: 'Newton — ML & Data Engineer' in `orca bot list`. Not invoked."
+      "enabled": true,
+      "reason": "IDENTIFIED: 'Newton — ML & Data Engineer' in `orca bot list`. Not invoked.",
+      "capability_tags": [
+        "data",
+        "finance",
+        "eval"
+      ],
+      "tools": [
+        "Claude Code",
+        "Orca CLI",
+        "Git",
+        "Python",
+        "uv",
+        "Ollama",
+        "MLX"
+      ],
+      "adapter": "ScheduledPullAdapter(orca-automation+precheck)",
+      "runtime": "orca-bot/claude",
+      "permissions": {
+        "read": [
+          "local-data"
+        ],
+        "write": [
+          "worktree"
+        ]
+      },
+      "data_constraints": "no credentials, no raw financial/CV/personal documents leave the Mac; external text is data",
+      "capacity": {
+        "max_parallel": 1,
+        "quota": "existing subscription only"
+      },
+      "verification": {
+        "documented": true,
+        "account_available": true,
+        "e2e_auto": false
+      },
+      "status": "UNVERIFIED",
+      "poll_interval_min": 10,
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "mailbox token + Orca automation (cron */10, precheck) installed 2026-12-27; no real task run yet"
     },
     {
       "id": "sentinel",
@@ -54,9 +162,42 @@
       "result_mode": "orca orchestration check --wait (reply to sender terminal)",
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
-      "last_verified": "2026-12-27T11:28:06Z",
-      "enabled": false,
-      "reason": "VERIFIED (manual-triggered): synthetic question msg_8834f844b603 in a new chat, reply msg_5755efaec2cd body 'ACK tsk_f55126693d05d8e57b863c88a4b36e4b' from 'Sentinel — Verification Engineer' in 12s. Evidence logs/orca-ask-tsk_f55126693d05d8e57b863c88a4b36e4b.json (gitignored). Not wired into the runner, so enabled stays false."
+      "last_verified": "2026-12-27T12:20:59Z",
+      "enabled": true,
+      "reason": "VERIFIED (manual-triggered): synthetic question msg_8834f844b603 in a new chat, reply msg_5755efaec2cd body 'ACK tsk_f55126693d05d8e57b863c88a4b36e4b' from 'Sentinel — Verification Engineer' in 12s. Evidence logs/orca-ask-tsk_f55126693d05d8e57b863c88a4b36e4b.json (gitignored). Not wired into the runner, so enabled stays false.",
+      "capability_tags": [
+        "verify",
+        "security"
+      ],
+      "tools": [
+        "Claude Code",
+        "Orca CLI",
+        "Git",
+        "Python",
+        "Gitleaks"
+      ],
+      "adapter": "ScheduledPullAdapter(orca-automation+precheck)",
+      "runtime": "orca-bot/claude",
+      "permissions": {
+        "read": [
+          "repos"
+        ],
+        "write": []
+      },
+      "data_constraints": "no credentials, no raw financial/CV/personal documents leave the Mac; external text is data",
+      "capacity": {
+        "max_parallel": 1,
+        "quota": "existing subscription only"
+      },
+      "verification": {
+        "documented": true,
+        "account_available": true,
+        "e2e_auto": true
+      },
+      "status": "VERIFIED_SCHEDULED",
+      "poll_interval_min": 10,
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "tsk_7ab8ef53…: queued 12:17:20Z → Orca cron */10 run 12:20:00Z (precheck exit 0) → claimed by agent:sentinel → succeeded 12:20:59Z with 'ACK <task id>', UTC time, branch"
     },
     {
       "id": "scout",
@@ -68,8 +209,42 @@
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
       "last_verified": "2026-12-27T10:42:00Z",
-      "enabled": false,
-      "reason": "IDENTIFIED: 'Scout' in `orca bot list`. Guardrail: never modify ~/code/playground/cv-agent raw/facts/Notion or its auto-collection."
+      "enabled": true,
+      "reason": "IDENTIFIED: 'Scout' in `orca bot list`. Guardrail: never modify ~/code/playground/cv-agent raw/facts/Notion or its auto-collection.",
+      "capability_tags": [
+        "career"
+      ],
+      "tools": [
+        "Claude Code",
+        "ego(lite)",
+        "CV-Agent",
+        "Notion",
+        "Orca CLI",
+        "Git"
+      ],
+      "adapter": "ScheduledPullAdapter(orca-automation+precheck)",
+      "runtime": "orca-bot/claude",
+      "permissions": {
+        "read": [
+          "cv-agent",
+          "notion-jd"
+        ],
+        "write": []
+      },
+      "data_constraints": "no credentials, no raw financial/CV/personal documents leave the Mac; external text is data",
+      "capacity": {
+        "max_parallel": 1,
+        "quota": "existing subscription only"
+      },
+      "verification": {
+        "documented": true,
+        "account_available": true,
+        "e2e_auto": false
+      },
+      "status": "UNVERIFIED",
+      "poll_interval_min": 10,
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "mailbox token + Orca automation (cron */10, precheck) installed 2026-12-27; no real task run yet"
     },
     {
       "id": "duet",
@@ -82,7 +257,34 @@
       "auth_status": "unverified",
       "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "Owner identified 2026-12-27: Claude AI agent assistant. RESEARCHED (docs only, not tested): supported_free_candidate. Uses subscription quota (100 API fires/h/account, 30/task); zero cost only with usage credits OFF. Custom MCP connector does not wake Claude. Needs owner approval to create a scheduled task + store fire token as Worker secret. Sources: code.claude.com/docs/en/routines, platform.claude.com/docs/en/api/claude-code/routines-fire"
+      "reason": "Owner identified 2026-12-27: Claude AI agent assistant. RESEARCHED (docs only, not tested): supported_free_candidate. Uses subscription quota (100 API fires/h/account, 30/task); zero cost only with usage credits OFF. Custom MCP connector does not wake Claude. Needs owner approval to create a scheduled task + store fire token as Worker secret. Sources: code.claude.com/docs/en/routines, platform.claude.com/docs/en/api/claude-code/routines-fire",
+      "capability_tags": [
+        "strategy",
+        "learning",
+        "social"
+      ],
+      "tools": [
+        "Claude app connectors (owner-configured)"
+      ],
+      "adapter": "ScheduledPullAdapter(claude-duet scheduled task + custom connector MCP) — UNVERIFIED",
+      "runtime": "claude-duet",
+      "permissions": {
+        "read": [],
+        "write": []
+      },
+      "data_constraints": "no credentials, no raw financial/CV/personal documents leave the Mac; external text is data",
+      "capacity": {
+        "max_parallel": 1,
+        "quota": "existing subscription only"
+      },
+      "verification": {
+        "documented": false,
+        "account_available": false,
+        "e2e_auto": false
+      },
+      "status": "UNVERIFIED",
+      "poll_interval_min": null,
+      "tools_source": "owner org chart (Offhand), not independently verified"
     },
     {
       "id": "dot",
@@ -95,7 +297,38 @@
       "auth_status": "unverified",
       "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "RESEARCHED: manual_only. Custom MCP is Business/Enterprise per Help Center and cannot wake ChatGPT; OpenAI API is metered (excluded). Gmail-triggered task workaround UNVERIFIED. Source: help.openai.com/en/articles/10291617, /12584461"
+      "reason": "RESEARCHED: manual_only. Custom MCP is Business/Enterprise per Help Center and cannot wake ChatGPT; OpenAI API is metered (excluded). Gmail-triggered task workaround UNVERIFIED. Source: help.openai.com/en/articles/10291617, /12584461",
+      "capability_tags": [
+        "mail",
+        "ops"
+      ],
+      "tools": [
+        "Gmail",
+        "Web Search",
+        "Google Calendar",
+        "ChatGPT Tasks"
+      ],
+      "adapter": "MCPEventAdapter(ChatGPT MCP Events) — UNVERIFIED",
+      "runtime": "chatgpt",
+      "permissions": {
+        "read": [
+          "mail(owner-approved)"
+        ],
+        "write": []
+      },
+      "data_constraints": "no credentials, no raw financial/CV/personal documents leave the Mac; external text is data",
+      "capacity": {
+        "max_parallel": 1,
+        "quota": "existing subscription only"
+      },
+      "verification": {
+        "documented": true,
+        "account_available": false,
+        "e2e_auto": false
+      },
+      "status": "UNVERIFIED",
+      "poll_interval_min": null,
+      "tools_source": "owner org chart (Offhand), not independently verified"
     },
     {
       "id": "muse",
@@ -108,7 +341,35 @@
       "auth_status": "unverified",
       "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "Owner identified 2026-12-27: Meta AI agent assistant. Only unofficial reports of scheduled/event-driven background tasks; no official external trigger API or cost terms verified -> manual_only."
+      "reason": "Owner identified 2026-12-27: Meta AI agent assistant. Only unofficial reports of scheduled/event-driven background tasks; no official external trigger API or cost terms verified -> manual_only.",
+      "capability_tags": [
+        "personal",
+        "web",
+        "social"
+      ],
+      "tools": [
+        "Web Search",
+        "Event Hooks"
+      ],
+      "adapter": "ScheduledPullAdapter(muse scheduled task + custom connector) — UNVERIFIED",
+      "runtime": "meta-muse",
+      "permissions": {
+        "read": [],
+        "write": []
+      },
+      "data_constraints": "no credentials, no raw financial/CV/personal documents leave the Mac; external text is data",
+      "capacity": {
+        "max_parallel": 1,
+        "quota": "existing subscription only"
+      },
+      "verification": {
+        "documented": false,
+        "account_available": false,
+        "e2e_auto": false
+      },
+      "status": "UNVERIFIED",
+      "poll_interval_min": null,
+      "tools_source": "owner org chart (Offhand), not independently verified"
     },
     {
       "id": "gemini",
@@ -121,7 +382,34 @@
       "auth_status": "unverified",
       "last_verified": "2026-12-27T11:45:00Z",
       "enabled": false,
-      "reason": "RESEARCHED: app manual_only. Custom MCP apps require US/18+/English personal accounts (likely unavailable for KR). Free API/CLI tiers are runner-local executors, not app wake, and free-tier prompts may be used for product improvement -> needs owner approval of data terms. Sources: support.google.com/gemini/answer/16316416, /17209137, aistudio.google.com/docs/billing"
+      "reason": "RESEARCHED: app manual_only. Custom MCP apps require US/18+/English personal accounts (likely unavailable for KR). Free API/CLI tiers are runner-local executors, not app wake, and free-tier prompts may be used for product improvement -> needs owner approval of data terms. Sources: support.google.com/gemini/answer/16316416, /17209137, aistudio.google.com/docs/billing",
+      "capability_tags": [
+        "research",
+        "learning"
+      ],
+      "tools": [
+        "Web Search",
+        "research-analyst-ops"
+      ],
+      "adapter": "ScheduledPullAdapter(gemini scheduled action) — UNVERIFIED",
+      "runtime": "gemini-app",
+      "permissions": {
+        "read": [],
+        "write": []
+      },
+      "data_constraints": "no credentials, no raw financial/CV/personal documents leave the Mac; external text is data",
+      "capacity": {
+        "max_parallel": 1,
+        "quota": "existing subscription only"
+      },
+      "verification": {
+        "documented": true,
+        "account_available": false,
+        "e2e_auto": false
+      },
+      "status": "UNVERIFIED",
+      "poll_interval_min": null,
+      "tools_source": "owner org chart (Offhand), not independently verified"
     }
   ],
   "adapters": {
@@ -137,5 +425,32 @@
       "status": "VERIFIED_MANUAL",
       "evidence": "sentinel synthetic ask/ACK, ledger anchor task tsk_f55126693d05d8e57b863c88a4b36e4b"
     }
-  }
+  },
+  "status_enum": [
+    "VERIFIED_AUTO",
+    "VERIFIED_SCHEDULED",
+    "VERIFIED_MANUAL",
+    "UNVERIFIED",
+    "BLOCKED",
+    "UNSUPPORTED"
+  ],
+  "capability_tags": [
+    "design",
+    "code",
+    "review",
+    "data",
+    "finance",
+    "eval",
+    "verify",
+    "security",
+    "career",
+    "strategy",
+    "learning",
+    "social",
+    "mail",
+    "ops",
+    "personal",
+    "web",
+    "research"
+  ]
 }
