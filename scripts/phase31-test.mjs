@@ -2,6 +2,8 @@
 // Phase 3.1 contract tests (hybrid ledger only): NL intake → policy → capability routing → mailbox →
 // dependency follow-up → results; plus auth boundaries, kill switch, cancel, MCP. Synthetic data only.
 // Usage: node scripts/phase31-test.mjs <BASE_URL>   (credentials from ~/.agentd/credentials.json)
+// NOTE: registers a throwaway sentinel mailbox token. On a live ledger, re-run
+// `agentd agent-token issue --agent sentinel --url <URL>` afterwards.
 import { readFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -78,6 +80,18 @@ const devAfter = (await call("GET", `/api/v1/requests?id=${dev.id}`, { tok: O })
 ok("merge (external effect) still blocked after verification", byStep(devAfter, "merge").state === "blocked");
 ok("request summary aggregates results", devAfter.summary?.length === 3);
 
+// --- Policy engine unit checks (model-written text is always scanned, NFKC-folded)
+{
+  const { validate } = await import(process.env.PLANNER_BUNDLE || "../cloud/src/planner.ts").catch(() => ({}));
+  if (validate) {
+    const mk = (acc, risk = "draft") => validate({ tasks: [{ key: "a", title: "정리", capability: "finance", args: { brief: "정리", risk } }], acceptance_criteria: acc }, "x");
+    ok("LLM acceptance with full-width 'ｐｕｂｌｉｓｈ' → external_effect", mk(["ｐｕｂｌｉｓｈ to X"]).plan?.tasks[0].risk === "external_effect");
+    ok("unknown risk label defaults to external_effect", mk([], "whatever").plan?.tasks[0].risk === "external_effect");
+    ok("non-registered action rejected", validate({ tasks: [{ key: "a", title: "t", action: "shell.exec", capability: "code" }] }, "x").ok === false);
+    ok("dependency cycle rejected", validate({ tasks: [{ key: "a", title: "t", capability: "code", depends_on: ["b"] }, { key: "b", title: "t", capability: "code", depends_on: ["a"] }] }, "x").ok === false);
+  } else console.log("SKIP  policy unit checks (TS import needs node --experimental-strip-types)");
+}
+
 // --- Failure propagation
 const fin = made.finance;
 await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: byStep(fin, "categorize").id, kind: "assign", assignee: "sentinel" } });
@@ -94,6 +108,10 @@ ok("agent cannot claim runner work", (await call("POST", "/api/v1/claim", { tok:
 const other = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "not sentinel's", action: "smoke.echo", args: {} } })).j.task;
 ok("agent cannot report on another's task", (await call("POST", "/api/v1/mailbox/events", { tok: AG, body: { task_id: other.id, event_id: "evt_x1", type: "started", lease_token: "x", attempt_id: "x" } })).s === 403);
 await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: other.id, kind: "cancel" } });
+const fw = await req("이번 달 지출 정리해줘", "rules");
+const v2 = await call("POST", "/api/v1/requests", { tok: O, body: { text: "x" } });
+ok("owner request still works", v2.s === 200);
+await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: fw.id } });
 ok("unknown agent id cannot get a token", (await call("POST", "/api/v1/agents/token", { tok: O, body: { agent_id: "nobody", token_sha256: "0".repeat(64) } })).s === 400);
 
 // --- Kill switch + cancel
@@ -108,6 +126,15 @@ ok("resume: work visible again", (await call("GET", "/api/v1/mailbox", { tok: AG
 const soc = made.social;
 const cr = (await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: soc.id } })).j.request;
 ok("cancel request stops all its steps", cr.state === "cancelled" && cr.tasks.every((t) => t.state === "cancelled"));
+
+// running work is stopped by a request cancel, and its late events are refused
+const rr = await req("신규 JD를 검토해줘", "rules");
+await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: byStep(rr, "review").id, kind: "assign", assignee: "sentinel" } });
+const rc = (await call("POST", "/api/v1/mailbox/claim", { tok: AG })).j.task;
+await ev("r", rc, "started", {});
+const rcx = (await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: rr.id } })).j.request;
+ok("cancel stops a RUNNING step", byStep(rcx, "review").state === "cancelled");
+ok("late result after cancel is refused", (await ev("r", rc, "succeeded", { text: "late" })).s === 409);
 
 // --- MCP mailbox (what consumer agents connect to)
 const mcp = (body) => call("POST", "/api/v1/mcp", { tok: AG, body: { jsonrpc: "2.0", ...body } });
@@ -125,5 +152,7 @@ ok("MCP without token 401", (await call("POST", "/api/v1/mcp", { body: { jsonrpc
 const llm = await req("다음 주 Rust 공부 계획 세워줘", undefined);
 ok("default planner queues plan.request for the runner", llm?.state === "planning" || llm?.state === "planned");
 
+// Cleanup: leave no synthetic work parked in the ledger.
+for (const r of [...Object.values(made), unk, inj]) if (r?.id) await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: r.id } });
 console.log(`\n# ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -221,7 +221,12 @@ export class Ledger extends DurableObject<Env> {
     const verified = await this.auth(req, url);
     this.sql.exec("DELETE FROM usage WHERE day < ?", day); // keep only today's counters
     // Login is rate-limited inside its handler (per client IP; a valid owner token is never capped).
-    if (url.pathname !== "/api/v1/login") this.charge(verified ? day : `${day}:anon`, verified ? Number(this.env.DAILY_REQUEST_CAP ?? "20000") : 5000);
+    // Agents get their own (lower) bucket; the owner's emergency controls are never capped.
+    const ownerControl = verified?.role === "owner" && ["/api/v1/control", "/api/v1/requests/cancel", "/api/v1/agents/token"].includes(url.pathname);
+    if (url.pathname !== "/api/v1/login" && !ownerControl) {
+      if (verified?.role === "agent") this.charge(`${day}:agent:${verified.agentId}`, 2000);
+      else this.charge(verified ? day : `${day}:anon`, verified ? Number(this.env.DAILY_REQUEST_CAP ?? "20000") : 5000);
+    }
 
     if (req.method === "GET" && url.pathname === "/health") return json({ ok: true, protocol: PROTOCOL, mode: "hybrid" });
     const declared = req.headers.get("x-acp-protocol");
@@ -338,6 +343,11 @@ export class Ledger extends DurableObject<Env> {
       need("owner");
       const aid = String(body.agent_id ?? ""), h = String(body.token_sha256 ?? "");
       if (!(REGISTRY as any).agents.some((a: any) => a.id === aid)) throw new HttpError(400, "unknown agent");
+      if (body.revoke === true) {
+        this.sql.exec("DELETE FROM agent_tokens WHERE agent_id=?", aid);
+        this.audit("owner", "agent_token_revoked", null, aid, t);
+        return json({ agent_id: aid, revoked: true });
+      }
       if (!/^[0-9a-f]{64}$/.test(h)) throw new HttpError(400, "token_sha256");
       this.sql.exec("INSERT INTO agent_tokens(agent_id,token_hash,created_at) VALUES(?,?,?) ON CONFLICT(agent_id) DO UPDATE SET token_hash=excluded.token_hash, created_at=excluded.created_at", aid, h, t);
       this.audit("owner", "agent_token_registered", null, aid, t);
@@ -472,9 +482,10 @@ export class Ledger extends DurableObject<Env> {
   applyProposal(reqId: string, proposal: any, planner: string, t: number) {
     const req = this.one<any>("SELECT text,state FROM requests WHERE id=?", reqId);
     if (!req || req.state !== "planning") return;
-    let v = validate(proposal, req.text);
-    if (!v.ok && planner !== "rules" && "error" in v) {
-      const why = v.error; planner = `rules (llm rejected: ${why})`; v = validate(rulesPropose(req.text), req.text);
+    const fromRules = planner.startsWith("rules");
+    let v = validate(proposal, req.text, { trustedAcceptance: fromRules });
+    if (!v.ok && !fromRules && "error" in v) {
+      const why = v.error; planner = `rules (llm rejected: ${why})`; v = validate(rulesPropose(req.text), req.text, { trustedAcceptance: true });
     }
     if (!v.ok) {
       const st = "needs_info" in v ? "needs_info" : "rejected";
@@ -520,7 +531,9 @@ export class Ledger extends DurableObject<Env> {
   cancelRequest(id: string, t: number) {
     if (!this.one("SELECT id FROM requests WHERE id=?", id)) throw new HttpError(404, "not_found");
     this.sql.exec(`UPDATE tasks SET state='cancelled', reason='owner:cancel_request', lease_token=NULL, lease_expires_at=NULL, version=version+1, updated_at=?
-      WHERE request_id=? AND state IN ('queued','leased','blocked','waiting_input','waiting_approval','outcome_unknown')`, t, id);
+      WHERE request_id=? AND state IN ('queued','leased','running','blocked','waiting_input','waiting_approval','outcome_unknown')`, t, id);
+    // Owner stop overrides the transition table for running work: the lease is revoked, so any later event is stale (409).
+    this.sql.exec("UPDATE approvals SET status='expired' WHERE status='pending' AND task_id IN (SELECT id FROM tasks WHERE request_id=?)", id);
     this.sql.exec("UPDATE requests SET state='cancelled', updated_at=? WHERE id=?", t, id);
     this.audit("owner", "request_cancelled", null, id, t);
     return this.requestOut(id);

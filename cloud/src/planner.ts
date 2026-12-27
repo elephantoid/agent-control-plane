@@ -43,7 +43,10 @@ export function route(capability: string, preferred?: string): { agent: string |
   return { agent: null, basis: `no agent has '${capability}'` };
 }
 
-export function validate(p: Proposal, requestText: string): PolicyResult {
+/** trustedAcceptance: the plan came from our own workflow-pack config, whose wording often NAMES forbidden
+ *  effects (e.g. "발송 없음", "해지 후보"), so only the brief (which embeds the owner's text) is scanned.
+ *  Model-written plans are scanned in every field. */
+export function validate(p: Proposal, requestText: string, opts: { trustedAcceptance?: boolean } = {}): PolicyResult {
   if (!p || typeof p !== "object") return { ok: false, error: "proposal_not_object" };
   const ask = (p.needs_info ?? []).filter((q) => typeof q === "string" && q.trim()).map((q) => clip(q, 200)).slice(0, 5);
   const raw = Array.isArray(p.tasks) ? p.tasks : [];
@@ -60,13 +63,18 @@ export function validate(p: Proposal, requestText: string): PolicyResult {
     if (!TAGS.includes(cap)) return { ok: false, error: `unknown_capability:${cap}` };
     const title = clip(t.title, 200) || key;
     const brief = clip(t.args?.brief ?? title, 1500);
+    const deliverable = clip(t.args?.deliverable ?? "", 300);
+    const acceptance = (p.acceptance_criteria ?? []).map((x) => clip(x, 200)).slice(0, 6);
     let risk: Risk = (["read_only", "draft", "external_effect"] as const).includes(t.args?.risk as Risk) ? (t.args!.risk as Risk) : "external_effect";
-    if (risk !== "external_effect" && EFFECT_WORDS.test(`${title} ${brief}`)) { risk = "external_effect"; warnings.push(`${key}: side-effect wording → external_effect`); }
+    // Every free-text field the agent will read is checked, after NFKC folding (full-width / compatibility forms).
+    // Pack-authored title/deliverable/acceptance are trusted; the owner's text inside the brief is always scanned.
+    const scan = (opts.trustedAcceptance ? [brief] : [title, brief, deliverable, ...acceptance]).join(" ").normalize("NFKC");
+    if (risk !== "external_effect" && EFFECT_WORDS.test(scan)) { risk = "external_effect"; warnings.push(`${key}: side-effect wording → external_effect`); }
     const r = route(cap, typeof t.agent === "string" ? t.agent : undefined);
     if (t.agent && r.agent !== t.agent) warnings.push(`${key}: ${r.basis}`);
     tasks.push({ key, title, action: "agent.work", agent: r.agent, capability: cap, depends_on: (t.depends_on ?? []).map((d) => clip(d, 24)),
       risk, auto: risk !== "external_effect" && agents.find((a) => a.id === r.agent)?.enabled === true, basis: r.basis,
-      args: { brief, deliverable: clip(t.args?.deliverable ?? "", 300), risk, acceptance: (p.acceptance_criteria ?? []).map((x) => clip(x, 200)).slice(0, 6) } });
+      args: { brief, deliverable, risk, acceptance } });
   }
   for (const t of tasks) for (const d of t.depends_on) if (!keys.has(d) || d === t.key) return { ok: false, error: `bad_dependency:${t.key}->${d}` };
   // Kahn: reject cycles.
