@@ -2,7 +2,8 @@
 
 - Start 2026-12-27T10:36:55Z · End ≈10:52Z (wall clock ~15 min, 60분 상한 내)
 - Repo `~/code/agent-control-plane` (신규, local git), branch `feat/phase3-bootstrap`, **미커밋**(커밋은 owner 요청 시)
-- 판정: **PARTIAL** — live hybrid(배포·인증 왕복·offline 복구·보안 테스트)는 PASS. 실제 Orca bot 합성 왕복은 BLOCKED라 PASS_LIVE_HYBRID 기준 미충족.
+- 판정: **PASS_LIVE_HYBRID** (2026-12-27 11:28Z 갱신, 초기 판정 PARTIAL). 단, Orca bot 왕복은 Orca 전용 터미널에서 수동 트리거한 것이며 runner 파이프라인에는 아직 연동되지 않음.
+- 초기 판정: **PARTIAL** — live hybrid(배포·인증 왕복·offline 복구·보안 테스트)는 PASS. 실제 Orca bot 합성 왕복은 BLOCKED라 PASS_LIVE_HYBRID 기준 미충족.
 
 ## Steps
 | Step | 결과 | 증거 |
@@ -27,6 +28,8 @@ Live e2e 범위: echo/sysinfo/repo_status/orca.status 왕복, 허용 경로 밖(
 - 2차 보안 리뷰 반영: quota bucket을 검증된 자격증명 기준으로 선택(위조 헤더는 익명), 로그인은 IP별(CF-Connecting-IP) 한도 + 유효 owner token은 무제한(복구 경로 보장), Content-Length 없는 POST 411, git config 전체 검사(1MB, 절단 시 거절) + 확장 denylist + `GIT_NO_LAZY_FETCH`/`GIT_ALLOW_PROTOCOL=`.
 - contract-test의 TOTP 음성 케이스는 실행당 1회 실패만 남김(테스트가 owner TOTP를 잠그지 않도록). 잠금 활성 시 SKIP.
 - 테스트: cargo 9/9 + actions 2/2, contract local DO 40/40 · agentd 29/29(+1 SKIP) · **live 40/40**, e2e local DO 17/17. live e2e는 상주 runner와 경합하므로 local DO에서만 실행.
+
+- Orca 합성 왕복(owner 승인): repo를 Orca에 등록(`orca repo add --path`), 전용 터미널 `acp: sentinel synthetic ask` 생성, Sentinel 새 chat에 질문 1회 → 답장 `ACK tsk_f55126693d05d8e57b863c88a4b36e4b` (msg_8834f844b603 → msg_5755efaec2cd, 12초). 기존 bot 설정·Home Chat 변경 없음.
 
 ## 비용
 추가 비용 0원 근거: Workers Free 무료 한도 내 저용량(프로젝트 cap 20,000 req/일), DO SQLite·workers.dev만 사용, Queue/R2/D1/유료 API 미사용, 의존성은 crates.io/npm 무료. **Cloudflare 계정 플랜은 API로 확인 못 함(UNKNOWN)** — wrangler 토큰이 암호화 저장돼 복호화하지 않음. 대시보드 Billing에서 Workers Free/결제수단 여부 확인 필요.
