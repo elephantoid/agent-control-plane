@@ -17,7 +17,7 @@ button{background:#1f6feb;border:0;font-weight:600;width:auto;padding:9px 14px}b
 pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:#0b0d11;padding:8px;border-radius:6px;max-height:160px;overflow:auto}
 .hidden{display:none}
 </style></head><body>
-<header><h1>Agent Control Plane <span class="mut">v0.1</span></h1><button id="refresh" class="sec">↻</button><button id="logout" class="sec hidden">로그아웃</button></header>
+<header><h1>Agent Control Plane <span class="mut">v0.2</span></h1><button id="refresh" class="sec">↻</button><button id="logout" class="sec hidden">로그아웃</button></header>
 <main>
 <section id="login" class="card"><b>Owner 로그인</b>
 <div id="totpBox"><p class="mut">인증 앱(Authy · Google Authenticator)의 6자리 코드</p>
@@ -27,13 +27,17 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:#0b0d11;
 <input id="tok" type="password" autocomplete="off" placeholder="owner token"><div class="row"><button id="loginBtn">로그인</button></div></div>
 <p class="mut">세션: HttpOnly · Secure · SameSite=Strict 쿠키, 7일. 15분 내 10회 실패 시 잠금.</p><p id="loginErr" class="mut"></p></section>
 <div id="app" class="hidden">
-<section class="card"><b>Runner</b><div id="runners" class="mut"></div></section>
-<section class="card"><b>새 태스크</b>
+<section class="card"><b>무엇을 해드릴까요?</b>
+<div class="row"><textarea id="nl" rows="3" maxlength="2000" placeholder="예: 이 저장소의 문제를 분석하고 수정한 뒤 보안 검증까지 해줘"></textarea></div>
+<div class="row"><button id="nlGo">요청</button><label class="mut"><input type="checkbox" id="nlRules"> 규칙 기반만</label><span id="nlMsg" class="mut"></span></div></section>
+<section class="card"><b>요청·계획</b><div id="requests"></div></section>
+<section class="card"><b>에이전트·Runner</b> <button id="pause" class="sec">전체 일시정지</button><div id="paused" class="mut"></div><div id="runners" class="mut"></div></section>
+<details class="card"><summary><b>수동 태스크 (등록 Action)</b></summary>
 <select id="action"><option>smoke.echo</option><option>smoke.sysinfo</option><option>smoke.repo_status</option><option>orca.status</option><option>smoke.approval_demo</option></select>
 <div class="row"><input id="title" placeholder="제목" maxlength="200"></div>
 <div class="row"><select id="assignee"><option value="">배정: 자동 (아무 runner)</option></select></div>
 <div class="row"><textarea id="args" rows="2" placeholder='args JSON, 예: {"text":"hi"}'>{}</textarea></div>
-<div class="row"><button id="create">생성</button><span id="createMsg" class="mut"></span></div></section>
+<div class="row"><button id="create">생성</button><span id="createMsg" class="mut"></span></div></details>
 <section id="approvals"></section>
 <section id="tasks"></section>
 <details class="card"><summary><b>감사 로그</b> <span class="mut">(최근 30)</span></summary><div id="audit" class="mut"></div></details>
@@ -57,7 +61,18 @@ async function load(){
   const d = await api("/api/v1/tasks"); showLogin(false);
   const rn = $("runners"); rn.replaceChildren();
   if (!d.runners.length) rn.textContent = "등록된 runner 없음 (Mac 오프라인 시 접수만 가능)";
-  d.runners.forEach(r => { const on = d.now - r.last_seen < 180; rn.append(el("div", "", (on?"🟢 ":"⚪ ") + r.id + " · last_seen " + ago(r.last_seen, d.now))); });
+  const seen = Object.fromEntries(d.runners.map(r => [r.id, r.last_seen]));
+  d.runners.filter(r => !r.id.startsWith("agent:")).forEach(r => { const on = d.now - r.last_seen < 180; rn.append(el("div", "", (on?"🟢 ":"⚪ ") + r.id + " · last_seen " + ago(r.last_seen, d.now))); });
+  d.agents.forEach(a => {
+    const ls = seen["agent:" + a.id], iv = a.poll_interval_min;
+    const on = ls && iv && d.now - ls < iv * 60 * 2;
+    const next = ls && iv ? " · 다음 조회 ~" + new Date((ls + iv * 60) * 1000).toLocaleTimeString() : "";
+    rn.append(el("div", "", (on ? "🟢 " : a.enabled ? "🟡 " : "⚪ ") + a.id + " [" + a.status + "] " + (ls ? "last " + ago(ls, d.now) : "미접속") + next + " · " + (a.capability_tags || []).join(",")));
+  });
+  $("paused").textContent = d.paused ? "⛔ 일시정지 중 — 새 수임 없음" : "";
+  $("pause").textContent = d.paused ? "재개" : "전체 일시정지";
+  $("pause").onclick = async () => { await api("/api/v1/control", {paused: !d.paused}).catch(e => alert(e.message)); load().catch(()=>{}); };
+  loadRequests(d.now).catch(()=>{});
   const asel = $("assignee");
   if (asel.options.length === 1) {
     d.runners.forEach(r => { if (!r.id.startsWith("contract") && r.id !== "other") asel.append(new Option("배정: runner " + r.id, "runner:" + r.id)); });
@@ -99,6 +114,36 @@ async function load(){
   });
   $("updated").textContent = "갱신 " + new Date().toLocaleTimeString() + " · 자동 60초";
 }
+async function loadRequests(now){
+  const box = $("requests"); const d = await api("/api/v1/requests"); box.replaceChildren();
+  if (!d.requests.length) box.append(el("div","mut","아직 요청 없음"));
+  d.requests.forEach(r => {
+    const c = el("div","card");
+    c.append(el("div","", "[" + r.state + "] " + r.text.slice(0, 120)));
+    c.append(el("div","mut", "planner: " + (r.planner || "…") + (r.reason ? " · " + r.reason : "") + " · " + ago(r.updated_at, now)));
+    if (r.plan) {
+      c.append(el("div","mut", "목표: " + r.plan.objective + " · 완료 조건: " + (r.plan.acceptance_criteria || []).join(" / ")));
+      if (r.plan.approvals_required.length) c.append(el("div","", "🔐 승인 필요: " + r.plan.approvals_required.join(", ")));
+      (r.plan.warnings || []).forEach(w => c.append(el("div","mut", "⚠ " + w)));
+    }
+    const byId = Object.fromEntries(r.tasks.map(t => [t.id, t.step]));
+    r.tasks.forEach(t => {
+      const basis = (r.plan?.tasks || []).find(p => p.key === t.step)?.basis || "";
+      c.append(el("div","", "· " + t.step + " → " + (t.assignee || "미배정") + " [" + t.state + "]" + (t.depends_on.length ? " ⟵ " + t.depends_on.map(x => byId[x] || x).join(",") : "") + (t.reason ? " · " + t.reason : "")));
+      if (basis) c.append(el("div","mut", "   근거: " + basis));
+      if (t.result?.text) c.append(el("pre","mut", String(t.result.text).slice(0, 800)));
+      if (t.result?.error) c.append(el("div","mut", "   실패: " + t.result.error));
+    });
+    if (!["cancelled"].includes(r.state)) { const b = el("button","sec","요청 중지"); b.onclick = async () => { await api("/api/v1/requests/cancel", {request_id: r.id}).catch(e => alert(e.message)); load().catch(()=>{}); }; c.append(b); }
+    box.append(c);
+  });
+}
+$("nlGo").onclick = async () => {
+  const text = $("nl").value.trim(); if (!text) return;
+  try { const r = await api("/api/v1/requests", { text, planner: $("nlRules").checked ? "rules" : undefined }); $("nlMsg").textContent = " 접수: " + r.request.state; $("nl").value = ""; }
+  catch (e) { $("nlMsg").textContent = " " + e.message; }
+  load().catch(()=>{});
+};
 async function decide(b){ try { await api("/api/v1/decisions", b); } catch(e) { alert(e.message); } load().catch(()=>{}); }
 async function login(payload){
   try { const r = await fetch("/api/v1/login", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(payload), credentials:"same-origin"});

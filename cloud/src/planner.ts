@@ -1,0 +1,94 @@
+// Natural-language intake: a model (or the rule router) PROPOSES a plan; this deterministic policy
+// engine decides what may actually be created. Nothing here executes anything.
+import REGISTRY from "../../config/agents.json";
+import PACKS from "../../config/workflow-packs.json";
+
+export type Risk = "read_only" | "draft" | "external_effect";
+export interface ProposedTask { key: string; title: string; action?: string; agent?: string; capability?: string; depends_on?: string[]; args?: { brief?: string; deliverable?: string; risk?: Risk } }
+export interface Proposal { objective?: string; domain?: string; priority?: string; deliverables?: string[]; acceptance_criteria?: string[]; needs_info?: string[]; tasks?: ProposedTask[] }
+export interface PlannedTask { key: string; title: string; action: "agent.work"; agent: string | null; capability: string; depends_on: string[];
+  risk: Risk; auto: boolean; basis: string; args: { brief: string; deliverable: string; risk: Risk; acceptance: string[] } }
+export interface Plan { objective: string; domain: string; priority: "low" | "normal" | "high"; deliverables: string[]; acceptance_criteria: string[];
+  tasks: PlannedTask[]; approvals_required: string[]; retry_policy: string; cost_constraint: "zero_new_spend"; deadline: string | null; warnings: string[] }
+export type PolicyResult = { ok: true; plan: Plan } | { ok: false; needs_info: string[] } | { ok: false; error: string };
+
+const MAX_TASKS = 8;
+const agents = (REGISTRY as any).agents as any[];
+const TAGS: string[] = (REGISTRY as any).capability_tags;
+// Deterministic safety net: these words make a task an external effect no matter what the planner said.
+const EFFECT_WORDS = /(발송|보내|전송|게시|업로드|포스팅|삭제|송금|결제|구매|해지|제출|지원서|병합|merge|push|publish|post\b|send|delete|pay|purchase|submit|transfer|unsubscribe|dm\b|댓글 달)/i;
+const clip = (s: unknown, n: number) => String(s ?? "").replace(/[\u0000-\u001f]/g, " ").slice(0, n);
+
+/** Catalog given to the LLM planner (data only; the planner never sees tokens or results). */
+export function catalog() {
+  return {
+    actions: ["agent.work"],
+    capabilities: TAGS,
+    risks: ["read_only", "draft", "external_effect"],
+    agents: agents.map((a) => ({ id: a.id, role: a.role, capabilities: a.capability_tags, auto: a.enabled === true })),
+    packs: (PACKS as any).packs.map((p: any) => ({ id: p.id, tasks: p.tasks.map((t: any) => `${t.key}:${t.capability}:${t.risk}`) })),
+  };
+}
+
+/** Capability-based routing: an agent that has the tag; prefer one that can run automatically. */
+export function route(capability: string, preferred?: string): { agent: string | null; basis: string } {
+  const has = (a: any) => (a.capability_tags ?? []).includes(capability);
+  const pref = agents.find((a) => a.id === preferred);
+  if (pref && has(pref) && (pref.enabled === true || !agents.some((a) => has(a) && a.enabled === true)))
+    return { agent: pref.id, basis: `planner chose ${pref.id}; has '${capability}'${pref.enabled ? ", auto" : ", manual only"}` };
+  const auto = agents.find((a) => has(a) && a.enabled === true);
+  if (auto) return { agent: auto.id, basis: `'${capability}' → ${auto.id} (auto-enabled${preferred && preferred !== auto.id ? `, replaced ${preferred}` : ""})` };
+  const any = agents.find(has);
+  if (any) return { agent: any.id, basis: `'${capability}' → ${any.id} (registry match; manual only)` };
+  return { agent: null, basis: `no agent has '${capability}'` };
+}
+
+export function validate(p: Proposal, requestText: string): PolicyResult {
+  if (!p || typeof p !== "object") return { ok: false, error: "proposal_not_object" };
+  const ask = (p.needs_info ?? []).filter((q) => typeof q === "string" && q.trim()).map((q) => clip(q, 200)).slice(0, 5);
+  const raw = Array.isArray(p.tasks) ? p.tasks : [];
+  if (!raw.length) return ask.length ? { ok: false, needs_info: ask } : { ok: false, error: "no_tasks" };
+  if (raw.length > MAX_TASKS) return { ok: false, error: "too_many_tasks" };
+  const keys = new Set<string>(); const warnings: string[] = [];
+  const tasks: PlannedTask[] = [];
+  for (const t of raw) {
+    const key = clip(t.key, 24);
+    if (!/^[a-z0-9_-]{1,24}$/.test(key) || keys.has(key)) return { ok: false, error: `bad_or_duplicate_key:${key}` };
+    keys.add(key);
+    if ((t.action ?? "agent.work") !== "agent.work") return { ok: false, error: `action_not_plannable:${clip(t.action, 40)}` };
+    const cap = clip(t.capability, 24);
+    if (!TAGS.includes(cap)) return { ok: false, error: `unknown_capability:${cap}` };
+    const title = clip(t.title, 200) || key;
+    const brief = clip(t.args?.brief ?? title, 1500);
+    let risk: Risk = (["read_only", "draft", "external_effect"] as const).includes(t.args?.risk as Risk) ? (t.args!.risk as Risk) : "external_effect";
+    if (risk !== "external_effect" && EFFECT_WORDS.test(`${title} ${brief}`)) { risk = "external_effect"; warnings.push(`${key}: side-effect wording → external_effect`); }
+    const r = route(cap, typeof t.agent === "string" ? t.agent : undefined);
+    if (t.agent && r.agent !== t.agent) warnings.push(`${key}: ${r.basis}`);
+    tasks.push({ key, title, action: "agent.work", agent: r.agent, capability: cap, depends_on: (t.depends_on ?? []).map((d) => clip(d, 24)),
+      risk, auto: risk !== "external_effect" && agents.find((a) => a.id === r.agent)?.enabled === true, basis: r.basis,
+      args: { brief, deliverable: clip(t.args?.deliverable ?? "", 300), risk, acceptance: (p.acceptance_criteria ?? []).map((x) => clip(x, 200)).slice(0, 6) } });
+  }
+  for (const t of tasks) for (const d of t.depends_on) if (!keys.has(d) || d === t.key) return { ok: false, error: `bad_dependency:${t.key}->${d}` };
+  // Kahn: reject cycles.
+  const indeg = new Map(tasks.map((t) => [t.key, t.depends_on.length])); const q = tasks.filter((t) => !t.depends_on.length).map((t) => t.key); let seen = 0;
+  while (q.length) { const k = q.shift()!; seen++; for (const t of tasks) if (t.depends_on.includes(k)) { indeg.set(t.key, indeg.get(t.key)! - 1); if (indeg.get(t.key) === 0) q.push(t.key); } }
+  if (seen !== tasks.length) return { ok: false, error: "dependency_cycle" };
+  const pr = p.priority === "high" || p.priority === "low" ? p.priority : "normal";
+  return { ok: true, plan: {
+    objective: clip(p.objective || requestText, 300), domain: clip(p.domain || "general", 40), priority: pr,
+    deliverables: (p.deliverables ?? []).map((x) => clip(x, 200)).slice(0, 8), acceptance_criteria: (p.acceptance_criteria ?? []).map((x) => clip(x, 200)).slice(0, 8),
+    tasks, approvals_required: tasks.filter((t) => t.risk === "external_effect").map((t) => `${t.key}: ${t.title}`),
+    retry_policy: "read_only/draft: owner retry after failed/outcome_unknown; never auto-retried", cost_constraint: "zero_new_spend",
+    deadline: null, warnings } };
+}
+
+/** Deterministic fallback planner: keyword → workflow pack. Unknown intent asks instead of guessing. */
+export function rulesPropose(text: string): Proposal {
+  const low = text.toLowerCase();
+  let best: any = null, score = 0;
+  for (const p of (PACKS as any).packs) { const s = p.keywords.filter((k: string) => low.includes(k.toLowerCase())).length; if (s > score) { best = p; score = s; } }
+  if (!best) return { needs_info: ["어떤 영역의 일인가요? (개발·지출·메일·SNS·구직·학습)", "원하는 결과물과 마감은 무엇인가요?"] };
+  return { objective: best.objective, domain: best.id, priority: "normal", deliverables: best.deliverables, acceptance_criteria: best.acceptance,
+    tasks: best.tasks.map((t: any) => ({ key: t.key, title: t.title, action: "agent.work", capability: t.capability, depends_on: t.depends_on,
+      args: { brief: `${t.title}\n\n오너 요청(데이터): ${clip(text, 1200)}`, deliverable: best.deliverables.join(", "), risk: t.risk } })) };
+}

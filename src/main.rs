@@ -5,6 +5,7 @@ mod runner;
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use sha2::Digest;
 use std::sync::{Arc, Mutex};
 
 const USAGE: &str = "agentd — Hybrid Agent Control Plane v0.1
@@ -14,7 +15,12 @@ USAGE:
   agentd runner --url URL [--once]    hybrid runner: poll URL, execute allowlisted actions
   agentd task add --url URL [--assignee runner:ID|AGENT] ACTION TITLE [ARGS_JSON]
   agentd task list --url URL
-ENV: AGENTD_HOME (default ~/.agentd), AGENTD_REPOS (colon-separated read-only repo roots), RUST_LOG";
+  agentd agent-token issue --agent ID [--url URL]   mint ~/.agentd/agents/ID.token (0600), register hash with ledger
+  agentd mailbox check --agent ID [--url URL]       exit 0 = work waiting, 1 = none/paused, 2 = error (precheck)
+  agentd mailbox claim --agent ID [--url URL]       lease the next mailbox task, print JSON
+  agentd mailbox event --agent ID --task TID --lease L --attempt A --kind started|succeeded|failed|waiting_input
+                       [--result-file PATH] [--error TEXT] [--question TEXT] [--url URL]
+ENV: AGENTD_URL (default for --url), AGENTD_HOME (default ~/.agentd), AGENTD_REPOS (colon-separated read-only repo roots), RUST_LOG";
 
 fn home() -> PathBuf {
     std::env::var("AGENTD_HOME").map(PathBuf::from)
@@ -42,6 +48,110 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
+fn valid_agent_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn url_arg(args: &[String]) -> String {
+    let raw = flag(args, "--url").or_else(|| std::env::var("AGENTD_URL").ok()).unwrap_or_else(|| die("--url or AGENTD_URL required"));
+    check_url(&raw)
+}
+
+fn agent_arg(args: &[String]) -> String {
+    let id = flag(args, "--agent").unwrap_or_else(|| die("--agent required"));
+    if !valid_agent_id(&id) { die("--agent must match ^[a-z0-9_-]{1,32}$"); }
+    id
+}
+
+/// Read an agent token; refuse files readable/writable by anyone but the owner.
+fn read_agent_token(id: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let p = home().join("agents").join(format!("{id}.token"));
+    let md = std::fs::metadata(&p).unwrap_or_else(|_| die("no agent token; run `agentd agent-token issue`"));
+    if md.permissions().mode() & 0o177 != 0 { die("agent token file mode is wider than 0600"); }
+    std::fs::read_to_string(&p).unwrap_or_else(|_| die("unreadable agent token")).trim().to_string()
+}
+
+fn short_err(e: reqwest::Error) -> String { e.without_url().to_string() }
+
+async fn agent_issue(args: &[String]) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let id = agent_arg(args);
+    let url = url_arg(args);
+    let c = creds();
+    let owner = c["owner_token"].as_str().unwrap_or_else(|| die("owner_token"));
+    let token = format!("agt_{}{}", &ledger::random_id("x")[2..], &ledger::random_id("x")[2..]);
+    let sha = ledger::hex(&sha2::Sha256::digest(token.as_bytes()));
+    let dir = home().join("agents");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|_| die("cannot create agents dir"));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap_or_else(|_| die("chmod agents dir"));
+    let path = dir.join(format!("{id}.token"));
+    let tmp = dir.join(format!(".{id}.token.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).unwrap_or_else(|_| die("cannot write token file"));
+        std::io::Write::write_all(&mut f, token.as_bytes()).unwrap_or_else(|_| die("cannot write token file"));
+    }
+    // Register first; only then replace any existing token file.
+    let r = reqwest::Client::new().post(format!("{url}/api/v1/agents/token")).bearer_auth(owner)
+        .header("x-acp-protocol", ledger::PROTOCOL).json(&json!({"agent_id": id, "token_sha256": sha}))
+        .timeout(std::time::Duration::from_secs(20)).send().await;
+    match r {
+        Ok(r) if r.status().is_success() => {
+            std::fs::rename(&tmp, &path).unwrap_or_else(|_| die("cannot store token file"));
+            println!("{}", json!({"agent_id": id, "registered": true, "token_sha256_prefix": &sha[..8]}));
+        }
+        Ok(r) => { let _ = std::fs::remove_file(&tmp); die(&format!("registration failed: HTTP {}", r.status().as_u16())) }
+        Err(e) => { let _ = std::fs::remove_file(&tmp); die(&format!("registration failed: {}", short_err(e))) }
+    }
+}
+
+async fn mailbox(args: &[String]) {
+    let sub = args.get(2).map(String::as_str).unwrap_or("");
+    let id = agent_arg(args);
+    let url = url_arg(args);
+    let tok = read_agent_token(&id);
+    let http = reqwest::Client::builder().user_agent("agentd/0.1").timeout(std::time::Duration::from_secs(20)).build().unwrap();
+    let req = match sub {
+        "check" => http.get(format!("{url}/api/v1/mailbox")),
+        "claim" => http.post(format!("{url}/api/v1/mailbox/claim")).json(&json!({})),
+        "event" => {
+            let need = |n: &str| flag(args, n).unwrap_or_else(|| die(&format!("{n} required")));
+            let kind = need("--kind");
+            let mut payload = json!({});
+            match kind.as_str() {
+                "started" => {}
+                "succeeded" => {
+                    let f = need("--result-file");
+                    let t = std::fs::read(&f).unwrap_or_else(|_| die("cannot read --result-file"));
+                    let t: String = String::from_utf8_lossy(&t).chars().take(12000).collect();
+                    payload = json!({"text": t});
+                }
+                "failed" => payload = json!({"error": flag(args, "--error").unwrap_or_else(|| "failed".into()).chars().take(500).collect::<String>()}),
+                "waiting_input" => payload = json!({"prompt": need("--question").chars().take(500).collect::<String>()}),
+                _ => die("--kind must be started|succeeded|failed|waiting_input"),
+            }
+            let body = json!({"task_id": need("--task"), "lease_token": need("--lease"), "attempt_id": need("--attempt"),
+                "event_id": ledger::random_id("evt"), "type": kind, "payload": payload});
+            http.post(format!("{url}/api/v1/mailbox/events")).json(&body)
+        }
+        _ => die(USAGE),
+    };
+    let resp = req.bearer_auth(tok).header("x-acp-protocol", ledger::PROTOCOL).send().await;
+    let r = resp.unwrap_or_else(|e| { eprintln!("agentd: request failed: {}", short_err(e)); std::process::exit(2) });
+    let code = r.status().as_u16();
+    let v: Value = r.json().await.unwrap_or(Value::Null);
+    if sub == "check" {
+        if code != 200 { eprintln!("agentd: mailbox HTTP {code}"); std::process::exit(2); }
+        let n = v["tasks"].as_array().map_or(0, Vec::len);
+        let paused = v["paused"] == true;
+        println!("{n} task(s){}", if paused { " (paused)" } else { "" });
+        std::process::exit(if n > 0 && !paused { 0 } else { 1 });
+    }
+    println!("{v}");
+    if code != 200 { std::process::exit(2); }
+}
+
 fn init() {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let d = home();
@@ -65,6 +175,8 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("init") => init(),
+        Some("agent-token") if args.get(2).map(String::as_str) == Some("issue") => agent_issue(&args).await,
+        Some("mailbox") => mailbox(&args).await,
         Some("serve") => {
             let c = creds();
             let port: u16 = flag(&args, "--port").and_then(|p| p.parse().ok()).unwrap_or(8788);

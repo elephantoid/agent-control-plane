@@ -20,6 +20,8 @@ pub const CAPABILITIES: &[(&str, bool)] = &[
     ("smoke.repo_status", true),
     ("orca.status", true),
     ("smoke.approval_demo", false),
+    ("plan.request", true),
+    ("agent.work", true),
 ];
 
 pub const STATES: &[&str] = &[
@@ -81,6 +83,7 @@ pub struct Ledger {
 
 const SCHEMA: &str = include_str!("../migrations/0001_ledger.sql");
 const SCHEMA_V2: &str = include_str!("../migrations/0002_assignee_audit.sql");
+const SCHEMA_V3: &str = include_str!("../migrations/0003_requests_mailbox.sql");
 /// Agent registry (single source of truth shared with the Worker).
 const REGISTRY: &str = include_str!("../config/agents.json");
 
@@ -110,6 +113,9 @@ impl Ledger {
         let v: i64 = conn.query_row("SELECT COALESCE((SELECT v FROM schema_meta WHERE k='version'),1)", [], |r| r.get(0))?;
         if v < 2 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V2} INSERT OR REPLACE INTO schema_meta(k,v) VALUES('version',2); COMMIT;"))?;
+        }
+        if v < 3 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V3} INSERT OR REPLACE INTO schema_meta(k,v) VALUES('version',3); COMMIT;"))?;
         }
         Ok(Self { conn })
     }
@@ -211,6 +217,18 @@ impl Ledger {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    /// Record that `task_id` must wait for `depends_on` to succeed before it can be claimed.
+    pub fn add_dep(&self, task_id: &str, depends_on: &str) -> R<()> {
+        self.conn.execute("INSERT OR IGNORE INTO task_deps(task_id,depends_on) VALUES(?1,?2)", params![task_id, depends_on])?;
+        Ok(())
+    }
+
+    /// Kill switch: while paused, `claim` hands out nothing.
+    pub fn set_paused(&self, paused: bool) -> R<()> {
+        self.conn.execute("INSERT INTO control(k,v) VALUES('paused',?1) ON CONFLICT(k) DO UPDATE SET v=?1", [if paused { "1" } else { "0" }])?;
+        Ok(())
+    }
+
     /// Atomically lease the oldest queued task. Returns None when idle.
     pub fn claim(&mut self, runner: &str, now: i64) -> R<Option<Value>> {
         if runner.is_empty() || runner.len() > 64 {
@@ -221,6 +239,9 @@ impl Ledger {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id: Option<String> = tx
             .query_row("SELECT id FROM tasks WHERE state='queued' AND (assignee IS NULL OR assignee = 'runner:' || ?1)
+                        AND NOT EXISTS (SELECT 1 FROM task_deps d LEFT JOIN tasks p ON p.id = d.depends_on
+                                        WHERE d.task_id = tasks.id AND (p.id IS NULL OR p.state <> 'succeeded'))
+                        AND NOT EXISTS (SELECT 1 FROM control WHERE k='paused' AND v='1')
                         ORDER BY created_at, id LIMIT 1", [runner], |r| r.get(0))
             .optional()?;
         let Some(id) = id else { return Ok(None) };
