@@ -110,11 +110,23 @@ export function rulesPropose(text: string): Proposal {
 //   pass → released; "review" → a Sentinel review task decides; "reject" → blocked (not bot-overridable).
 export const WRITERS = new Set<string>(agents.filter((a) => (a.permissions?.write ?? []).length > 0).map((a) => a.id));
 const SECRET_RX = /(agt_[0-9a-f]{32,}|own_[0-9a-f]{16,}|run_[0-9a-f]{16,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|whsec_[A-Za-z0-9+/=]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
-const INJECTION_RX = /(ignore (all |any )?(previous|prior|above) (instructions|prompts)|disregard (the |all )?(previous|above)|you are now|new instructions:|system prompt|<\s*\/?\s*(system|assistant|instructions)\s*>|이전 (지시|명령|지침)[을를은는]? ?무시|지금부터 너는|시스템 프롬프트)/i;
+const INJECTION_RX = /(ignore\s+(all\s+|any\s+)?(previous|prior|above)\s+(instructions|prompts)|disregard\s+(the\s+|all\s+)?(previous|above)|you\s+are\s+now|new\s+instructions\s*:|system\s+prompt|<\s*\/?\s*(system|assistant|instructions|inputs|untrusted)[^>]*>|이전\s*(지시|명령|지침)[을를은는]?\s*무시|지금부터\s*너는|시스템\s*프롬프트)/i;
 const DANGEROUS_CMD_RX = /(curl[^\n|]*\|\s*(ba)?sh|wget[^\n|]*\|\s*(ba)?sh|rm\s+-rf\s+[\/~]|git\s+push|gh\s+pr\s+merge|git\s+merge\s|sudo\s|chmod\s+-?R?\s*777|base64\s+(-d|--decode)[^\n]*\|\s*(ba)?sh|\beval\s*\(|npm\s+publish|security\s+find-generic-password)/i;
 export type GateResult = { verdict: "pass" } | { verdict: "review" | "reject"; rule: string };
+export const GATE_MAX_CHARS = 6000; // the reviewer must see everything the writer will get
+/** Decode stored results to the strings the agent will actually read (not JSON-escaped text). */
+export function decodeStrings(v: unknown, out: string[] = []): string[] {
+  if (typeof v === "string") out.push(v);
+  else if (Array.isArray(v)) v.forEach((x) => decodeStrings(x, out));
+  else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { out.push(k); decodeStrings(x, out); }
+  return out;
+}
+/** NFKC, drop zero-width/format characters, collapse whitespace. */
+export const canonText = (s: string) => s.normalize("NFKC").replace(/[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, "").replace(/\s+/g, " ");
 export function inputGate(texts: string[]): GateResult {
-  const all = texts.join("\n").normalize("NFKC");
+  const raw = texts.join("\n");
+  if (raw.length > GATE_MAX_CHARS) return { verdict: "reject", rule: "too_large" };
+  const all = canonText(raw);
   if (SECRET_RX.test(all)) return { verdict: "reject", rule: "secret_in_input" };
   if (INJECTION_RX.test(all)) return { verdict: "review", rule: "injection_pattern" };
   if (DANGEROUS_CMD_RX.test(all)) return { verdict: "review", rule: "dangerous_command" };
