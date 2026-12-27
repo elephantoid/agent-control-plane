@@ -81,3 +81,42 @@ pbcopy < ~/.agentd/agents/duet.token   # 클립보드로만 옮긴다. 채팅·�
 - 구조: Muse를 다른 봇 위에 두지 않는다. 대신 컨트롤 플레인 MCP에 `create_request` 도구를 추가해, Muse가 오너의 말을 요청으로 넣게 한다. 계획, 배정(Orca·Duet·Dot), 승인은 지금 구조가 처리한다.
 - Dot과 Duet은 외부에서 호출할 수 있는 서버가 아니다. 그래서 Muse가 이들을 직접 부르는 계층 구조는 성립하지 않는다.
 - 안전: 에이전트가 만든 요청은 출처를 `agent:<id>`로 기록하고, 오너가 확인하기 전에는 read_only·draft 단계만 자동 실행한다. 아직 구현하지 않았다.
+
+## 실측 연결 기록 (2026-12-27, 라이브)
+세 에이전트 모두 라이브 MCP에 인증된 호출이 확인됐다. 예약 실행으로 실제 업무를 끝내는 검증(수임→제출, 지연 시간)은 별도로 진행하며, 그 전까지 상태는 `CONNECTED`다(`VERIFIED_SCHEDULED` 아님).
+
+| 에이전트 | 인증 | 핵심 설정 |
+|---|---|---|
+| Duet | `Authorization: Bearer agt_…` | claude.ai custom connector + 예약 작업 |
+| Dot | OAuth 2.1 | 아래 표. Bearer 입력 칸이 없다 |
+| Muse | `Authorization: Bearer agt_…` | **User-Agent 직접 지정 필수** (아래) |
+
+### Dot (ChatGPT) OAuth 설정값
+DCR·CIMD 안내 문구는 정상이다(서버가 일부러 지원하지 않는다). 등록 방식은 "사용자 정의 OAuth 클라이언트"로 고른다.
+
+| 항목 | 값 |
+|---|---|
+| OAuth 클라이언트 ID | `acp-dot` |
+| 시크릿 | 비움 |
+| 토큰 엔드포인트 인증 방식 | `none` |
+| 기본 권한 범위 | `mcp` |
+| 인증 URL | `<WORKER_URL>/oauth/authorize` |
+| 토큰 URL | `<WORKER_URL>/oauth/token` |
+| 등록 URL | 비움 |
+| 권한 부여 서버 기본 URL | `<WORKER_URL>` |
+| 리소스 | `<WORKER_URL>/api/v1/mcp` |
+| OIDC | 끔 |
+
+- 연결 전에 오너가 ChatGPT 화면의 콜백 URL을 페어링해야 한다: `POST /api/v1/oauth/pair {"client_id":"acp-dot","redirect_uri":"<콜백>"}` (오너 토큰). 커넥터를 새로 만들어 콜백이 바뀌면 다시 페어링한다.
+- 승인 화면에서 에이전트 이름(dot)과 돌아갈 주소 전체를 확인하고 TOTP를 넣는다.
+
+### Muse: Cloudflare error 1010
+- 증상: Muse가 "연결됐어요" 후 403을 보고하는데, 서버 로그에는 요청이 없다.
+- 원인: Muse 도구의 기본 User-Agent(`Python-urllib/…`)를 Cloudflare 브라우저 무결성 검사가 Worker 앞단에서 차단한다(error code 1010, 응답에 `server: cloudflare`, `cf-ray`).
+- 해결: 커넥터 설정에 일반적인 User-Agent를 지정한다. 서버·Cloudflare 설정 변경은 필요 없다.
+- 진단 팁: 에이전트에게 HTTP 상태코드·본문·`cf-ray`를 가공 없이 붙이게 하면, Cloudflare 차단(본문 `error code: …`)과 우리 서버 응답(JSON)을 구분할 수 있다.
+
+### 토큰 재발급
+- `agentd agent-token issue --agent <id> --url <WORKER_URL>` → 원장 해시가 교체되어 이전 토큰은 즉시 무효.
+- 토큰은 채팅에 출력하지 않는다. 프롬프트에 넣어야 하면 셸에서 파일을 읽어 클립보드로만 옮긴다.
+- 에이전트를 폐기(`revoke`)하면 그 에이전트의 OAuth 토큰·코드·family도 함께 삭제된다.

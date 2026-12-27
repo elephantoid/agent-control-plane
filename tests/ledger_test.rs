@@ -143,9 +143,9 @@ fn assignment_routes_and_manual_agents_park() {
     assert!(l.claim("r1", 2).unwrap().is_none());
     assert_eq!(l.claim("r2", 3).unwrap().unwrap()["id"], t["id"]);
     // registry agent that is not enabled => parked as manual_required, never claimed
-    let m = l.create_task_for("to sentinel", "smoke.echo", json!({}), Some("duet"), 4).unwrap();
+    let m = l.create_task_for("to sentinel", "smoke.echo", json!({}), Some("gemini"), 4).unwrap();
     assert_eq!(m["state"], "blocked");
-    assert_eq!(m["reason"], "manual_required:duet");
+    assert_eq!(m["reason"], "manual_required:gemini");
     assert!(l.claim("r1", 5).unwrap().is_none());
     // owner re-assigns to any runner => queued
     let q = l.decide(&json!({"task_id": m["id"], "kind": "assign", "assignee": null}), 6).unwrap();
