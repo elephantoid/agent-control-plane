@@ -20,7 +20,8 @@ async function call(method, path, { tok, body, headers = {}, raw } = {}) {
   let j = null; try { j = await r.json(); } catch {}
   return { s: r.status, j, h: r.headers };
 }
-const O = C.owner_token, RN = C.runner_token, RID = "contract-runner";
+const O = C.owner_token, RN = C.runner_token, RID = C.runner_id || "mac-runner-1";
+const LOOPBACK = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(BASE);
 const ev = (t, id, type, payload = {}) => ({ event_id: id, task_id: t.id, attempt_id: t.attempt_id, lease_token: t.lease_token, type, payload });
 const uid = () => Math.random().toString(36).slice(2);
 
@@ -29,8 +30,13 @@ ok("health is public, non-sensitive, versioned", health.s === 200 && health.j?.p
 const mode = health.j?.mode;
 console.log(`# target ${BASE} mode=${mode}`);
 
-// Drain leftovers so claim ordering is deterministic.
-for (let i = 0; i < 50; i++) { const c = await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } }); if (!c.j?.task) break; await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: c.j.task.id, kind: "cancel" } }); }
+// Claim ordering must be deterministic. Locally, drain leftovers. On a live ledger NEVER touch
+// real work: refuse to run unless the queue is empty (use scripts/test-live.sh, which pauses the runner).
+if (!LOOPBACK) {
+  const q = (await call("GET", "/api/v1/tasks", { tok: O })).j?.tasks?.filter((t) => ["queued", "leased", "running"].includes(t.state)) ?? [];
+  if (q.length) { console.log(`ABORT: live ledger has ${q.length} active task(s); not running destructive contract steps`); process.exit(2); }
+}
+for (let i = 0; LOOPBACK && i < 50; i++) { const c = await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } }); if (!c.j?.task) break; await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: c.j.task.id, kind: "cancel" } }); }
 
 // --- authn/authz
 ok("anonymous list rejected 401", (await call("GET", "/api/v1/tasks")).s === 401);
@@ -53,7 +59,8 @@ const t1 = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "echo",
 ok("create -> queued", t1.state === "queued" && t1.version === 1);
 const c1 = (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j.task;
 ok("claim -> leased with attempt+lease", c1?.id === t1.id && c1.state === "leased" && c1.attempt_id && c1.lease_token);
-ok("no double claim", (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: "other" } })).j.task === null);
+ok("no double claim", (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j.task === null);
+ok("claim with a foreign runner_id rejected 403", (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: "impostor" } })).s === 403);
 ok("lease token not exposed in list", !JSON.stringify((await call("GET", "/api/v1/tasks", { tok: O })).j).includes(c1.lease_token));
 const forged = { ...ev(c1, "e" + uid(), "started"), lease_token: "lse_forged" };
 ok("stale/forged lease rejected 409", (await call("POST", "/api/v1/events", { tok: RN, body: forged })).s === 409);

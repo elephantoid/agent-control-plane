@@ -19,6 +19,8 @@ pub struct AppState {
     pub ledger: Arc<Mutex<Ledger>>,
     pub owner_hash: [u8; 32],
     pub runner_hash: [u8; 32],
+    /// Runner identity bound to the runner token.
+    pub runner_id: String,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -92,8 +94,10 @@ async fn create(State(st): State<AppState>, hd: HeaderMap, Json(b): Json<Value>)
 
 async fn claim(State(st): State<AppState>, hd: HeaderMap, Json(b): Json<Value>) -> Response {
     need!(st, hd, Role::Runner);
+    let rid = b["runner_id"].as_str().unwrap_or("");
+    if !rid.is_empty() && rid != st.runner_id { return err(StatusCode::FORBIDDEN, "runner_id_mismatch"); }
     let mut l = st.ledger.lock().unwrap();
-    match l.claim(b["runner_id"].as_str().unwrap_or(""), now()) { Ok(t) => Json(json!({"task": t})).into_response(), Err(e) => map(e) }
+    match l.claim(rid, now()) { Ok(t) => Json(json!({"task": t})).into_response(), Err(e) => map(e) }
 }
 
 async fn events(State(st): State<AppState>, hd: HeaderMap, Json(b): Json<Value>) -> Response {

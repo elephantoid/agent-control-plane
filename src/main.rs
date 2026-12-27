@@ -73,6 +73,7 @@ async fn main() {
                 ledger: Arc::new(Mutex::new(ledger::Ledger::open(db.to_str().unwrap()).unwrap_or_else(|e| die(&format!("{e:?}"))))),
                 owner_hash: api::hash(c["owner_token"].as_str().unwrap_or_else(|| die("owner_token"))),
                 runner_hash: api::hash(c["runner_token"].as_str().unwrap_or_else(|| die("runner_token"))),
+                runner_id: c["runner_id"].as_str().unwrap_or("mac-runner-1").to_string(),
             };
             let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap_or_else(|e| die(&e.to_string()));
             tracing::info!(%port, db = %db.display(), "agentd local-mode ledger listening on 127.0.0.1");

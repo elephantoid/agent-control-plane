@@ -22,7 +22,8 @@ Mac: agentd runner ──outbound HTTPS polling (Bearer runner)─────�
 ./scripts/stop.sh
 ./scripts/launchd-install.sh <URL>     # 로그인 시 자동 시작 (LaunchAgent dev.agent-control-plane.runner, log ~/.agentd/logs/runner.log)
 ./scripts/launchd-uninstall.sh
-./scripts/test-all.sh [BASE_URL]           # cargo + contract(local agentd & DO) + runner e2e
+./scripts/test-all.sh [BASE_URL]           # cargo + contract(local agentd & DO) + runner e2e (loopback)
+./scripts/test-live.sh <URL>               # live contract test; pauses the LaunchAgent runner, refuses if real work is queued
 ```
 
 CLI: `agentd task add --url URL smoke.echo "title" '{"text":"hi"}'`, `agentd task list --url URL`, `agentd serve` (local-mode ledger, 127.0.0.1:8788, 독립 테스트/백업용).

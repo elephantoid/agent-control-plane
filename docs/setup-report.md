@@ -39,6 +39,13 @@ Live e2e 범위: echo/sysinfo/repo_status/orca.status 왕복, 허용 경로 밖(
 - **외부 4개 agent 조사(Step 3)**: duet=무료 후보(Claude Code scheduled task API trigger, 미테스트), dot=manual_only, gemini=앱 manual_only, muse=unknown(플랫폼 식별 필요). 출처는 `config/agents.json`.
 - 테스트: cargo 14/14 + actions 3/3, contract agentd 39/39(+1 SKIP) · local DO 50/50 · **live 50/50**, e2e local DO 17/17.
 
+## 3차 보안 리뷰 반영 (2026-12-27 11:40Z)
+- runner 신원을 자격증명에 바인딩: Worker `RUNNER_ID` var / 로컬 credentials `runner_id`와 다른 `runner_id`로 claim 시 403.
+- 감사 로그 보존을 actor별로 분리(익명 2,000 / owner·runner 5,000), 로그인 방식은 실제 검증 분기에서 기록, 목록은 `audit`(owner·runner)과 `audit_logins`(익명) 분리.
+- runner `/health` 확인은 runner 토큰으로 인증, 200이 아닌 응답은 일시 불가로 처리(명시적 protocol 불일치일 때만 종료).
+- 계약 테스트가 live에서 실제 작업을 취소하지 않도록: 큐 비우기는 loopback 전용, live는 활성 태스크가 있으면 중단. `scripts/test-live.sh`가 상주 runner를 일시정지 후 실행·재개.
+- 테스트: contract agentd 40/40(+1 SKIP) · local DO 51/51 · **live 51/51**, e2e 17/17, cargo 14/14 + actions 3/3.
+
 ## 비용
 추가 비용 0원 근거: Workers Free 무료 한도 내 저용량(프로젝트 cap 20,000 req/일), DO SQLite·workers.dev만 사용, Queue/R2/D1/유료 API 미사용, 의존성은 crates.io/npm 무료. **Cloudflare 플랜 VERIFIED (2026-12-27 11:47Z)**: 대시보드 Billing › Subscriptions에서 `Workers Free — Active`, `Payment method: No payment method on file` 확인(읽기 전용 열람). 카드가 없으므로 과금 경로 없음.
 

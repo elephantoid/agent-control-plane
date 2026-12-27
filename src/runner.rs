@@ -153,11 +153,15 @@ impl Runner {
 
     /// Refuse to work against a ledger speaking another protocol version. Unreachable is not a mismatch.
     pub async fn protocol_check(&self) -> Result<(), String> {
-        let Ok(r) = self.http.get(format!("{}/health", self.base)).timeout(Duration::from_secs(10)).send().await else { return Ok(()) };
-        let v: Value = r.json().await.unwrap_or(Value::Null);
+        // Authenticated so it is charged to the runner's bucket. Only an explicit 200 declaring another
+        // protocol is fatal; anything else is "unavailable" and left to the backoff loop.
+        let Ok(r) = self.http.get(format!("{}/health", self.base)).bearer_auth(&self.token)
+            .timeout(Duration::from_secs(10)).send().await else { return Ok(()) };
+        if r.status().as_u16() != 200 { return Ok(()); }
+        let Ok(v) = r.json::<Value>().await else { return Ok(()) };
         match v["protocol"].as_str() {
-            Some(p) if p == crate::ledger::PROTOCOL => Ok(()),
-            other => Err(format!("ledger protocol {:?} != {}", other, crate::ledger::PROTOCOL)),
+            Some(p) if p != crate::ledger::PROTOCOL => Err(format!("ledger protocol {p} != {}", crate::ledger::PROTOCOL)),
+            _ => Ok(()),
         }
     }
 

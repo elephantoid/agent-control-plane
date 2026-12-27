@@ -12,6 +12,7 @@ export interface Env {
   OWNER_TOKEN: string;
   TOTP_SECRET?: string; // base32 (RFC 4648), optional; enables authenticator-app login
   RUNNER_TOKEN: string;
+  RUNNER_ID?: string; // the runner identity bound to RUNNER_TOKEN (claims with another runner_id are refused)
   DAILY_REQUEST_CAP?: string;
 }
 
@@ -155,7 +156,10 @@ export class Ledger extends DurableObject<Env> {
   }
   audit(actor: string, action: string, taskId: string | null, detail: string, t: number) {
     this.sql.exec("INSERT INTO audit(at,actor,action,task_id,detail) VALUES(?,?,?,?,?)", t, actor, action, taskId, detail.slice(0, 300));
-    this.sql.exec("DELETE FROM audit WHERE id <= (SELECT max(id) FROM audit) - 5000"); // bounded
+    // Retention per actor class, so anonymous login noise can only evict anonymous rows.
+    const anon = actor === "anon";
+    this.sql.exec(`DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE ${anon ? "actor='anon'" : "actor<>'anon'"}
+      ORDER BY id DESC LIMIT -1 OFFSET ?)`, anon ? 2000 : 5000);
   }
   get(id: string) { return this.taskOut(this.one("SELECT * FROM tasks WHERE id=?", id)); }
 
@@ -221,6 +225,7 @@ export class Ledger extends DurableObject<Env> {
       // (before any await) so concurrent requests cannot all pass the count check; it is released on success.
       // The 128-bit owner token is not locked, so the owner keeps a recovery path.
       let okLogin = false;
+      let method = "none"; // set by the branch that actually verified
       const ld = new Date().toISOString().slice(0, 10);
       const loginKeys = { client: `${ld}:login:${clientKey(req.headers.get("cf-connecting-ip"))}`, all: `${ld}:login:all` };
       const tokenOk = typeof body.token === "string" && !!this.env.OWNER_TOKEN && (await ctEq(body.token, this.env.OWNER_TOKEN));
@@ -232,8 +237,9 @@ export class Ledger extends DurableObject<Env> {
         if (this.peek(loginKeys.client) >= 200 || this.peek(loginKeys.all) >= 2000) throw new HttpError(429, "login_daily_cap");
       }
       if (tokenOk) {
-        okLogin = true;
+        okLogin = true; method = "token";
       } else if (typeof body.totp === "string" && this.env.TOTP_SECRET) {
+        method = "totp";
         this.sql.exec("DELETE FROM login_fail WHERE at < ?", t - LOGIN_WINDOW);
         if ((this.one<any>("SELECT count(*) AS n FROM login_fail")?.n ?? 0) >= LOGIN_MAX_FAILS) throw new HttpError(429, "login_locked");
         const slot = this.one<any>("INSERT INTO login_fail(at) VALUES(?) RETURNING rowid AS id", t)!.id;
@@ -245,7 +251,7 @@ export class Ledger extends DurableObject<Env> {
         }
         this.sql.exec("DELETE FROM totp_used WHERE step < ?", Math.floor(t / 30) - 10);
       }
-      const method = tokenOk || typeof body.token === "string" ? "token" : "totp";
+      if (method === "none" && typeof body.token === "string") method = "token";
       this.audit("anon", okLogin ? `login_ok:${method}` : `login_fail:${method}`, null, clientKey(req.headers.get("cf-connecting-ip")), t);
       if (!okLogin) {
         for (const k of [loginKeys.client, loginKeys.all]) this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", k);
@@ -284,7 +290,8 @@ export class Ledger extends DurableObject<Env> {
         tasks: this.sql.exec("SELECT * FROM tasks ORDER BY created_at DESC, id LIMIT 100").toArray().map((r) => this.taskOut(r)),
         approvals: this.sql.exec("SELECT nonce,task_id,attempt_id,kind,action,args_digest,expires_at,status,prompt FROM approvals WHERE status='pending'").toArray(),
         runners: this.sql.exec("SELECT id,last_seen FROM runners ORDER BY last_seen DESC").toArray(),
-        audit: this.sql.exec("SELECT at,actor,action,task_id,detail FROM audit ORDER BY id DESC LIMIT 30").toArray(),
+        audit: this.sql.exec("SELECT at,actor,action,task_id,detail FROM audit WHERE actor<>'anon' ORDER BY id DESC LIMIT 30").toArray(),
+        audit_logins: this.sql.exec("SELECT at,action,detail FROM audit WHERE actor='anon' ORDER BY id DESC LIMIT 10").toArray(),
         agents: (REGISTRY as any).agents.map((a: any) => ({ id: a.id, platform: a.platform, role: a.role, enabled: a.enabled === true })) });
     }
     if (req.method === "POST" && url.pathname === "/api/v1/tasks") { need("owner"); return json({ task: await this.createTask(body, t) }); }
@@ -318,6 +325,8 @@ export class Ledger extends DurableObject<Env> {
   claim(b: any, t: number) {
     const runner = b.runner_id;
     if (typeof runner !== "string" || !runner || runner.length > 64) throw new HttpError(400, "runner_id");
+    if (!this.env.RUNNER_ID) throw new HttpError(503, "runner_id_not_configured");
+    if (runner !== this.env.RUNNER_ID) throw new HttpError(403, "runner_id_mismatch");
     return this.ctx.storage.transactionSync(() => {
       this.sweep(t);
       this.sql.exec("INSERT INTO runners(id,last_seen) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen", runner, t);
