@@ -17,7 +17,8 @@ const agents = (REGISTRY as any).agents as any[];
 const TAGS: string[] = (REGISTRY as any).capability_tags;
 // Deterministic safety net: these words make a task an external effect no matter what the planner said.
 const EFFECT_WORDS = /(발송|보내|전송|게시|업로드|포스팅|삭제|송금|결제|구매|해지|제출|지원서|병합|merge|push|publish|post\b|send|delete|pay|purchase|submit|transfer|unsubscribe|dm\b|댓글 달)/i;
-const clip = (s: unknown, n: number) => String(s ?? "").replace(/[\u0000-\u001f]/g, " ").slice(0, n);
+// Agents receive exactly what was checked: invisible/format characters are stripped at intake.
+const clip = (s: unknown, n: number) => String(s ?? "").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "").replace(/[\u0000-\u001f]/g, " ").slice(0, n);
 
 /** Catalog given to the LLM planner (data only; the planner never sees tokens or results). */
 export function catalog() {
@@ -71,8 +72,8 @@ export function validate(p: Proposal, requestText: string, opts: { trustedAccept
     let risk: Risk = (["read_only", "draft", "external_effect"] as const).includes(t.args?.risk as Risk) ? (t.args!.risk as Risk) : "external_effect";
     // Every free-text field the agent will read is checked, after NFKC folding (full-width / compatibility forms).
     // Pack-authored title/deliverable/acceptance are trusted; the owner's text inside the brief is always scanned.
-    const scan = (opts.trustedAcceptance ? [brief] : [title, brief, deliverable, ...acceptance]).join(" ").normalize("NFKC");
-    if (risk !== "external_effect" && EFFECT_WORDS.test(scan)) { risk = "external_effect"; warnings.push(`${key}: side-effect wording → external_effect`); }
+    const scanForms = canonForms((opts.trustedAcceptance ? [brief] : [title, brief, deliverable, ...acceptance]).join(" "));
+    if (risk !== "external_effect" && scanForms.some((f) => EFFECT_WORDS.test(f))) { risk = "external_effect"; warnings.push(`${key}: side-effect wording → external_effect`); }
     const r = route(cap, typeof t.agent === "string" ? t.agent : undefined);
     if (t.agent && r.agent !== t.agent) warnings.push(`${key}: ${r.basis}`);
     tasks.push({ key, title, action: "agent.work", agent: r.agent, capability: cap, depends_on: (t.depends_on ?? []).map((d) => clip(d, 24)),
