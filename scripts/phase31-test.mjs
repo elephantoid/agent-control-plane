@@ -252,7 +252,7 @@ ok("MCP without token 401", (await call("POST", "/api/v1/mcp", { body: { jsonrpc
 
 // --- A runner cannot buy policy trust by labelling its proposal "rules"
 {
-  const lr = await req("다음 주 학습 계획 세워줘", null);
+  const lr = await req("다음 주 학습 계획 세워줘", "llm");
   const RID = C.runner_id || "mac-runner-1";
   let pc = null;
   for (let i = 0; i < 20; i++) { // skip stale plan tasks left by earlier local runs
@@ -271,8 +271,14 @@ ok("MCP without token 401", (await call("POST", "/api/v1/mcp", { body: { jsonrpc
 }
 
 // --- LLM planner path is queued for the runner (execution verified separately)
-const llm = await req("다음 주 Rust 공부 계획 세워줘", null);
-ok("default planner queues plan.request for the runner", llm?.state === "planning");
+const llm = await req("다음 주 Rust 공부 계획 세워줘", "llm");
+ok("planner:'llm' forces plan.request for the runner even when a pack matches", llm?.state === "planning");
+// --- Pack first: default planner uses the pack when one matches; the LLM only when none does
+const pk = await req("신규 JD를 검토해줘", null);
+ok("pack first: matching request gets the pack plan, not the LLM", pk?.planner === "rules (pack:career)" && pk.tasks.some((x) => x.assignee === "scout"), JSON.stringify({ p: pk?.planner }));
+const nopk = await req("주말에 할 만한 취미 추천해줘", null);
+ok("pack first: no pack match → local LLM proposes", nopk?.state === "planning");
+for (const r of [llm, pk, nopk]) if (r?.id) await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: r.id } });
 
 // Cleanup: leave no synthetic work parked in the ledger.
 for (const r of [...Object.values(made), unk, inj, rr]) if (r?.id) await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: r.id } });

@@ -112,11 +112,17 @@ export function validate(p: Proposal, requestText: string, opts: { trustedAccept
     deadline: null, warnings } };
 }
 
-/** Deterministic fallback planner: keyword → workflow pack. Unknown intent asks instead of guessing. */
-export function rulesPropose(text: string): Proposal {
+/** The workflow pack whose keywords best match the request, or null. */
+export function matchPack(text: string): any {
   const low = text.toLowerCase();
   let best: any = null, score = 0;
   for (const p of (PACKS as any).packs) { const s = p.keywords.filter((k: string) => low.includes(k.toLowerCase())).length; if (s > score) { best = p; score = s; } }
+  return best;
+}
+
+/** Deterministic planner: keyword → workflow pack. Unknown intent asks instead of guessing. */
+export function rulesPropose(text: string): Proposal {
+  const best = matchPack(text);
   if (!best) return { needs_info: ["어떤 영역의 일인가요? (개발·지출·메일·SNS·구직·학습)", "원하는 결과물과 마감은 무엇인가요?"] };
   return { objective: best.objective, domain: best.id, priority: "normal", deliverables: best.deliverables, acceptance_criteria: best.acceptance,
     tasks: best.tasks.map((t: any) => ({ key: t.key, title: t.title, action: "agent.work", capability: t.capability, depends_on: t.depends_on,

@@ -5,7 +5,7 @@ import { DurableObject } from "cloudflare:workers";
 import SCHEMA from "../../migrations/0001_ledger.sql";
 import SCHEMA_V2 from "../../migrations/0002_assignee_audit.sql";
 import SCHEMA_V3 from "../../migrations/0003_requests_mailbox.sql";
-import { catalog, rulesPropose, validate, inputGate, reviewVerdict, decodeStrings, WRITERS, type Plan } from "./planner";
+import { catalog, rulesPropose, matchPack, validate, inputGate, reviewVerdict, decodeStrings, WRITERS, type Plan } from "./planner";
 import REGISTRY from "../../config/agents.json"; // single source of truth shared with src/ledger.rs
 import { DASHBOARD_HTML, DASHBOARD_JS } from "./dashboard";
 
@@ -474,8 +474,11 @@ export class Ledger extends DurableObject<Env> {
     const id = rid("req");
     this.sql.exec("INSERT INTO requests(id,text,state,created_at,updated_at) VALUES(?,?, 'planning', ?, ?)", id, text, t, t);
     this.audit("owner", "request_created", null, id, t);
-    // planner: "rules" forces the deterministic router; otherwise the local LLM proposes via the runner.
-    if (b.planner === "rules" || !this.env.RUNNER_ID) this.applyProposal(id, rulesPropose(text), "rules", t, true);
+    // Pack first: a request that matches a workflow pack gets the deterministic pack plan (deeper chain,
+    // correct specialist). The local LLM proposes only when no pack matches, or when planner:"llm" forces it.
+    // planner:"rules" forces the deterministic router (needs_info when no pack matches).
+    const pack = b.planner === "llm" ? null : matchPack(text);
+    if (b.planner === "rules" || !this.env.RUNNER_ID || pack) this.applyProposal(id, rulesPropose(text), pack ? `rules (pack:${pack.id})` : "rules", t, true);
     else {
       const tid = rid("tsk"), args = { request_id: id, text, catalog: catalog() };
       this.sql.exec(`INSERT INTO tasks(id,title,action,args_json,args_digest,state,reason,safe,version,created_at,updated_at,assignee,request_id,step)
