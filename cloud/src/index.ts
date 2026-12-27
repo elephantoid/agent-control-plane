@@ -7,7 +7,7 @@ import SCHEMA_V2 from "../../migrations/0002_assignee_audit.sql";
 import SCHEMA_V3 from "../../migrations/0003_requests_mailbox.sql";
 import { catalog, rulesPropose, matchPack, movesMoney, directRisk, validate, inputGate, reviewVerdict, decodeStrings, WRITERS, GATED, type Plan } from "./planner";
 import REGISTRY from "../../config/agents.json"; // single source of truth shared with src/ledger.rs
-import { DASHBOARD_HTML, DASHBOARD_JS } from "./dashboard";
+import { DASHBOARD_HTML, DASHBOARD_JS, DASHBOARD_CSS } from "./dashboard";
 
 export interface Env {
   LEDGER: DurableObjectNamespace<Ledger>;
@@ -363,8 +363,7 @@ export class Ledger extends DurableObject<Env> {
         audit: this.sql.exec("SELECT at,actor,action,task_id,detail FROM audit WHERE actor<>'anon' ORDER BY id DESC LIMIT 30").toArray(),
         audit_logins: this.sql.exec("SELECT at,action,detail FROM audit WHERE actor='anon' ORDER BY id DESC LIMIT 10").toArray(),
         paused: this.one<any>("SELECT v FROM control WHERE k='paused'")?.v === "1",
-        agents: (REGISTRY as any).agents.map((a: any) => ({ id: a.id, platform: a.platform, role: a.role, enabled: a.enabled === true,
-          status: a.status, adapter: a.adapter, poll_interval_min: a.poll_interval_min ?? null, capability_tags: a.capability_tags ?? [] })) });
+        agents: this.agentsView(t) });
     }
     if (req.method === "POST" && url.pathname === "/api/v1/tasks") { need("owner"); return json({ task: await this.createTask(body, t) }); }
     if (req.method === "POST" && url.pathname === "/api/v1/claim") { need("runner"); return json({ task: this.claim(body, t) }); }
@@ -554,6 +553,25 @@ export class Ledger extends DurableObject<Env> {
         VALUES(?,?,?,?,?,'queued',NULL,1,1,?,?,?,?, 'plan')`, tid, "계획 수립 (local LLM)", "plan.request", JSON.stringify(args), `plan:${id}`, t, t, `runner:${this.env.RUNNER_ID}`, id);
     }
     return this.requestOut(id);
+  }
+  /** Owner view of the registry: runner liveness (pull) and agent executability reported separately.
+   *  Three batch reads (index on tasks.state) instead of per-agent lookups: keeps DO rows-read flat on Free. */
+  agentsView(t: number) {
+    const pull = new Map(this.sql.exec("SELECT id, last_seen FROM runners WHERE id LIKE 'agent:%'").toArray().map((r: any) => [String(r.id).slice(6), r.last_seen]));
+    const seen = new Map(this.sql.exec("SELECT agent, at FROM agent_seen").toArray().map((r: any) => [r.agent, r.at]));
+    const avail = new Map(this.sql.exec("SELECT agent, status, note, until, at FROM agent_status").toArray().map((r: any) => [r.agent, r]));
+    const active = this.sql.exec("SELECT id, title, state, assignee FROM tasks WHERE state IN ('queued','leased','running') ORDER BY updated_at DESC").toArray() as any[];
+    return (REGISTRY as any).agents.map((a: any) => {
+      const mine = active.filter((x) => x.assignee === a.id), av: any = avail.get(a.id);
+      const cur = mine.find((x) => x.state !== "queued");
+      return { id: a.id, platform: a.platform, role: a.role, enabled: a.enabled === true,
+        status: a.status, adapter: a.adapter, poll_interval_min: a.poll_interval_min ?? null, capability_tags: a.capability_tags ?? [],
+        connection: a.connection ? { auth: a.connection.auth, verified_at: a.connection.verified_at } : null,
+        last_pull: pull.get(a.id) ?? null, last_checkin: seen.get(a.id) ?? null,
+        availability: av && (!av.until || av.until >= t) ? { status: av.status, note: av.note, at: av.at } : null,
+        current_task: cur ? { id: cur.id, title: cur.title, state: cur.state } : null,
+        queued: mine.filter((x) => x.state === "queued").length };
+    });
   }
   requestOut(id: string) {
     const r = this.one<any>("SELECT * FROM requests WHERE id=?", id);
@@ -1128,6 +1146,8 @@ export default {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/") return new Response(DASHBOARD_HTML, { headers: { "content-type": "text/html; charset=utf-8", ...SEC_HEADERS } });
     if (req.method === "GET" && url.pathname === "/app.js") return new Response(DASHBOARD_JS, { headers: { "content-type": "text/javascript", ...SEC_HEADERS } });
+    if (req.method === "GET" && url.pathname === "/favicon.ico") return new Response(null, { status: 204, headers: { "cache-control": "public, max-age=86400", ...SEC_HEADERS } });
+    if (req.method === "GET" && url.pathname === "/app.css") return new Response(DASHBOARD_CSS, { headers: { "content-type": "text/css; charset=utf-8", ...SEC_HEADERS } });
     if (url.pathname === "/health" || url.pathname.startsWith("/api/v1/") || url.pathname.startsWith("/oauth/") || url.pathname.startsWith("/.well-known/oauth-")) {
       if (req.method === "POST") {
         // Sized bodies only: no Content-Length (e.g. chunked) => 411; over the cap => 413, before reading.
