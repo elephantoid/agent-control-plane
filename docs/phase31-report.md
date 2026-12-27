@@ -15,7 +15,7 @@ Scope of this session: the foundation for the North Star — NL intake → polic
 
 ## 2. Integration and acceptance tests
 
-**Mock** (rule-based planner and a synthetic agent token): `scripts/phase31-test.mjs` → **live 71/71** (run before the Orca bots were enabled), **local 77/77** (final version, with registry-aware assertions and a runner-label trust regression). Live runs are now refused unless the ledger is paused or the operator opts in, because enabled bots would claim the synthetic steps. It covers:
+**Mock** (rule-based planner and a synthetic agent token): `scripts/phase31-test.mjs` → **live 71/71** (run before the Orca bots were enabled), **local 87/87** (final version: registry-aware assertions, runner-label trust regression, input gate pass/review-reject/review-approve/secret-reject). Live runs are now refused unless the ledger is paused or the operator opts in, because enabled bots would claim the synthetic steps. It covers:
 - all 5 acceptance requests: intent, decomposition, capability routing, registered action, external-effect blocking, manual parking, zero-spend constraint;
 - ambiguous request → `needs_info`; injection-style text cannot add effects;
 - dependency follow-up with result hand-over; failure propagation; duplicate events;
@@ -50,7 +50,7 @@ The old report said "Rust 17/17". That was a reporting error; the real baseline 
 | Duplicate execution / replay | Lease + attempt + fencing (unchanged); `event_id` dedupe; `claim_task` is the only way in. Routine fire has no idempotency key, so the lease is the fence |
 | Runaway agent quota or lockout of the owner | Agent bucket 2,000/day; owner kill switch, cancel and token endpoints are exempt from caps |
 | Stuck pipelines | Failed steps block their dependents; LLM planning times out after 150 s and falls back to rules |
-| Chained injection: step N's output becomes step N+1's input for a write-capable bot (Forge) | **Open.** Only prompt rules apply today. Proposed fix: release a dependent step to a write-capable agent only after owner review of its inputs, or strip and summarise the inputs. Decision pending with the owner |
+| Chained injection: step N's output becomes step N+1's input for a write-capable bot (Forge) | **Mitigated without a human (owner decision):** a rule gate, then a Sentinel review when the rule flags it; secrets are rejected outright. Residual risk: an injection the rules miss, or one that persuades Sentinel to approve |
 | Bot ignores its brief | Not technically preventable by the ledger. Mitigations: approval-class work is never dispatched; the bot runs under Orca/Claude Code native permissions; the brief marks task text as data |
 | Planner SSRF | `plan.request` calls only the fixed `127.0.0.1:11434` |
 | Secrets | Tokens live only in `~/.agentd` (0600) and Worker secrets; DO stores hashes; nothing printed (gitleaks clean) |

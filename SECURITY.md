@@ -11,6 +11,7 @@
 - **Limits**: body 16KB(Content-Length 필수, 초과 시 읽기 전 거절), args 4KB, payload 8KB, project daily cap 20,000 req (Workers Free 100k/day보다 낮음), runner 429/5xx/offline 시 신규 작업 중지 + 지수 backoff(상한 600s).
 - **Phase 3.1 planning**: LLM output is a proposal only; a deterministic policy engine allows only `agent.work`, registered capability tags, acyclic deps, ≤8 steps; unknown risk ⇒ `external_effect`; side-effect wording (NFKC) ⇒ `external_effect`; `external_effect` is never queued (`approval_required`).
 - **Agent mailbox**: per-agent `agt_` tokens (SHA-256 stored, revocable), own tasks only, own daily bucket (2,000); owner kill switch/cancel/token endpoints never capped. Planner calls only `127.0.0.1:11434`.
+- **Input gate**: upstream output reaches write-capable agents (Atlas/Forge/Newton) only after a rule check; flagged output goes to an automatic Sentinel review (`VERDICT: APPROVE` releases, anything else blocks); a secret in the output is a hard reject.
 - **Audit**: `audit` 테이블에 생성·수임·결정·로그인 성공/실패를 구조화 기록(토큰·쿠키·본문 미기록), 5,000건 상한.
 - **Protocol**: `x-acp-protocol` 불일치 거절, runner는 원장 protocol 불일치 시 실행 거부.
 - **Network**: runner는 outbound only. `https://` 또는 loopback만 허용. local-mode API는 127.0.0.1 바인딩.

@@ -26,7 +26,13 @@
    | ManualFallbackAdapter | `blocked(manual_required:<id>)` | built |
 
 6. **Dependencies and hand-over in the ledger.** `task_deps`: a step is claimable only after all its dependencies have `succeeded`. Its claim carries the dependencies' results as `inputs`, so the owner does not relay them. A failed step blocks its dependents transitively. Pause (`control.paused`) stops every claim. Cancelling a request revokes the leases of its running steps.
-7. **Local mode** (`agentd serve`) keeps the v0.1 contract plus schema v3, dependency- and pause-aware claims. NL intake and mailboxes are hybrid-only: the ledger of record is Cloudflare.
+7. **Input gate for write-capable agents — no human in the loop (owner decision 2026-12-27).** A step assigned to an agent with `permissions.write` (Atlas, Forge, Newton) receives upstream output only after `inputGate()` checks it:
+   - pass → `input_gate:passed:rule`, and the step is released.
+   - injection pattern or dangerous command (NFKC) → a Sentinel review task is created automatically. `VERDICT: APPROVE` releases the step (`passed:bot:sentinel`). Anything else, or a failed review, blocks it.
+   - a secret in the output → rejected outright; no bot can override this.
+   The gate runs when the dependency succeeds and again before a mailbox list or claim.
+8. **Routing prefers specialisation:** a lower index of the tag in `capability_tags` means a better fit, so a `code` step goes to Forge (primary skill) rather than Atlas (secondary).
+9. **Local mode** (`agentd serve`) keeps the v0.1 contract plus schema v3, dependency- and pause-aware claims. NL intake and mailboxes are hybrid-only: the ledger of record is Cloudflare.
 
 ## Consequences
 - Only agents with a verified wake path are `enabled`. Today that is Sentinel only, so most plan steps park as `manual_required` until their adapter is verified. This is deliberate: an unverified agent that never answers would otherwise hold a step forever.

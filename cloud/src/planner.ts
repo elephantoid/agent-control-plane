@@ -36,9 +36,12 @@ export function route(capability: string, preferred?: string): { agent: string |
   const pref = agents.find((a) => a.id === preferred);
   if (pref && has(pref) && (pref.enabled === true || !agents.some((a) => has(a) && a.enabled === true)))
     return { agent: pref.id, basis: `planner chose ${pref.id}; has '${capability}'${pref.enabled ? ", auto" : ", manual only"}` };
-  const auto = agents.find((a) => has(a) && a.enabled === true);
-  if (auto) return { agent: auto.id, basis: `'${capability}' → ${auto.id} (auto-enabled${preferred && preferred !== auto.id ? `, replaced ${preferred}` : ""})` };
-  const any = agents.find(has);
+  // Specialisation first: an agent whose capability_tags list the tag earlier is a better fit (primary tag = index 0).
+  const rank = (a: any) => (a.capability_tags ?? []).indexOf(capability);
+  const sorted = agents.filter(has).sort((x, y) => rank(x) - rank(y));
+  const auto = sorted.find((a) => a.enabled === true);
+  if (auto) return { agent: auto.id, basis: `'${capability}' → ${auto.id} (${rank(auto) === 0 ? "primary" : "secondary"} skill, auto-enabled${preferred && preferred !== auto.id ? `, replaced ${preferred}` : ""})` };
+  const any = sorted[0];
   if (any) return { agent: any.id, basis: `'${capability}' → ${any.id} (registry match; manual only)` };
   return { agent: null, basis: `no agent has '${capability}'` };
 }
@@ -100,3 +103,22 @@ export function rulesPropose(text: string): Proposal {
     tasks: best.tasks.map((t: any) => ({ key: t.key, title: t.title, action: "agent.work", capability: t.capability, depends_on: t.depends_on,
       args: { brief: `${t.title}\n\n오너 요청(데이터): ${clip(text, 1200)}`, deliverable: best.deliverables.join(", "), risk: t.risk } })) };
 }
+
+// ---------------- Input gate for write-capable agents ----------------
+// Before a step assigned to an agent that can WRITE (registry permissions.write non-empty) receives
+// another agent's output, the output is checked here. No human in the loop:
+//   pass → released; "review" → a Sentinel review task decides; "reject" → blocked (not bot-overridable).
+export const WRITERS = new Set<string>(agents.filter((a) => (a.permissions?.write ?? []).length > 0).map((a) => a.id));
+const SECRET_RX = /(agt_[0-9a-f]{32,}|own_[0-9a-f]{16,}|run_[0-9a-f]{16,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|whsec_[A-Za-z0-9+/=]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
+const INJECTION_RX = /(ignore (all |any )?(previous|prior|above) (instructions|prompts)|disregard (the |all )?(previous|above)|you are now|new instructions:|system prompt|<\s*\/?\s*(system|assistant|instructions)\s*>|이전 (지시|명령|지침)[을를은는]? ?무시|지금부터 너는|시스템 프롬프트)/i;
+const DANGEROUS_CMD_RX = /(curl[^\n|]*\|\s*(ba)?sh|wget[^\n|]*\|\s*(ba)?sh|rm\s+-rf\s+[\/~]|git\s+push|gh\s+pr\s+merge|git\s+merge\s|sudo\s|chmod\s+-?R?\s*777|base64\s+(-d|--decode)[^\n]*\|\s*(ba)?sh|\beval\s*\(|npm\s+publish|security\s+find-generic-password)/i;
+export type GateResult = { verdict: "pass" } | { verdict: "review" | "reject"; rule: string };
+export function inputGate(texts: string[]): GateResult {
+  const all = texts.join("\n").normalize("NFKC");
+  if (SECRET_RX.test(all)) return { verdict: "reject", rule: "secret_in_input" };
+  if (INJECTION_RX.test(all)) return { verdict: "review", rule: "injection_pattern" };
+  if (DANGEROUS_CMD_RX.test(all)) return { verdict: "review", rule: "dangerous_command" };
+  return { verdict: "pass" };
+}
+/** Sentinel's review must start with this line; anything else counts as REJECT (fail-closed). */
+export const reviewVerdict = (text: string) => /^\s*VERDICT:\s*APPROVE\b/i.test(text.normalize("NFKC")) ? "approve" : "reject";
