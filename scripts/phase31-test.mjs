@@ -97,6 +97,11 @@ ok("request summary aggregates results", devAfter.summary?.length === 3);
     ok("unknown risk label defaults to external_effect", mk([], "whatever").plan?.tasks[0].risk === "external_effect");
     { const v = validate({ tasks: [{ key: "a", title: "메일 발\u200B송", capability: "verify", args: { brief: "결과를 보\u200B내\u200B기", risk: "read_only" } }] }, "x");
       ok("zero-width-split effect word → external_effect, invisible chars stripped", v.plan?.tasks[0].risk === "external_effect" && !/\u200B/.test(v.plan.tasks[0].title)); }
+    for (const [lbl, txt] of [["post\\u200Bto X", "post\u200Bto X"], ["dm\\u200Bthem", "dm\u200Bthem"], ["pu\\u0001sh", "pu\u0001sh"], ["sen\\u007Fd", "sen\u007Fd"], ["dele\\u0080te", "dele\u0080te"]]) {
+      const v = validate({ tasks: [{ key: "a", title: "정리", capability: "verify", args: { brief: txt, risk: "draft" } }] }, "x");
+      ok(`hidden/control char inside effect word (${lbl}) → external_effect`, v.plan?.tasks[0].risk === "external_effect");
+    }
+    ok("plain draft without effect words stays draft", validate({ tasks: [{ key: "a", title: "정리", capability: "verify", args: { brief: "경고 목록 정리", risk: "draft" } }] }, "x").plan?.tasks[0].risk === "draft");
     ok("non-registered action rejected", validate({ tasks: [{ key: "a", title: "t", action: "shell.exec", capability: "code" }] }, "x").ok === false);
     ok("dependency cycle rejected", validate({ tasks: [{ key: "a", title: "t", capability: "code", depends_on: ["b"] }, { key: "b", title: "t", capability: "code", depends_on: ["a"] }] }, "x").ok === false);
   } else console.log("SKIP  policy unit checks (TS import needs node --experimental-strip-types)");

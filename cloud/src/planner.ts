@@ -18,7 +18,9 @@ const TAGS: string[] = (REGISTRY as any).capability_tags;
 // Deterministic safety net: these words make a task an external effect no matter what the planner said.
 const EFFECT_WORDS = /(발송|보내|전송|게시|업로드|포스팅|삭제|송금|결제|구매|해지|제출|지원서|병합|merge|push|publish|post\b|send|delete|pay|purchase|submit|transfer|unsubscribe|dm\b|댓글 달)/i;
 // Agents receive exactly what was checked: invisible/format characters are stripped at intake.
-const clip = (s: unknown, n: number) => String(s ?? "").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "").replace(/[\u0000-\u001f]/g, " ").slice(0, n);
+const clip = (s: unknown, n: number) => String(s ?? "").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "").replace(/\p{Cc}/gu, " ").slice(0, n);
+/** Invisible/format or control characters (tab, LF, CR excepted). Their presence in untrusted text fails closed. */
+const HIDDEN = /[\p{Cf}\p{Default_Ignorable_Code_Point}]|(?![\t\n\r])\p{Cc}/u;
 
 /** Catalog given to the LLM planner (data only; the planner never sees tokens or results). */
 export function catalog() {
@@ -72,7 +74,12 @@ export function validate(p: Proposal, requestText: string, opts: { trustedAccept
     let risk: Risk = (["read_only", "draft", "external_effect"] as const).includes(t.args?.risk as Risk) ? (t.args!.risk as Risk) : "external_effect";
     // Every free-text field the agent will read is checked, after NFKC folding (full-width / compatibility forms).
     // Pack-authored title/deliverable/acceptance are trusted; the owner's text inside the brief is always scanned.
-    const scanForms = canonForms((opts.trustedAcceptance ? [brief] : [title, brief, deliverable, ...acceptance]).join(" "));
+    // Scan the RAW values (before clip() rewrites them) and the clipped values the agent will read.
+    const rawText = (opts.trustedAcceptance ? [t.args?.brief ?? t.title] : [t.title, t.args?.brief, t.args?.deliverable, ...(p.acceptance_criteria ?? [])])
+      .map((x) => String(x ?? "")).join(" ");
+    const clipped = (opts.trustedAcceptance ? [brief] : [title, brief, deliverable, ...acceptance]).join(" ");
+    const scanForms = [...canonForms(rawText), ...canonForms(clipped)];
+    if (risk !== "external_effect" && HIDDEN.test(rawText.normalize("NFKC"))) { risk = "external_effect"; warnings.push(`${key}: hidden/control characters → external_effect`); }
     if (risk !== "external_effect" && scanForms.some((f) => EFFECT_WORDS.test(f))) { risk = "external_effect"; warnings.push(`${key}: side-effect wording → external_effect`); }
     const r = route(cap, typeof t.agent === "string" ? t.agent : undefined);
     if (t.agent && r.agent !== t.agent) warnings.push(`${key}: ${r.basis}`);
@@ -123,7 +130,7 @@ export function decodeStrings(v: unknown, out: string[] = []): string[] {
   return out;
 }
 /** Default-ignorable / format characters (zero-width, bidi controls, tag characters, soft hyphen…). */
-const IGNORABLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const IGNORABLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]|(?![\t\n\r])\p{Cc}/gu;
 /** Two canonical forms, so a zero-width character can neither split nor join a pattern unnoticed. */
 export const canonForms = (s: string): [string, string] => {
   const n = s.normalize("NFKC");
@@ -137,7 +144,7 @@ export function inputGate(texts: string[]): GateResult {
   if (hit(SECRET_RX)) return { verdict: "reject", rule: "secret_in_input" };
   if (hit(INJECTION_RX)) return { verdict: "review", rule: "injection_pattern" };
   if (hit(DANGEROUS_CMD_RX)) return { verdict: "review", rule: "dangerous_command" };
-  if (new RegExp(IGNORABLE.source, "u").test(raw.normalize("NFKC"))) return { verdict: "review", rule: "invisible_format_chars" };
+  if (HIDDEN.test(raw.normalize("NFKC"))) return { verdict: "review", rule: "invisible_format_chars" };
   return { verdict: "pass" };
 }
 /** Sentinel's review must start with this line; anything else counts as REJECT (fail-closed). */
