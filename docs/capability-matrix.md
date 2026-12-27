@@ -7,7 +7,7 @@
 | sentinel | Orca | verify, security | Orca cron */10 + precheck → mailbox | ✅ | **VERIFIED_SCHEDULED** | ✅ (Orca CLI) | ✅ | ✅ 12:20:59Z |
 | atlas | Orca | design, code, review | 동일 | ✅ | **VERIFIED_SCHEDULED** | ✅ | ✅ | ✅ 13:24:18Z |
 | forge | Orca | code | 동일 | ✅ | **VERIFIED_SCHEDULED** | ✅ | ✅ | ✅ 13:51:14Z (입력 게이트 경유) |
-| newton | Orca | data, finance, eval | 동일 | ✅ | UNVERIFIED | ✅ | ✅ | ❌ |
+| newton | Orca | data, finance, eval | 동일 | ✅ | **VERIFIED_SCHEDULED** | ✅ | ✅ | ✅ 14:43:33Z (eval) |
 | scout | Orca | career | 동일 (+cv-agent/Notion 읽기 전용, 재수집 금지) | ✅ | **VERIFIED_SCHEDULED** | ✅ | ✅ | ✅ 13:22:05Z |
 | duet | Claude Duet | strategy, learning, social | 예약 작업 + custom connector → `/api/v1/mcp` | ❌ | UNVERIFIED | 부분 (예약 작업만) | 미확인 | ❌ |
 | muse | Meta Muse | personal, web, social | 예약 작업 + connector → `/api/v1/mcp` | ❌ | UNVERIFIED | 미확인 (도움말 본문 미열람) | 미확인 | ❌ |

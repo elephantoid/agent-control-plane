@@ -109,7 +109,7 @@
       "result_mode": "manual",
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
-      "last_verified": "2026-12-27T10:42:00Z",
+      "last_verified": "2026-12-27T14:43:33Z",
       "enabled": true,
       "reason": "IDENTIFIED: 'Newton — ML & Data Engineer' in `orca bot list`. Not invoked.",
       "capability_tags": [
@@ -144,12 +144,12 @@
       "verification": {
         "documented": true,
         "account_available": true,
-        "e2e_auto": false
+        "e2e_auto": true
       },
-      "status": "UNVERIFIED",
+      "status": "VERIFIED_SCHEDULED",
       "poll_interval_min": 10,
       "tools_source": "owner org chart (Offhand), not independently verified",
-      "evidence": "mailbox token + Orca automation (cron */10, precheck) installed 2026-12-27; no real task run yet"
+      "evidence": "tsk_674013ef… eval: 로컬 계획기 qwen3:14b 품질 평가 (direct wake → mailbox claim → succeeded, 133 s end to end)"
     },
     {
       "id": "sentinel",
