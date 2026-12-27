@@ -1,0 +1,54 @@
+# Setup report — Phase 3.0 v0.1
+
+- Start 2026-12-27T10:36:55Z · End ≈10:52Z (wall clock ~15 min, 60분 상한 내)
+- Repo `~/code/agent-control-plane` (신규, local git), branch `feat/phase3-bootstrap`, **미커밋**(커밋은 owner 요청 시)
+- 판정: **PARTIAL** — live hybrid(배포·인증 왕복·offline 복구·보안 테스트)는 PASS. 실제 Orca bot 합성 왕복은 BLOCKED라 PASS_LIVE_HYBRID 기준 미충족.
+
+## Steps
+| Step | 결과 | 증거 |
+|---|---|---|
+| 0 Preflight | PASS | rustc/cargo 1.97.1, node 22.22.3, 캐시 wrangler 4.131.2, Orca 1.4.323 runtime ready, Tailscale 미설치(SKIPPED), 디스크 404G 여유. 승인 3건 일괄 획득 |
+| 1 Local core | PASS | `cargo test` 8/8 (상태전이, 중복 수임, 중복 이벤트, stale lease, lease 만료→queued/outcome_unknown, blocked, 1회성 승인, retry 제한) |
+| 2 Cloud + dashboard | PASS | `wrangler deploy` → workers.dev. secret 등록 전 `/api/v1/tasks` 503(fail-closed) 확인. 모바일 390×844 로그인 화면 `docs/mobile-login-390x844.png` |
+| 3 Adapter/조직 | PARTIAL | 9개 registry `config/agents.json`, Orca bot 8개 식별. Orca runtime read-only(`orca.status`) VERIFIED. Sentinel 합성 질문 BLOCKED(`no_active_sender_terminal`) |
+| 4 통합 | PASS | 계약 테스트: local agentd 29/29(+1 SKIP: cookie는 cloud 전용), wrangler dev 37/37, **live 37/37** (`logs/contract-live.log`). Runner e2e: wrangler dev 17/17, **live 17/17** (`logs/e2e-live.log`). 상주 runner live 왕복 1건 succeeded |
+| 5 마감 | PASS | 문서/스크립트/lockfile 작성, bootstrap 2회차 exit 0 (`logs/bootstrap-2nd-run.log`) |
+
+Live e2e 범위: echo/sysinfo/repo_status/orca.status 왕복, 허용 경로 밖(`/etc`) 거절, cloud 불통 시 미실행+queued 유지, 재접속 후 1회 실행, runner 2대 동시 polling 시 단일 attempt, 실행 중 crash → 재시작 시 `outcome_unknown`(재실행 없음), native approval 대기→승인→재개, outbox/inflight 비움.
+계약 테스트 범위: 무인증/위조 토큰/역할 교차 거절, 크기·스키마 제한, 미등록 capability blocked, stale lease·잘못된 전이·해제 후 이벤트 거절, 중복 이벤트 무시, 승인 digest/nonce 불일치·재사용 거절, unsafe retry 거절, 쿠키 Secure/HttpOnly/SameSite=Strict, Origin/CSRF, CSP.
+
+## Follow-up (2026-12-27, owner 요청)
+- TOTP 로그인 추가(Authy/Google Authenticator), 세션 7일, 로그인 잠금. 계약 테스트 local DO 40/40, **live 40/40**.
+- Owner 실기기 모바일 로그인(owner token) 확인 완료 → iPhone PENDING 해소.
+- 커밋·GitHub 공개 push·MIT 라이선스·launchd 상주: owner 승인.
+
+## 비용
+추가 비용 0원 근거: Workers Free 무료 한도 내 저용량(프로젝트 cap 20,000 req/일), DO SQLite·workers.dev만 사용, Queue/R2/D1/유료 API 미사용, 의존성은 crates.io/npm 무료. **Cloudflare 계정 플랜은 API로 확인 못 함(UNKNOWN)** — wrangler 토큰이 암호화 저장돼 복호화하지 않음. 대시보드 Billing에서 Workers Free/결제수단 여부 확인 필요.
+
+## 기존 환경 변경 기록
+| 항목 | 변경 |
+|---|---|
+| Orca bots/SOUL/메모리/스케줄 | 없음 (bot 수 불변, 메시지 전송 시도 1회는 Orca가 거절해 전달 안 됨) |
+| Offhand, Notion, cv-agent, Git 전역 | 없음 |
+| launchd/로그인 항목 | 없음 (runner는 현재 세션 nohup, `logs/runner.pid`) |
+| 신규: `~/.agentd/` | credentials.json(0600), journal.db, local-ledger.db |
+| 신규: wrangler OAuth 로그인 | `~/Library/Preferences/.wrangler/config/default.enc` |
+| 신규: Cloudflare | Worker `agent-control-plane`, DO class `Ledger`, secrets OWNER_TOKEN/RUNNER_TOKEN |
+| 툴체인 | subagent가 `rustup component add rust-analyzer` 실행 (승인 ③은 crates/npm 범위였음 — 범위 밖, 되돌리기: `rustup component remove rust-analyzer`) |
+| Live 원장 데이터 | 테스트 태스크 다수 잔존(합성 데이터만) |
+
+## Start / stop / logs
+- `./scripts/start.sh https://agent-control-plane.finnews-rec-worker.workers.dev` · `./scripts/stop.sh`
+- Logs: `logs/runner.log`, `logs/wrangler-dev.log`, `logs/contract-live.log`, `logs/e2e-live.log`
+
+## Rollback (실행하지 않음, 가이드)
+- Local: `./scripts/stop.sh && rm -rf ~/code/agent-control-plane ~/.agentd`
+- Cloud: `cd cloud && npx wrangler delete agent-control-plane` (DO 데이터 포함 삭제) 또는 이전 버전으로 `npx wrangler rollback`
+- Cloud 인증 해제: `npx wrangler logout`
+
+## 남은 작업 / 승인 필요
+1. Cloudflare 대시보드에서 플랜(Free)·결제수단 확인 (owner)
+2. iPhone 실기기 접속 + owner token 로그인 확인 — PENDING USER CHECK
+3. Orca bot 왕복: Orca 터미널 안에서 runner/coordinator 실행 or 공식 bot 트리거 경로 확인 (별도 승인)
+4. 커밋 / GitHub push / 공개·라이선스 / launchd 상주 — 각각 별도 승인
+5. 토큰 회전 절차, 로그인 rate limit, alarm 기반 sweep — v0.2

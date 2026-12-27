@@ -1,0 +1,9 @@
+target/
+node_modules/
+.dev.vars
+.wrangler/
+*.db
+*.db-*
+.env
+.agentd/
+logs/

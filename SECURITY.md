@@ -1,0 +1,21 @@
+# Security model (v0.1 — not production-certified)
+
+## Implemented
+- **Credentials**: 별도 랜덤 Owner/Runner 토큰(128-bit). 로컬 `~/.agentd/credentials.json` 0600(디렉터리 0700), cloud는 Worker secret. 토큰은 출력·로그하지 않음. 비교는 SHA-256 후 constant-time.
+- **AuthZ fail-closed**: secret 미설정 시 `/health` 외 503. Owner만 create/decide, Runner만 claim/events. 익명은 `/health`(비민감 3필드)만.
+- **Browser login**: RFC 6238 TOTP(인증 앱, ±1 step, 각 step 1회만 사용) 또는 비상용 owner token → `__Host-acp` 세션 쿠키(Secure, HttpOnly, SameSite=Strict, 7일, DO에 해시 저장). 로그인 실패 15분 내 10회 → 429 잠금(전역). 쿠키 기반 POST는 Origin 일치 + `X-CSRF-Token` 필수. CSP `script-src 'self'`, nosniff, no-referrer, frame-ancestors none. 데이터는 `textContent`로만 렌더.
+- **Ledger integrity**: claim/전이는 DO `transactionSync` / SQLite IMMEDIATE 트랜잭션. `event_id` 중복 무시, `attempt_id`+`lease_token` 불일치·만료 거절, 단조 `version`. 실행 중 lease 만료 → `outcome_unknown`, 자동 재시도 없음. owner 수동 retry도 safe action만.
+- **Approvals**: native approval과 business question을 별도 kind로 기록. task/attempt/action/args digest/nonce/expiry 일치 시 원자적 1회 소비(`pending→approved→consumed`).
+- **Execution**: shell 없음. action→고정 프로그램·고정 argv, `env_clear`, 20s timeout, 출력 4KB 상한. 경로는 `canonicalize`(symlink 해석) 후 허용 루트 포함 여부 + `.git` 확인. 외부 텍스트는 데이터로만 반환(prompt-injection 패턴은 플래그만).
+- **Limits**: body 16KB, args 4KB, payload 8KB, project daily cap 20,000 req (Workers Free 100k/day보다 낮음), runner 429/5xx/offline 시 신규 작업 중지 + 지수 backoff(상한 600s).
+- **Network**: runner는 outbound only. `https://` 또는 loopback만 허용. local-mode API는 127.0.0.1 바인딩.
+
+## Known gaps / residual risk
+- Owner token 하나가 전체 권한. 회전·다중 기기·폐기 UI 없음 (회전: 새 토큰으로 `wrangler secret put` + credentials 갱신).
+- TOTP 단일 요소 로그인은 편의 우선(6자리 + 전역 잠금). 기기 분실 시 `totp-enroll.mjs --rotate` 후 secret 재등록. 전체 세션 강제 로그아웃 UI 없음. 잠금은 전역이라 공격자가 owner를 일시적으로 잠글 수 있음(DoS).
+- Runner가 원장 기준 `smoke.*` 이외를 거부하지만, runner 호스트가 장악되면 runner 토큰으로 허위 결과 보고 가능.
+- Cloudflare 플랜/과금 상태를 API로 검증하지 못함(UNVERIFIED) — 대시보드 확인 필요.
+- 보안 테스트는 합성 테스트이며 외부 감사·펜테스트 아님.
+
+## Reporting
+취약점은 공개 issue 대신 GitHub Security Advisories(private vulnerability reporting)로 보고.

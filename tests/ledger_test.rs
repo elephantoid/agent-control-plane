@@ -1,0 +1,118 @@
+// Integration tests for the ledger state machine. Compiled against src/ledger.rs directly.
+#[path = "../src/ledger.rs"]
+#[allow(dead_code)]
+mod ledger;
+
+use ledger::*;
+use serde_json::json;
+
+fn l() -> Ledger { Ledger::open(":memory:").unwrap() }
+fn ev(t: &serde_json::Value, id: &str, typ: &str, payload: serde_json::Value) -> serde_json::Value {
+    json!({"event_id": id, "task_id": t["id"], "attempt_id": t["attempt_id"], "lease_token": t["lease_token"], "type": typ, "payload": payload})
+}
+
+#[test]
+fn happy_path_submit_claim_run_complete() {
+    let mut l = l();
+    let t = l.create_task("echo", "smoke.echo", json!({"text":"hi"}), 100).unwrap();
+    assert_eq!(t["state"], "queued");
+    let c = l.claim("r1", 101).unwrap().unwrap();
+    assert_eq!(c["state"], "leased");
+    assert_eq!(l.event(&ev(&c, "e1", "started", json!({})), 102).unwrap()["task"]["state"], "running");
+    let done = l.event(&ev(&c, "e2", "succeeded", json!({"ok":1})), 103).unwrap();
+    assert_eq!(done["task"]["state"], "succeeded");
+    assert!(done["task"]["version"].as_i64().unwrap() >= 4);
+}
+
+#[test]
+fn no_double_claim_and_duplicate_events_ignored() {
+    let mut l = l();
+    l.create_task("echo", "smoke.echo", json!({}), 100).unwrap();
+    let c = l.claim("r1", 101).unwrap().unwrap();
+    assert!(l.claim("r2", 101).unwrap().is_none(), "leased task must not be claimed twice");
+    l.event(&ev(&c, "e1", "started", json!({})), 102).unwrap();
+    assert_eq!(l.event(&ev(&c, "e1", "started", json!({})), 102).unwrap()["duplicate"], true);
+}
+
+#[test]
+fn stale_lease_rejected_and_invalid_transition_rejected() {
+    let mut l = l();
+    l.create_task("echo", "smoke.echo", json!({}), 100).unwrap();
+    let c = l.claim("r1", 101).unwrap().unwrap();
+    let mut bad = ev(&c, "e1", "started", json!({}));
+    bad["lease_token"] = json!("lse_forged");
+    assert!(matches!(l.event(&bad, 102), Err(LedgerError::Conflict(_))));
+    // leased -> succeeded skips running: invalid
+    assert!(matches!(l.event(&ev(&c, "e2", "succeeded", json!({})), 102), Err(LedgerError::Conflict(_))));
+}
+
+#[test]
+fn lease_expiry_before_start_requeues_but_running_becomes_outcome_unknown() {
+    let mut l = l();
+    l.create_task("a", "smoke.echo", json!({}), 100).unwrap();
+    let c1 = l.claim("r1", 100).unwrap().unwrap();
+    // expired before start -> back to queued, re-claimable with a NEW attempt
+    let c2 = l.claim("r2", 100 + LEASE_SECS + 1).unwrap().unwrap();
+    assert_ne!(c1["attempt_id"], c2["attempt_id"]);
+    // old runner's late event is stale
+    assert!(l.event(&ev(&c1, "late", "started", json!({})), 100 + LEASE_SECS + 2).is_err());
+    l.event(&ev(&c2, "s2", "started", json!({})), 100 + LEASE_SECS + 2).unwrap();
+    l.sweep(100 + 3 * LEASE_SECS + 10).unwrap();
+    let t = l.get(c2["id"].as_str().unwrap()).unwrap();
+    assert_eq!(t["state"], "outcome_unknown");
+    assert!(l.claim("r3", 100 + 3 * LEASE_SECS + 11).unwrap().is_none(), "outcome_unknown is never auto-retried");
+}
+
+#[test]
+fn unregistered_capability_is_blocked() {
+    let mut l = l();
+    let t = l.create_task("rm", "shell.exec", json!({"cmd":"rm -rf /"}), 1).unwrap();
+    assert_eq!(t["state"], "blocked");
+    assert!(l.claim("r1", 2).unwrap().is_none());
+    assert!(l.create_task("x", "bad action; rm", json!({}), 1).is_err());
+}
+
+#[test]
+fn approval_is_one_shot_and_must_match() {
+    let mut l = l();
+    l.create_task("demo", "smoke.approval_demo", json!({}), 100).unwrap();
+    let c = l.claim("r1", 101).unwrap().unwrap();
+    l.event(&ev(&c, "s", "started", json!({})), 102).unwrap();
+    l.event(&ev(&c, "w", "waiting_approval", json!({"prompt":"ok?"})), 103).unwrap();
+    let ap = l.pending_approvals().unwrap().pop().unwrap();
+    assert_eq!(ap["kind"], "native_approval");
+    let mut d = json!({"task_id": c["id"], "kind":"approve", "nonce": ap["nonce"], "attempt_id": ap["attempt_id"], "args_digest": "wrong"});
+    assert!(l.decide(&d, 104).is_err(), "digest mismatch rejected");
+    d["args_digest"] = ap["args_digest"].clone();
+    assert_eq!(l.decide(&d, 104).unwrap()["state"], "queued");
+    assert!(l.decide(&d, 105).is_err(), "approval cannot be reused");
+    let c2 = l.claim("r1", 106).unwrap().unwrap();
+    let g = c2["grant_nonce"].clone();
+    assert!(g.is_string());
+    l.event(&ev(&c2, "s2", "started", json!({"grant_nonce": g})), 107).unwrap();
+    // grant consumed: a replay with a new attempt cannot reuse it
+    assert_eq!(l.conn.query_row("SELECT status FROM approvals", [], |r| r.get::<_, String>(0)).unwrap(), "consumed");
+}
+
+#[test]
+fn expired_approval_rejected_and_retry_only_for_safe() {
+    let mut l = l();
+    l.create_task("demo", "smoke.approval_demo", json!({}), 100).unwrap();
+    let c = l.claim("r1", 101).unwrap().unwrap();
+    l.event(&ev(&c, "s", "started", json!({})), 102).unwrap();
+    l.event(&ev(&c, "w", "waiting_approval", json!({})), 103).unwrap();
+    let ap = l.pending_approvals().unwrap().pop().unwrap();
+    let d = json!({"task_id": c["id"], "kind":"approve", "nonce": ap["nonce"], "attempt_id": ap["attempt_id"], "args_digest": ap["args_digest"]});
+    assert!(l.decide(&d, 103 + APPROVAL_TTL_SECS + 1).is_err());
+    // unsafe action in failed state cannot be retried
+    let deny = json!({"task_id": c["id"], "kind":"deny", "nonce": ap["nonce"], "attempt_id": ap["attempt_id"], "args_digest": ap["args_digest"]});
+    assert_eq!(l.decide(&deny, 104).unwrap()["state"], "failed");
+    assert!(l.decide(&json!({"task_id": c["id"], "kind":"retry"}), 105).is_err());
+}
+
+#[test]
+fn transition_table_rejects_terminal_exits() {
+    for to in STATES { assert!(!allowed("succeeded", to)); assert!(!allowed("cancelled", to)); }
+    assert!(allowed("outcome_unknown", "queued"));
+    assert!(!allowed("outcome_unknown", "running"));
+}
