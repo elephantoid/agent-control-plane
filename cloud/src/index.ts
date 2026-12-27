@@ -115,6 +115,10 @@ export class Ledger extends DurableObject<Env> {
       reason: r.reason, attempt_id: r.attempt_id, lease_runner: r.lease_runner, lease_expires_at: r.lease_expires_at,
       version: r.version, result: r.result_json ? JSON.parse(r.result_json) : null, created_at: r.created_at, updated_at: r.updated_at };
   }
+  charge(bucket: string, cap: number) {
+    this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", bucket);
+    if ((this.one<any>("SELECT n FROM usage WHERE day=?", bucket)?.n ?? 0) > cap) throw new HttpError(429, "daily_cap");
+  }
   get(id: string) { return this.taskOut(this.one("SELECT * FROM tasks WHERE id=?", id)); }
 
   async auth(req: Request, url: URL): Promise<{ role: Role; viaCookie: boolean; csrf?: string } | null> {
@@ -156,11 +160,9 @@ export class Ledger extends DurableObject<Env> {
     // anonymous traffic cannot block the owner from signing in.
     const day = new Date().toISOString().slice(0, 10);
     const verified = await this.auth(req, url);
-    const isLogin = url.pathname === "/api/v1/login";
-    const [bucket, cap] = verified ? [day, Number(this.env.DAILY_REQUEST_CAP ?? "20000")]
-      : isLogin ? [`${day}:login`, 2000] : [`${day}:anon`, 5000];
-    this.sql.exec("INSERT INTO usage(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", bucket);
-    if ((this.one<any>("SELECT n FROM usage WHERE day=?", bucket)?.n ?? 0) > cap) throw new HttpError(429, "daily_cap");
+    this.sql.exec("DELETE FROM usage WHERE day < ?", day); // keep only today's counters
+    // Login is rate-limited inside its handler (per client IP; a valid owner token is never capped).
+    if (url.pathname !== "/api/v1/login") this.charge(verified ? day : `${day}:anon`, verified ? Number(this.env.DAILY_REQUEST_CAP ?? "20000") : 5000);
 
     if (req.method === "GET" && url.pathname === "/health") return json({ ok: true, protocol: PROTOCOL, mode: "hybrid" });
 
@@ -179,7 +181,15 @@ export class Ledger extends DurableObject<Env> {
       // (before any await) so concurrent requests cannot all pass the count check; it is released on success.
       // The 128-bit owner token is not locked, so the owner keeps a recovery path.
       let okLogin = false;
-      if (typeof body.totp === "string" && this.env.TOTP_SECRET) {
+      const tokenOk = typeof body.token === "string" && !!this.env.OWNER_TOKEN && (await ctEq(body.token, this.env.OWNER_TOKEN));
+      if (!tokenOk) {
+        // CF-Connecting-IP is set by Cloudflare's edge (client-supplied values are overwritten).
+        const ip = (req.headers.get("cf-connecting-ip") ?? "local").slice(0, 64);
+        this.charge(`${new Date().toISOString().slice(0, 10)}:login:${ip}`, 200);
+      }
+      if (tokenOk) {
+        okLogin = true;
+      } else if (typeof body.totp === "string" && this.env.TOTP_SECRET) {
         this.sql.exec("DELETE FROM login_fail WHERE at < ?", t - LOGIN_WINDOW);
         if ((this.one<any>("SELECT count(*) AS n FROM login_fail")?.n ?? 0) >= LOGIN_MAX_FAILS) throw new HttpError(429, "login_locked");
         const slot = this.one<any>("INSERT INTO login_fail(at) VALUES(?) RETURNING rowid AS id", t)!.id;
@@ -190,8 +200,6 @@ export class Ledger extends DurableObject<Env> {
           this.sql.exec("DELETE FROM login_fail WHERE rowid=?", slot);
         }
         this.sql.exec("DELETE FROM totp_used WHERE step < ?", Math.floor(t / 30) - 10);
-      } else if (typeof body.token === "string" && this.env.OWNER_TOKEN) {
-        okLogin = await ctEq(body.token, this.env.OWNER_TOKEN);
       }
       if (!okLogin) throw new HttpError(401, "unauthorized");
       const sid = rid("ses"), csrf = rid("csrf");

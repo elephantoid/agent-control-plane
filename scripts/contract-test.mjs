@@ -93,15 +93,20 @@ if (mode === "hybrid") {
       const h = createHmac("sha1", b32(C.totp_secret)).update(m).digest(); const o = h[19] & 15;
       return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, "0"); };
     const step = Math.floor(Date.now() / 30000);
-    ok("totp wrong code 401", (await call("POST", "/api/v1/login", { body: { totp: totp(step + 5) }, headers: { origin: BASE } })).s === 401);
+    // Only one deliberate failure per run (the replay), so test runs do not lock the owner's TOTP login.
     const good = totp(step);
     const tl = await call("POST", "/api/v1/login", { body: { totp: good }, headers: { origin: BASE } });
-    ok("totp valid code -> session", tl.s === 200 && /__Host-acp=/.test(tl.h.get("set-cookie") || ""), `got ${tl.s}`);
-    ok("totp same code replay rejected", (await call("POST", "/api/v1/login", { body: { totp: good }, headers: { origin: BASE } })).s === 401);
+    if (tl.s === 429 && tl.j?.error === "login_locked") {
+      skipT("totp login", "TOTP lockout active (recent failures); owner-token path tested below");
+    } else {
+      ok("totp valid code -> session", tl.s === 200 && /__Host-acp=/.test(tl.h.get("set-cookie") || ""), `got ${tl.s}`);
+      ok("totp same code replay rejected", (await call("POST", "/api/v1/login", { body: { totp: good }, headers: { origin: BASE } })).s === 401);
+    }
   } else skipT("totp login", "TOTP_SECRET not configured");
   ok("login wrong token 401", (await call("POST", "/api/v1/login", { body: { token: "nope" }, headers: { origin: BASE } })).s === 401);
   ok("login cross-origin 403", (await call("POST", "/api/v1/login", { body: { token: O }, headers: { origin: "https://evil.example" } })).s === 403);
   const lg = await call("POST", "/api/v1/login", { body: { token: O }, headers: { origin: BASE } });
+  ok("owner token login works even if TOTP is locked/capped", lg.s === 200, `got ${lg.s}`);
   const sc = lg.h.get("set-cookie") || "";
   ok("session cookie Secure HttpOnly SameSite=Strict __Host-", /__Host-acp=/.test(sc) && /Secure/.test(sc) && /HttpOnly/.test(sc) && /SameSite=Strict/.test(sc));
   const cookie = sc.split(";")[0];

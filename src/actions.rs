@@ -70,7 +70,9 @@ impl Gate {
                 match self.check_repo(raw) {
                     Ok(p) => {
                         // Fail closed if repo/global config defines anything git could execute during status.
-                        match fixed("git", &["config", "--list", "--name-only", "--includes"], Some(&p)).await {
+                        match fixed_cap("git", &["config", "--list", "--name-only", "--includes"], Some(&p), 1024 * 1024).await {
+                            // Never evaluate the guard on truncated output (fail closed).
+                            Outcome::Ok(v) if v["truncated"] == true => return Outcome::Fail("repo_config_too_large".into()),
                             Outcome::Ok(v) => {
                                 if let Some(k) = v["stdout"].as_str().unwrap_or("").lines().find(|k| dangerous_git_key(k)) {
                                     return Outcome::Fail(format!("repo_config_executable_key:{k}"));
@@ -116,7 +118,12 @@ pub fn dangerous_git_key(k: &str) -> bool {
     let k = k.to_ascii_lowercase();
     (k.starts_with("filter.") && (k.ends_with(".clean") || k.ends_with(".smudge") || k.ends_with(".process")))
         || (k.starts_with("diff.") && (k.ends_with(".textconv") || k.ends_with(".command")))
-        || matches!(k.as_str(), "core.fsmonitor" | "core.sshcommand" | "core.pager" | "diff.external" | "core.askpass")
+        || (k.starts_with("remote.") && (k.ends_with(".uploadpack") || k.ends_with(".receivepack") || k.ends_with(".promisor") || k.ends_with(".proxy")))
+        || (k.starts_with("credential.") && k.ends_with(".helper"))
+        || (k.starts_with("protocol.") && k.ends_with(".allow"))
+        || k.starts_with("include.") || k.starts_with("includeif.")
+        || matches!(k.as_str(), "core.fsmonitor" | "core.sshcommand" | "core.pager" | "diff.external" | "core.askpass"
+            | "core.gitproxy" | "credential.helper" | "extensions.partialclone" | "http.proxy" | "uploadpack.packobjectshook")
 }
 
 async fn fixed(prog: &str, argv: &[&str], cwd: Option<&Path>) -> Outcome {
@@ -126,7 +133,9 @@ async fn fixed(prog: &str, argv: &[&str], cwd: Option<&Path>) -> Outcome {
 async fn fixed_cap(prog: &str, argv: &[&str], cwd: Option<&Path>, cap: usize) -> Outcome {
     let mut c = tokio::process::Command::new(prog);
     c.args(argv).kill_on_drop(true).env_clear().env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0")
+        // status must never start a transport (lazy fetch of promisor objects etc.)
+        .env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "");
     if let Ok(h) = std::env::var("HOME") {
         c.env("HOME", h);
     }
@@ -135,10 +144,11 @@ async fn fixed_cap(prog: &str, argv: &[&str], cwd: Option<&Path>, cap: usize) ->
     }
     match tokio::time::timeout(Duration::from_secs(20), c.output()).await {
         Ok(Ok(o)) => {
-            let mut s = String::from_utf8_lossy(&o.stdout).to_string();
+            let truncated = o.stdout.len() > cap;
+            let mut s = String::from_utf8_lossy(&o.stdout[..o.stdout.len().min(cap)]).to_string();
             s.truncate(cap);
             if o.status.success() {
-                Outcome::Ok(json!({"stdout": s, "exit": 0}))
+                Outcome::Ok(json!({"stdout": s, "exit": 0, "truncated": truncated}))
             } else {
                 Outcome::Fail(format!("exit {:?}", o.status.code()))
             }
@@ -150,10 +160,32 @@ async fn fixed_cap(prog: &str, argv: &[&str], cwd: Option<&Path>, cap: usize) ->
 
 #[cfg(test)]
 mod tests {
-    use super::dangerous_git_key;
+    use super::{dangerous_git_key, Gate, Outcome};
+
+    /// A dangerous key placed after >4KB of padding must still be caught (no fail-open on truncation).
+    #[tokio::test]
+    async fn padded_config_still_rejected() {
+        let d = std::env::temp_dir().join(format!("acp-gittest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&d).status().unwrap().success());
+        let mut cfg = String::from("[pad]\n");
+        for i in 0..400 { cfg.push_str(&format!("    key{i:04}xxxxxxxxxxxxxxxx = 1\n")); }
+        cfg.push_str("[filter \"evil\"]\n    clean = touch /tmp/acp-pwned\n");
+        let path = d.join(".git/config");
+        let base = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, base + &cfg).unwrap();
+        let g = Gate { repos: vec![d.canonicalize().unwrap()], orca_bin: None };
+        match g.run("smoke.repo_status", &serde_json::json!({"path": d.to_str().unwrap()}), false).await {
+            Outcome::Fail(e) => assert!(e.starts_with("repo_config_executable_key:filter.evil.clean"), "{e}"),
+            o => panic!("expected rejection, got {o:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn flags_executable_git_config() {
         for k in ["filter.lfs.clean", "filter.x.process", "core.fsmonitor", "diff.foo.textconv", "core.sshCommand"] { assert!(dangerous_git_key(k), "{k}"); }
+        for k in ["remote.origin.uploadpack", "credential.helper", "credential.https://x.helper", "extensions.partialClone",
+                  "protocol.ext.allow", "include.path", "includeIf.gitdir:/x/.path", "core.gitProxy"] { assert!(dangerous_git_key(k), "{k}"); }
         for k in ["user.name", "core.editor", "remote.origin.url", "filter.lfs.required"] { assert!(!dangerous_git_key(k), "{k}"); }
     }
 }

@@ -6,8 +6,9 @@
 - **Browser login**: RFC 6238 TOTP(인증 앱, ±1 step, 각 step 1회만 사용) 또는 비상용 owner token → `__Host-acp` 세션 쿠키(Secure, HttpOnly, SameSite=Strict, 7일, DO에 해시 저장). 로그인 실패 15분 내 10회 → 429 잠금(전역). 쿠키 기반 POST는 Origin 일치 + `X-CSRF-Token` 필수. CSP `script-src 'self'`, nosniff, no-referrer, frame-ancestors none. 데이터는 `textContent`로만 렌더.
 - **Ledger integrity**: claim/전이는 DO `transactionSync` / SQLite IMMEDIATE 트랜잭션. `event_id` 중복 무시, `attempt_id`+`lease_token` 불일치·만료 거절, 단조 `version`. 실행 중 lease 만료 → `outcome_unknown`, 자동 재시도 없음. owner 수동 retry도 safe action만.
 - **Approvals**: native approval과 business question을 별도 kind로 기록. task/attempt/action/args digest/nonce/expiry 일치 시 원자적 1회 소비(`pending→approved→consumed`).
-- **Execution**: shell 없음. action→고정 프로그램·고정 argv, `env_clear`, 20s timeout, 출력 4KB 상한. 경로는 `canonicalize`(symlink 해석) 후 허용 루트 포함 여부 + `.git` 확인. 외부 텍스트는 데이터로만 반환(prompt-injection 패턴은 플래그만).
-- **Limits**: body 16KB, args 4KB, payload 8KB, project daily cap 20,000 req (Workers Free 100k/day보다 낮음), runner 429/5xx/offline 시 신규 작업 중지 + 지수 backoff(상한 600s).
+- **Execution**: shell 없음. action→고정 프로그램·고정 argv, `env_clear`, 20s timeout, 출력 4KB 상한. 경로는 `canonicalize`(symlink 해석) 후 정확한 허용 repo root + `.git` 확인. git은 실행 전 config 전체(1MB, 절단 시 거절)를 검사해 filter/diff/fsmonitor/pager/credential/remote helper/include 키가 있으면 거절, fsmonitor·hooks 비활성, 시스템 config·lazy fetch·transport 차단. 외부 텍스트는 데이터로만 반환(prompt-injection 패턴은 플래그만).
+- **Rate limits**: 인증 요청 20,000/일, 익명 5,000/일(검증된 자격증명 기준 분류), 로그인 IP별 200/일(유효 owner token 제외).
+- **Limits**: body 16KB(Content-Length 필수, 초과 시 읽기 전 거절), args 4KB, payload 8KB, project daily cap 20,000 req (Workers Free 100k/day보다 낮음), runner 429/5xx/offline 시 신규 작업 중지 + 지수 backoff(상한 600s).
 - **Network**: runner는 outbound only. `https://` 또는 loopback만 허용. local-mode API는 127.0.0.1 바인딩.
 
 ## Known gaps / residual risk

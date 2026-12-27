@@ -24,7 +24,9 @@ Live e2e 범위: echo/sysinfo/repo_status/orca.status 왕복, 허용 경로 밖(
 - launchd: `dev.agent-control-plane.runner` (바이너리 `~/.agentd/bin/agentd`, KeepAlive). live `orca.status` → `runtime_state: ready` 확인.
 - 자동 보안 리뷰 9건 반영: 승인/답변 kind 분리(답변은 실행 grant 불가), TOTP 실패 슬롯 동기 예약(TOCTOU), 잠금은 TOTP에만, 익명/인증 cap 분리, Content-Length 선검사, git `core.fsmonitor`/hooks 비활성 + 정확한 repo root만, URL 파싱 검증(https 또는 정확한 loopback, userinfo 금지).
 - 버그 수정: `orca status` 출력이 4KB 절단 후 파싱돼 null 반환 → 전체 파싱(256KB 상한) + 파싱 실패 시 failed. 이전 e2e가 키 존재만 확인해 놓쳤음 → 타입 검증으로 강화.
-- 테스트: cargo 9/9, contract local DO 40/40 · agentd 29/29(+1 SKIP) · **live 40/40**, e2e local DO 17/17. live e2e는 상주 runner와 경합하므로 local DO에서만 실행.
+- 2차 보안 리뷰 반영: quota bucket을 검증된 자격증명 기준으로 선택(위조 헤더는 익명), 로그인은 IP별(CF-Connecting-IP) 한도 + 유효 owner token은 무제한(복구 경로 보장), Content-Length 없는 POST 411, git config 전체 검사(1MB, 절단 시 거절) + 확장 denylist + `GIT_NO_LAZY_FETCH`/`GIT_ALLOW_PROTOCOL=`.
+- contract-test의 TOTP 음성 케이스는 실행당 1회 실패만 남김(테스트가 owner TOTP를 잠그지 않도록). 잠금 활성 시 SKIP.
+- 테스트: cargo 9/9 + actions 2/2, contract local DO 40/40 · agentd 29/29(+1 SKIP) · **live 40/40**, e2e local DO 17/17. live e2e는 상주 runner와 경합하므로 local DO에서만 실행.
 
 ## 비용
 추가 비용 0원 근거: Workers Free 무료 한도 내 저용량(프로젝트 cap 20,000 req/일), DO SQLite·workers.dev만 사용, Queue/R2/D1/유료 API 미사용, 의존성은 crates.io/npm 무료. **Cloudflare 계정 플랜은 API로 확인 못 함(UNKNOWN)** — wrangler 토큰이 암호화 저장돼 복호화하지 않음. 대시보드 Billing에서 Workers Free/결제수단 여부 확인 필요.
