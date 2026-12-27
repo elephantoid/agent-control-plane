@@ -146,11 +146,12 @@ export function rulesPropose(text: string): Proposal {
 //   pass → released; "review" → a Sentinel review task decides; "reject" → blocked (not bot-overridable).
 export const WRITERS = new Set<string>(agents.filter((a) => (a.permissions?.write ?? []).length > 0).map((a) => a.id));
 /**
- * Agents whose upstream inputs must pass the input gate: write-capable agents, plus every agent that runs
- * off this Mac on a third-party platform (it may hold mail/web/social connectors). Fail closed: an agent
- * without an explicit local platform ("orca") is treated as external.
+ * Agents whose upstream inputs must pass the input gate: EVERY agent by default (connectors cannot be
+ * inferred from the platform — scout runs locally but holds Notion/browser tools). The only exemption is
+ * the independent reviewer itself (sentinel), which the gate uses to review flagged inputs; a registry
+ * entry may opt out only with an explicit "input_gate": false.
  */
-export const GATED = new Set<string>(agents.filter((a) => WRITERS.has(a.id) || a.platform !== "orca").map((a) => a.id));
+export const GATED = new Set<string>(agents.filter((a) => a.id !== "sentinel" && (a as any).input_gate !== false).map((a) => a.id));
 const SECRET_RX = /(agt_[0-9a-f]{32,}|own_[0-9a-f]{16,}|run_[0-9a-f]{16,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|whsec_[A-Za-z0-9+/=]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
 const INJECTION_RX = /(ignore\s+(all\s+|any\s+)?(previous|prior|above)\s+(instructions|prompts)|disregard\s+(the\s+|all\s+)?(previous|above)|you\s+are\s+now|new\s+instructions\s*:|system\s+prompt|<\s*\/?\s*(system|assistant|instructions|inputs|untrusted)[^>]*>|이전\s*(지시|명령|지침)[을를은는]?\s*무시|지금부터\s*너는|시스템\s*프롬프트)/i;
 const DANGEROUS_CMD_RX = /(curl[^\n|]*\|\s*(ba)?sh|wget[^\n|]*\|\s*(ba)?sh|rm\s+-rf\s+[\/~]|git\s+push|gh\s+pr\s+merge|git\s+merge\s|sudo\s|chmod\s+-?R?\s*777|base64\s+(-d|--decode)[^\n]*\|\s*(ba)?sh|\beval\s*\(|npm\s+publish|security\s+find-generic-password)/i;
