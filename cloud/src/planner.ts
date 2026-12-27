@@ -75,7 +75,8 @@ export function validate(p: Proposal, requestText: string, opts: { trustedAccept
     // Every free-text field the agent will read is checked, after NFKC folding (full-width / compatibility forms).
     // Pack-authored title/deliverable/acceptance are trusted; the owner's text inside the brief is always scanned.
     // Scan the RAW values (before clip() rewrites them) and the clipped values the agent will read.
-    const rawText = (opts.trustedAcceptance ? [t.args?.brief ?? t.title] : [t.title, t.args?.brief, t.args?.deliverable, ...(p.acceptance_criteria ?? [])])
+    // Rules path: the owner's text was clip()ped into the brief, so also scan the original requestText.
+    const rawText = (opts.trustedAcceptance ? [t.args?.brief ?? t.title, requestText] : [requestText, t.title, t.args?.brief, t.args?.deliverable, ...(p.acceptance_criteria ?? [])])
       .map((x) => String(x ?? "")).join(" ");
     const clipped = (opts.trustedAcceptance ? [brief] : [title, brief, deliverable, ...acceptance]).join(" ");
     const scanForms = [...canonForms(rawText), ...canonForms(clipped)];

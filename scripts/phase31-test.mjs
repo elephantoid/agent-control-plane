@@ -101,6 +101,11 @@ ok("request summary aggregates results", devAfter.summary?.length === 3);
       const v = validate({ tasks: [{ key: "a", title: "정리", capability: "verify", args: { brief: txt, risk: "draft" } }] }, "x");
       ok(`hidden/control char inside effect word (${lbl}) → external_effect`, v.plan?.tasks[0].risk === "external_effect");
     }
+    { const { rulesPropose } = await import(process.env.PLANNER_BUNDLE || "../cloud/src/planner.ts");
+      for (const txt of ["이 저장소 버그 수정하고 pu\u200Bsh", "공부 계획 만들고 sen\u0001d 해줘"]) {
+        const v = validate(rulesPropose(txt), txt, { trustedAcceptance: true });
+        ok(`rules path: hidden char in owner text (${JSON.stringify(txt)}) → every step external_effect`, v.ok && v.plan.tasks.every((x) => x.risk === "external_effect"));
+      } }
     ok("plain draft without effect words stays draft", validate({ tasks: [{ key: "a", title: "정리", capability: "verify", args: { brief: "경고 목록 정리", risk: "draft" } }] }, "x").plan?.tasks[0].risk === "draft");
     ok("non-registered action rejected", validate({ tasks: [{ key: "a", title: "t", action: "shell.exec", capability: "code" }] }, "x").ok === false);
     ok("dependency cycle rejected", validate({ tasks: [{ key: "a", title: "t", capability: "code", depends_on: ["b"] }, { key: "b", title: "t", capability: "code", depends_on: ["a"] }] }, "x").ok === false);
