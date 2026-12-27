@@ -9,6 +9,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 
 const BASE = (process.argv[2] || "http://127.0.0.1:8787").replace(/\/$/, "");
+// Live ledgers now have auto-enabled Orca bots: synthetic plans would wake real agents. Opt in explicitly.
+if (!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(BASE) && !process.argv.includes("--live-wakes-real-agents")) {
+  console.log("ABORT: non-loopback target. Real Orca bots would claim synthetic steps. Pause the ledger first or pass --live-wakes-real-agents."); process.exit(2);
+}
+const REG = JSON.parse(readFileSync(new URL("../config/agents.json", import.meta.url), "utf8"));
+const AUTO = new Set(REG.agents.filter((a) => a.enabled === true).map((a) => a.id));
 const C = JSON.parse(readFileSync(`${homedir()}/.agentd/credentials.json`, "utf8"));
 const O = C.owner_token, RN = C.runner_token;
 let pass = 0, fail = 0;
@@ -48,7 +54,9 @@ for (const [text, domain, steps] of A) {
   ok(`[${domain}] every task is a registered action`, r?.tasks.every((t) => t.action === "agent.work"));
   ok(`[${domain}] verify-type steps routed by capability to sentinel`, r?.tasks.filter((t) => t.args.capability === "verify").every((t) => t.assignee === "sentinel"));
   ok(`[${domain}] external effects blocked pending approval`, r?.tasks.filter((t) => t.args.risk === "external_effect").every((t) => t.state === "blocked" && t.reason === "approval_required:external_effect"));
-  ok(`[${domain}] manual-only agents parked, not executed`, r?.tasks.filter((t) => t.assignee && t.assignee !== "sentinel" && t.args.risk !== "external_effect").every((t) => t.state === "blocked" && t.reason.startsWith("manual_required:")));
+  const nonEff = r?.tasks.filter((t) => t.assignee && t.args.risk !== "external_effect") ?? [];
+  ok(`[${domain}] manual-only agents parked, not executed`, nonEff.filter((t) => !AUTO.has(t.assignee)).every((t) => t.state === "blocked" && t.reason.startsWith("manual_required:")));
+  ok(`[${domain}] auto-enabled agents queued (deps permitting)`, nonEff.filter((t) => AUTO.has(t.assignee)).every((t) => t.state === "queued"));
   ok(`[${domain}] zero-spend constraint recorded`, r?.plan?.cost_constraint === "zero_new_spend");
 }
 const unk = await req("음… 그거 좀 해줘");
@@ -114,6 +122,15 @@ ok("owner request still works", v2.s === 200);
 await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: fw.id } });
 ok("unknown agent id cannot get a token", (await call("POST", "/api/v1/agents/token", { tok: O, body: { agent_id: "nobody", token_sha256: "0".repeat(64) } })).s === 400);
 
+// running work is stopped by a request cancel, and its late events are refused
+const rr = await req("신규 JD를 검토해줘", "rules");
+await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: byStep(rr, "review").id, kind: "assign", assignee: "sentinel" } });
+const rc = (await call("POST", "/api/v1/mailbox/claim", { tok: AG })).j.task;
+await ev("r", rc, "started", {});
+const rcx = (await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: rr.id } })).j.request;
+ok("cancel stops a RUNNING step", byStep(rcx, "review").state === "cancelled");
+ok("late result after cancel is refused", (await ev("r", rc, "succeeded", { text: "late" })).s === 409);
+
 // --- Kill switch + cancel
 const one = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "synthetic verify", action: "agent.work", args: { brief: "say ACK", risk: "read_only" }, assignee: "sentinel" } })).j.task;
 ok("owner can hand a single task to an auto agent", one?.state === "queued");
@@ -126,15 +143,6 @@ ok("resume: work visible again", (await call("GET", "/api/v1/mailbox", { tok: AG
 const soc = made.social;
 const cr = (await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: soc.id } })).j.request;
 ok("cancel request stops all its steps", cr.state === "cancelled" && cr.tasks.every((t) => t.state === "cancelled"));
-
-// running work is stopped by a request cancel, and its late events are refused
-const rr = await req("신규 JD를 검토해줘", "rules");
-await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: byStep(rr, "review").id, kind: "assign", assignee: "sentinel" } });
-const rc = (await call("POST", "/api/v1/mailbox/claim", { tok: AG })).j.task;
-await ev("r", rc, "started", {});
-const rcx = (await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: rr.id } })).j.request;
-ok("cancel stops a RUNNING step", byStep(rcx, "review").state === "cancelled");
-ok("late result after cancel is refused", (await ev("r", rc, "succeeded", { text: "late" })).s === 409);
 
 // --- MCP mailbox (what consumer agents connect to)
 const mcp = (body) => call("POST", "/api/v1/mcp", { tok: AG, body: { jsonrpc: "2.0", ...body } });
@@ -153,6 +161,6 @@ const llm = await req("다음 주 Rust 공부 계획 세워줘", undefined);
 ok("default planner queues plan.request for the runner", llm?.state === "planning" || llm?.state === "planned");
 
 // Cleanup: leave no synthetic work parked in the ledger.
-for (const r of [...Object.values(made), unk, inj]) if (r?.id) await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: r.id } });
+for (const r of [...Object.values(made), unk, inj, rr]) if (r?.id) await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: r.id } });
 console.log(`\n# ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

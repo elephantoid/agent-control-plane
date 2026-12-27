@@ -1,26 +1,17 @@
-# Capability matrix (2026-12-27)
+# Capability matrix (2026-12-27, Phase 3.1)
 
-정본 데이터: `config/agents.json`. 이 표는 요약이다.
+정본 데이터: `config/agents.json` (registry v2). 상태 정의: VERIFIED_AUTO / VERIFIED_SCHEDULED / VERIFIED_MANUAL / UNVERIFIED / BLOCKED / UNSUPPORTED. "자동 실행 검증"은 업무 등록 → 에이전트 수임 → 실행 → 결과 반환이 실제로 확인된 경우만.
 
-| id | platform | role | 실제 연동 | trigger | 질문/승인 전달 | enabled | 근거 |
-|---|---|---|---|---|---|---|---|
-| atlas | Orca | 기술 총괄 | 식별만 | manual | manual_required | false | `orca bot list`에 존재 |
-| forge | Orca | 소프트웨어 엔지니어링 | 식별만 | manual | manual_required | false | `orca bot list`에 존재 |
-| newton | Orca | ML·데이터 | 식별만 | manual | manual_required | false | `orca bot list`에 존재 |
-| sentinel | Orca | 보안·QA | **VERIFIED (수동 트리거)** | Orca 터미널에서 orchestration send | manual_required | false | 합성 질문→`ACK <task>` 답장 12초, request/reply ID 일치 (runner 미연동) |
-| scout | Orca | 구직 | 식별만 | manual | manual_required | false | cv-agent raw/facts/Notion 수정 금지 가드 |
-| duet | Claude | 전략·기획 | 조사: **무료 후보** | Claude Code cloud scheduled task API trigger (preview) | manual_required | false | 구독 쿼터 사용, usage credits OFF 필수, 결과는 run이 Worker 호출. 테스트는 별도 승인 |
-| dot | ChatGPT | 접수·운영 | 조사: manual_only | Gmail/Slack/GitHub 이벤트 task만 | manual_required | false | 범용 trigger API 없음, custom MCP는 Business+, OpenAI API는 유료 |
-| muse | Meta | 개인 지원·웹 | 식별됨(owner), 조사: manual_only | 공식 외부 trigger API 없음 | manual_required | false | 비공식 보도상 예약 작업 존재, 공식 API·과금 미확인 |
-| gemini | Gemini | 공개 리서치 | 조사: manual_only (앱) | 앱 내부 예약만 | manual_required | false | custom MCP는 미국 계정 한정, free API/CLI는 데이터 학습 조건 승인 필요 |
+| id | platform | capability tags | adapter | enabled | status | 공식 문서 | 계정 사용 가능 | 종단간 자동 검증 |
+|---|---|---|---|---|---|---|---|---|
+| sentinel | Orca | verify, security | Orca cron */10 + precheck → mailbox | ✅ | **VERIFIED_SCHEDULED** | ✅ (Orca CLI) | ✅ | ✅ 12:20:59Z |
+| atlas | Orca | design, code, review | 동일 | ✅ | UNVERIFIED | ✅ | ✅ | ❌ (설치만) |
+| forge | Orca | code | 동일 | ✅ | UNVERIFIED | ✅ | ✅ | ❌ |
+| newton | Orca | data, finance, eval | 동일 | ✅ | UNVERIFIED | ✅ | ✅ | ❌ |
+| scout | Orca | career | 동일 (+cv-agent/Notion 읽기 전용, 재수집 금지) | ✅ | UNVERIFIED | ✅ | ✅ | ❌ |
+| duet | Claude Duet | strategy, learning, social | 예약 작업 + custom connector → `/api/v1/mcp` | ❌ | UNVERIFIED | 부분 (예약 작업만) | 미확인 | ❌ |
+| muse | Meta Muse | personal, web, social | 예약 작업 + connector → `/api/v1/mcp` | ❌ | UNVERIFIED | 미확인 (도움말 본문 미열람) | 미확인 | ❌ |
+| dot | ChatGPT | mail, ops | MCP Events (미구현) | ❌ | UNVERIFIED | ✅ (MCP Events) | 미확인 | ❌ |
+| gemini | Gemini | research, learning | 예약 작업(Free/Plus 1회/일) | ❌ | UNVERIFIED | ✅ (예약) / ❌ (MCP) | 미확인 | ❌ |
 
-## Adapters
-| adapter | 상태 | 증거 |
-|---|---|---|
-| mock (`smoke.*`) | VERIFIED | contract 37/37, e2e 17/17 (live workers.dev) |
-| Orca runtime read-only (`orca.status`) | VERIFIED | live e2e에서 `orca status --json` 실행, readiness 필드만 전송 |
-| Orca bot round trip | VERIFIED (manual) | `scripts/orca-ask-sentinel.sh`를 Orca 전용 터미널에서 1회 실행. runner 자동 연동은 후속 |
-
-조사 근거와 출처 URL은 `config/agents.json`의 `reason` 필드. MCP 연결만으로는 어느 서비스도 wake되지 않음.
-
-Webhook HTTP 성공은 수임/완료 증거로 취급하지 않는다. MCP 연결만으로 wake가 보장되지 않는다.
+도구 목록(`tools`)은 오너 조직도(Offhand) 기준이며 독립 검증하지 않았다. Orca에는 registry 밖의 봇 2개(똘챙이, SRE — Infrastructure Engineer)도 있다 — 미등록.

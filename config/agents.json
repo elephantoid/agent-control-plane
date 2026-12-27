@@ -14,7 +14,7 @@
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
       "last_verified": "2026-12-27T10:42:00Z",
-      "enabled": false,
+      "enabled": true,
       "reason": "IDENTIFIED: `orca bot list` shows 'Atlas-Engineering Lead' (claude). No automated wake verified.",
       "capability_tags": [
         "design",
@@ -49,7 +49,8 @@
       },
       "status": "UNVERIFIED",
       "poll_interval_min": 10,
-      "tools_source": "owner org chart (Offhand), not independently verified"
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "mailbox token + Orca automation (cron */10, precheck) installed 2026-12-27; no real task run yet"
     },
     {
       "id": "forge",
@@ -61,7 +62,7 @@
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
       "last_verified": "2026-12-27T10:42:00Z",
-      "enabled": false,
+      "enabled": true,
       "reason": "IDENTIFIED: 'Forge — Software Engineer' in `orca bot list`. Not invoked.",
       "capability_tags": [
         "code"
@@ -96,7 +97,8 @@
       },
       "status": "UNVERIFIED",
       "poll_interval_min": 10,
-      "tools_source": "owner org chart (Offhand), not independently verified"
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "mailbox token + Orca automation (cron */10, precheck) installed 2026-12-27; no real task run yet"
     },
     {
       "id": "newton",
@@ -108,7 +110,7 @@
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
       "last_verified": "2026-12-27T10:42:00Z",
-      "enabled": false,
+      "enabled": true,
       "reason": "IDENTIFIED: 'Newton — ML & Data Engineer' in `orca bot list`. Not invoked.",
       "capability_tags": [
         "data",
@@ -146,7 +148,8 @@
       },
       "status": "UNVERIFIED",
       "poll_interval_min": 10,
-      "tools_source": "owner org chart (Offhand), not independently verified"
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "mailbox token + Orca automation (cron */10, precheck) installed 2026-12-27; no real task run yet"
     },
     {
       "id": "sentinel",
@@ -159,7 +162,7 @@
       "result_mode": "orca orchestration check --wait (reply to sender terminal)",
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
-      "last_verified": "2026-12-27T11:28:06Z",
+      "last_verified": "2026-12-27T12:20:59Z",
       "enabled": true,
       "reason": "VERIFIED (manual-triggered): synthetic question msg_8834f844b603 in a new chat, reply msg_5755efaec2cd body 'ACK tsk_f55126693d05d8e57b863c88a4b36e4b' from 'Sentinel — Verification Engineer' in 12s. Evidence logs/orca-ask-tsk_f55126693d05d8e57b863c88a4b36e4b.json (gitignored). Not wired into the runner, so enabled stays false.",
       "capability_tags": [
@@ -189,11 +192,12 @@
       "verification": {
         "documented": true,
         "account_available": true,
-        "e2e_auto": false
+        "e2e_auto": true
       },
-      "status": "VERIFIED_MANUAL",
+      "status": "VERIFIED_SCHEDULED",
       "poll_interval_min": 10,
-      "tools_source": "owner org chart (Offhand), not independently verified"
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "tsk_7ab8ef53…: queued 12:17:20Z → Orca cron */10 run 12:20:00Z (precheck exit 0) → claimed by agent:sentinel → succeeded 12:20:59Z with 'ACK <task id>', UTC time, branch"
     },
     {
       "id": "scout",
@@ -205,7 +209,7 @@
       "interactive_input": "manual_required",
       "auth_status": "existing_orca_session",
       "last_verified": "2026-12-27T10:42:00Z",
-      "enabled": false,
+      "enabled": true,
       "reason": "IDENTIFIED: 'Scout' in `orca bot list`. Guardrail: never modify ~/code/playground/cv-agent raw/facts/Notion or its auto-collection.",
       "capability_tags": [
         "career"
@@ -239,7 +243,8 @@
       },
       "status": "UNVERIFIED",
       "poll_interval_min": 10,
-      "tools_source": "owner org chart (Offhand), not independently verified"
+      "tools_source": "owner org chart (Offhand), not independently verified",
+      "evidence": "mailbox token + Orca automation (cron */10, precheck) installed 2026-12-27; no real task run yet"
     },
     {
       "id": "duet",

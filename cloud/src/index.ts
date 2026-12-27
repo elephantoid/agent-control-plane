@@ -554,13 +554,13 @@ export class Ledger extends DurableObject<Env> {
     this.sweep(t);
     const paused = this.one<any>("SELECT v FROM control WHERE k='paused'")?.v === "1";
     const rows = paused ? [] : this.sql.exec(`SELECT id,title,action,request_id,step,created_at FROM tasks WHERE state='queued' AND assignee=? AND ${DEP_OK}
-      ORDER BY created_at, id LIMIT 10`, agent).toArray();
+      ORDER BY created_at, rowid LIMIT 10`, agent).toArray();
     return { agent, paused, tasks: rows };
   }
   agentClaim(agent: string, t: number) {
     return this.ctx.storage.transactionSync(() => {
       this.sweep(t);
-      const row = this.one<any>(`SELECT id FROM tasks WHERE state='queued' AND assignee=? AND ${DEP_OK} ORDER BY created_at, id LIMIT 1`, agent);
+      const row = this.one<any>(`SELECT id FROM tasks WHERE state='queued' AND assignee=? AND ${DEP_OK} ORDER BY created_at, rowid LIMIT 1`, agent);
       if (!row) return null;
       const att = rid("att"), lease = rid("lse");
       if (this.wrote(`UPDATE tasks SET state='leased', attempt_id=?, lease_token=?, lease_runner=?, lease_expires_at=?, reason=NULL, version=version+1, updated_at=?

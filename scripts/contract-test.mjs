@@ -95,8 +95,8 @@ ok("unsafe action retry refused", (await call("POST", "/api/v1/decisions", { tok
 const pin = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "pinned", action: "smoke.echo", args: {}, assignee: "runner:someone-else" } })).j.task;
 ok("assignee stored", pin?.assignee === "runner:someone-else" && pin.state === "queued");
 ok("task pinned to another runner is not claimed", (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j.task === null);
-const man = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "to atlas", action: "smoke.echo", args: {}, assignee: "atlas" } })).j.task;
-ok("assigned to non-enabled agent -> blocked manual_required", man?.state === "blocked" && man.reason === "manual_required:atlas");
+const man = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "to duet", action: "smoke.echo", args: {}, assignee: "duet" } })).j.task;
+ok("assigned to non-enabled agent -> blocked manual_required", man?.state === "blocked" && man.reason === "manual_required:duet");
 ok("unknown assignee rejected 400", (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "x", action: "smoke.echo", assignee: "nobody" } })).s === 400);
 const re = await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: man.id, kind: "assign", assignee: "runner:" + RID } });
 ok("owner re-assigns parked task -> queued", re.j?.task?.state === "queued" && re.j.task.assignee === "runner:" + RID);

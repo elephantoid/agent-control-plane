@@ -1,0 +1,77 @@
+# Phase 3.1 — first session report (2026-12-27)
+
+Scope of this session: the foundation for the North Star — NL intake → policy-gated plan → capability routing → mailbox execution → dependency follow-up → results. It is **not** the full roadmap.
+
+## 1. Agent status (registry `status`)
+
+| agent | status | evidence |
+|---|---|---|
+| sentinel | **VERIFIED_SCHEDULED** | Orca automation `ACP mailbox · sentinel (10분)` (cron */10, precheck `agentd mailbox check`) |
+| atlas, forge, newton, scout | UNVERIFIED (adapter installed, enabled) | mailbox tokens + Orca automations created after the Sentinel pass (owner-approved expansion); no real task run yet |
+| duet | UNVERIFIED | Duet scheduled tasks are documented; a custom MCP connector inside Duet is not documented. The owner must add the connector and test it |
+| muse | UNVERIFIED | the official help pages could not be read; there is no verified external trigger |
+| dot | UNVERIFIED | MCP Events spec confirmed, adapter not built |
+| gemini | UNVERIFIED | scheduled actions confirmed; Free/Plus plans run once a day; custom MCP not documented |
+
+## 2. Integration and acceptance tests
+
+**Mock** (rule-based planner and a synthetic agent token): `scripts/phase31-test.mjs` → **live 71/71** (run before the Orca bots were enabled), **local 76/76** (final version, with registry-aware assertions). Live runs are now refused unless the ledger is paused or the operator opts in, because enabled bots would claim the synthetic steps. It covers:
+- all 5 acceptance requests: intent, decomposition, capability routing, registered action, external-effect blocking, manual parking, zero-spend constraint;
+- ambiguous request → `needs_info`; injection-style text cannot add effects;
+- dependency follow-up with result hand-over; failure propagation; duplicate events;
+- auth boundaries (agent/runner/owner); pause/resume; cancelling a request also stops running work, and late events get 409;
+- MCP initialize/list/claim/submit; policy unit checks (NFKC, unknown risk, unregistered action, cycle).
+
+**Real** (no mocks):
+- **Local LLM planner:** `qwen3:14b` via `agentd runner` → valid plan in 16 s, routed by capability (learning → duet, parked manual).
+- **Orca Sentinel scheduled pull:** see §1. Task `tsk_7ab8ef53…` was created through the owner API at 12:17:20Z; no human acted after that. The cron run started 12:20:00Z, the precheck exited 0, the bot claimed the task as `agent:sentinel` and posted `started`, and the task `succeeded` at 12:20:59Z with `ACK <task id>`, the UTC time and the current branch. **Caveat:** the task was created via the API, not by tapping the dashboard; both go to the same endpoint.
+
+The 5 acceptance requests were run on synthetic data only. Only Sentinel can execute automatically today, so the end-to-end real execution of the multi-agent packs is **not verified**.
+
+## 3. Regression
+
+| suite | before | now |
+|---|---|---|
+| Rust (`cargo test`) | 14 | 20 (15 ledger + 5 unit) |
+| contract, local agentd | 40 + 1 skip | 40 + 1 skip |
+| contract, local DO / live | 53 / 53 | 53 / 53 |
+| runner E2E (local DO) | 17 | 17 |
+
+The old report said "Rust 17/17". That was a reporting error; the real baseline was 14.
+
+## 4. Security threat model (delta)
+
+| threat | control |
+|---|---|
+| Prompt injection via request or email text alters the plan | Planner output is a proposal. `validate()` allows only `agent.work` and known capability tags. Unknown risk ⇒ effect; side-effect wording ⇒ effect; effect ⇒ never queued |
+| Agent impersonation or cross-agent tampering | Per-agent hashed tokens; claim and report only own tasks (`not_your_task` 403); revocable |
+| Duplicate execution / replay | Lease + attempt + fencing (unchanged); `event_id` dedupe; `claim_task` is the only way in. Routine fire has no idempotency key, so the lease is the fence |
+| Runaway agent quota or lockout of the owner | Agent bucket 2,000/day; owner kill switch, cancel and token endpoints are exempt from caps |
+| Stuck pipelines | Failed steps block their dependents; LLM planning times out after 150 s and falls back to rules |
+| Bot ignores its brief | Not technically preventable by the ledger. Mitigations: approval-class work is never dispatched; the bot runs under Orca/Claude Code native permissions; the brief marks task text as data |
+| Planner SSRF | `plan.request` calls only the fixed `127.0.0.1:11434` |
+| Secrets | Tokens live only in `~/.agentd` (0600) and Worker secrets; DO stores hashes; nothing printed (gitleaks clean) |
+
+Worktrees are not treated as a sandbox.
+
+## 5. Cost verification
+- **Zero new spend.** Cloudflare Workers Free; no new bindings (no Workflows, Queues, AI or Gateway).
+- Local Ollama; Orca bots use the existing Claude subscription. The precheck skips model runs when the mailbox is empty.
+- **One unapproved download:** in a worktree, `npx wrangler` fetched wrangler 4.177.0 into the npm cache, because the symlinked `node_modules` was not resolved. It was not used for deploys; every deploy used the pinned 4.131.2.
+
+## 6. Remaining issues
+1. Atlas/Forge/Newton/Scout automations exist but are unproven: each needs one real task run before it can be marked VERIFIED_SCHEDULED. Forge drafts code in a worktree under its prompt rules; the ledger cannot enforce what a bot does.
+2. Duet/Muse/Gemini: the owner must add the custom connector (URL `/api/v1/mcp`, Bearer = a token from `agentd agent-token issue --agent <id>`) and a scheduled task in each app.
+3. ChatGPT MCP Events adapter and Claude Code RoutineTriggerAdapter are not built.
+4. No approval UI to release `approval_required:external_effect` steps into a native-approval flow; they stay parked.
+5. Web Push notifications, agent usage metering and a deadline field are not built.
+6. The Finance, Mail, Social, Career and Learning packs are routing templates only; no domain tooling (ledger import, Gmail triage, SNS APIs) was built.
+7. The live phase31 test overwrites the sentinel token (re-issue after running). Synthetic requests are cancelled at the end, but a crash mid-run leaves them behind.
+
+## 7. Roadmap
+1. Enable Atlas/Forge/Newton/Scout with the same Orca adapter, then run the Development pack end-to-end on a real issue.
+2. Approval release path: `approval_required` → owner approves in the dashboard → native approval grant → resume.
+3. Duet/Muse connectors (owner setup), then promote to VERIFIED_SCHEDULED per agent after one real run.
+4. ChatGPT MCP Events wake; Claude Code routine fire for urgent work.
+5. Web Push for approvals and completions; per-agent usage view.
+6. Consider Workflows `waitForEvent` once a request spans days.
