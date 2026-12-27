@@ -156,9 +156,29 @@ const ms = JSON.parse((await mcp({ id: 4, method: "tools/call", params: { name: 
 ok("MCP submit_result completes the task", ms?.task?.state === "succeeded" && ms.task.result?.text === "ACK");
 ok("MCP without token 401", (await call("POST", "/api/v1/mcp", { body: { jsonrpc: "2.0", id: 9, method: "tools/list" } })).s === 401);
 
+// --- A runner cannot buy policy trust by labelling its proposal "rules"
+{
+  const lr = await req("다음 주 학습 계획 세워줘", null);
+  const RID = C.runner_id || "mac-runner-1";
+  let pc = null;
+  for (let i = 0; i < 20; i++) { // skip stale plan tasks left by earlier local runs
+    pc = (await call("POST", "/api/v1/claim", { tok: RN, body: { runner_id: RID } })).j?.task;
+    if (!pc || pc.request_id === lr.id) break;
+    await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: pc.id, kind: "cancel" } });
+  }
+  if (pc?.action === "plan.request" && pc.request_id === lr.id) {
+    const e = (type, payload) => call("POST", "/api/v1/events", { tok: RN, body: { task_id: pc.id, lease_token: pc.lease_token, attempt_id: pc.attempt_id, event_id: "evt_" + randomBytes(8).toString("hex"), type, payload } });
+    await e("started", {});
+    await e("succeeded", { planner: "rules", proposal: { objective: "x", acceptance_criteria: ["결과를 외부로 전송"], tasks: [{ key: "a", title: "계획", capability: "learning", args: { brief: "계획 작성", risk: "draft" } }] } });
+    const got = (await call("GET", `/api/v1/requests?id=${lr.id}`, { tok: O })).j.request;
+    ok("runner 'rules' label does not skip the scan (effect in acceptance caught)", got.tasks[0]?.args.risk === "external_effect" && got.planner.startsWith("llm:"), JSON.stringify({ p: got.planner, r: got.tasks[0]?.args.risk }));
+    await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: lr.id } });
+  } else console.log("SKIP  runner-label trust test", JSON.stringify({ lr: lr?.state, pc: pc && { a: pc.action, r: pc.request_id } }));
+}
+
 // --- LLM planner path is queued for the runner (execution verified separately)
-const llm = await req("다음 주 Rust 공부 계획 세워줘", undefined);
-ok("default planner queues plan.request for the runner", llm?.state === "planning" || llm?.state === "planned");
+const llm = await req("다음 주 Rust 공부 계획 세워줘", null);
+ok("default planner queues plan.request for the runner", llm?.state === "planning");
 
 // Cleanup: leave no synthetic work parked in the ledger.
 for (const r of [...Object.values(made), unk, inj, rr]) if (r?.id) await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: r.id } });

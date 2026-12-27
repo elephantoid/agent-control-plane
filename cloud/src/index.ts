@@ -461,7 +461,7 @@ export class Ledger extends DurableObject<Env> {
     this.sql.exec("INSERT INTO requests(id,text,state,created_at,updated_at) VALUES(?,?, 'planning', ?, ?)", id, text, t, t);
     this.audit("owner", "request_created", null, id, t);
     // planner: "rules" forces the deterministic router; otherwise the local LLM proposes via the runner.
-    if (b.planner === "rules" || !this.env.RUNNER_ID) this.applyProposal(id, rulesPropose(text), "rules", t);
+    if (b.planner === "rules" || !this.env.RUNNER_ID) this.applyProposal(id, rulesPropose(text), "rules", t, true);
     else {
       const tid = rid("tsk"), args = { request_id: id, text, catalog: catalog() };
       this.sql.exec(`INSERT INTO tasks(id,title,action,args_json,args_digest,state,reason,safe,version,created_at,updated_at,assignee,request_id,step)
@@ -479,10 +479,11 @@ export class Ledger extends DurableObject<Env> {
       summary: done ? tasks.filter((x) => x.state === "succeeded").map((x) => ({ step: x.step, assignee: x.assignee, result: x.result })) : null };
   }
   /** Policy gate: proposal → validated plan → tasks. Invalid LLM output falls back to rules once. */
-  applyProposal(reqId: string, proposal: any, planner: string, t: number) {
+  /** trusted=true ONLY for proposals produced here by rulesPropose(); anything from the runner is untrusted. */
+  applyProposal(reqId: string, proposal: any, planner: string, t: number, trusted = false) {
     const req = this.one<any>("SELECT text,state FROM requests WHERE id=?", reqId);
     if (!req || req.state !== "planning") return;
-    const fromRules = planner.startsWith("rules");
+    const fromRules = trusted;
     let v = validate(proposal, req.text, { trustedAcceptance: fromRules });
     if (!v.ok && !fromRules && "error" in v) {
       const why = v.error; planner = `rules (llm rejected: ${why})`; v = validate(rulesPropose(req.text), req.text, { trustedAcceptance: true });
@@ -515,9 +516,10 @@ export class Ledger extends DurableObject<Env> {
   onPlanResult(taskId: string, payload: any, t: number) {
     const r = this.one<any>("SELECT request_id, args_json FROM tasks WHERE id=?", taskId);
     if (!r?.request_id) return;
-    const model = typeof payload?.planner === "string" ? payload.planner.slice(0, 40) : "llm";
-    if (payload?.proposal) this.applyProposal(r.request_id, payload.proposal, model, t);
-    else this.applyProposal(r.request_id, rulesPropose(JSON.parse(r.args_json).text ?? ""), "rules (llm unavailable)", t);
+    // The runner-supplied label is display-only and always marked as LLM output; it never grants trust.
+    const model = typeof payload?.planner === "string" ? payload.planner.replace(/[^A-Za-z0-9:._-]/g, "").replace(/^llm:/, "").slice(0, 32) : "unknown";
+    if (payload?.proposal) this.applyProposal(r.request_id, payload.proposal, `llm:${model}`, t, false);
+    else this.applyProposal(r.request_id, rulesPropose(JSON.parse(r.args_json).text ?? ""), "rules (llm unavailable)", t, true);
   }
   /** LLM planning that never started or ran too long → deterministic fallback (never leaves a request hanging). */
   sweepRequests(t: number) {
@@ -525,7 +527,7 @@ export class Ledger extends DurableObject<Env> {
     for (const q of this.sql.exec("SELECT id,text FROM requests WHERE state='planning' AND created_at < ?", t - PLAN_TIMEOUT_SECS).toArray() as any[]) {
       this.sql.exec(`UPDATE tasks SET state='cancelled', reason='plan_timeout', lease_token=NULL, lease_expires_at=NULL, version=version+1, updated_at=?
         WHERE request_id=? AND action='plan.request' AND state IN ('queued','leased','outcome_unknown')`, t, q.id);
-      this.applyProposal(q.id, rulesPropose(q.text), "rules (llm timeout)", t);
+      this.applyProposal(q.id, rulesPropose(q.text), "rules (llm timeout)", t, true);
     }
   }
   cancelRequest(id: string, t: number) {

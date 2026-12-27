@@ -15,7 +15,7 @@ Scope of this session: the foundation for the North Star — NL intake → polic
 
 ## 2. Integration and acceptance tests
 
-**Mock** (rule-based planner and a synthetic agent token): `scripts/phase31-test.mjs` → **live 71/71** (run before the Orca bots were enabled), **local 76/76** (final version, with registry-aware assertions). Live runs are now refused unless the ledger is paused or the operator opts in, because enabled bots would claim the synthetic steps. It covers:
+**Mock** (rule-based planner and a synthetic agent token): `scripts/phase31-test.mjs` → **live 71/71** (run before the Orca bots were enabled), **local 77/77** (final version, with registry-aware assertions and a runner-label trust regression). Live runs are now refused unless the ledger is paused or the operator opts in, because enabled bots would claim the synthetic steps. It covers:
 - all 5 acceptance requests: intent, decomposition, capability routing, registered action, external-effect blocking, manual parking, zero-spend constraint;
 - ambiguous request → `needs_info`; injection-style text cannot add effects;
 - dependency follow-up with result hand-over; failure propagation; duplicate events;
