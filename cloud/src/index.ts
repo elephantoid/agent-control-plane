@@ -5,7 +5,7 @@ import { DurableObject } from "cloudflare:workers";
 import SCHEMA from "../../migrations/0001_ledger.sql";
 import SCHEMA_V2 from "../../migrations/0002_assignee_audit.sql";
 import SCHEMA_V3 from "../../migrations/0003_requests_mailbox.sql";
-import { catalog, rulesPropose, matchPack, movesMoney, directRisk, validate, inputGate, reviewVerdict, decodeStrings, WRITERS, type Plan } from "./planner";
+import { catalog, rulesPropose, matchPack, movesMoney, directRisk, validate, inputGate, reviewVerdict, decodeStrings, WRITERS, GATED, type Plan } from "./planner";
 import REGISTRY from "../../config/agents.json"; // single source of truth shared with src/ledger.rs
 import { DASHBOARD_HTML, DASHBOARD_JS } from "./dashboard";
 
@@ -741,7 +741,7 @@ export class Ledger extends DurableObject<Env> {
       return !!ap && !ap.used_attempt && ap.expires_at >= Math.floor(Date.now() / 1000)
         && ap.args_digest === r.args_digest && ap.inputs_digest === this.approvalPayload(taskId).digest;
     }
-    if (!WRITERS.has(r.assignee) || !this.one("SELECT 1 AS x FROM task_deps WHERE task_id=?", taskId)) return true;
+    if (!GATED.has(r.assignee) || !this.one("SELECT 1 AS x FROM task_deps WHERE task_id=?", taskId)) return true;
     if (!String(r.reason ?? "").startsWith("input_gate:passed")) return false;
     const want = String(r.reason).split("|digest=")[1];
     return !!want && want === this.inputsDigestSync(taskId); // no digest ⇒ not approved (fail closed)
@@ -754,7 +754,7 @@ export class Ledger extends DurableObject<Env> {
   /** Idempotent: decides once per ready task; the decision is kept in `reason` (input_gate:*). */
   gate(taskId: string, t: number) {
     const r = this.one<any>("SELECT state, assignee, reason, request_id FROM tasks WHERE id=?", taskId);
-    if (!r || r.state !== "queued" || !WRITERS.has(r.assignee)) return;
+    if (!r || r.state !== "queued" || !GATED.has(r.assignee)) return;
     if (!this.one("SELECT 1 AS x FROM task_deps WHERE task_id=?", taskId)) return;          // no upstream output
     const prev = String(r.reason ?? "");
     if (prev.startsWith("approved:")) return; // owner reviewed these exact inputs; gateOk checks the binding

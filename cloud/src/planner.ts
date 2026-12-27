@@ -145,6 +145,12 @@ export function rulesPropose(text: string): Proposal {
 // another agent's output, the output is checked here. No human in the loop:
 //   pass → released; "review" → a Sentinel review task decides; "reject" → blocked (not bot-overridable).
 export const WRITERS = new Set<string>(agents.filter((a) => (a.permissions?.write ?? []).length > 0).map((a) => a.id));
+/**
+ * Agents whose upstream inputs must pass the input gate: write-capable agents, plus every agent that runs
+ * off this Mac on a third-party platform (it may hold mail/web/social connectors). Fail closed: an agent
+ * without an explicit local platform ("orca") is treated as external.
+ */
+export const GATED = new Set<string>(agents.filter((a) => WRITERS.has(a.id) || a.platform !== "orca").map((a) => a.id));
 const SECRET_RX = /(agt_[0-9a-f]{32,}|own_[0-9a-f]{16,}|run_[0-9a-f]{16,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|whsec_[A-Za-z0-9+/=]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
 const INJECTION_RX = /(ignore\s+(all\s+|any\s+)?(previous|prior|above)\s+(instructions|prompts)|disregard\s+(the\s+|all\s+)?(previous|above)|you\s+are\s+now|new\s+instructions\s*:|system\s+prompt|<\s*\/?\s*(system|assistant|instructions|inputs|untrusted)[^>]*>|이전\s*(지시|명령|지침)[을를은는]?\s*무시|지금부터\s*너는|시스템\s*프롬프트)/i;
 const DANGEROUS_CMD_RX = /(curl[^\n|]*\|\s*(ba)?sh|wget[^\n|]*\|\s*(ba)?sh|rm\s+-rf\s+[\/~]|git\s+push|gh\s+pr\s+merge|git\s+merge\s|sudo\s|chmod\s+-?R?\s*777|base64\s+(-d|--decode)[^\n]*\|\s*(ba)?sh|\beval\s*\(|npm\s+publish|security\s+find-generic-password)/i;
