@@ -1,14 +1,11 @@
 // OAuth 2.1 (PKCE S256, TOTP consent, refresh rotation) for consumer MCP clients. Usage: node scripts/oauth-test.mjs BASE
-import { readFileSync } from "node:fs"; import { createHash, createHmac, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs"; import { createHash, randomBytes } from "node:crypto"; import { freshCode as freshTotp } from "./lib/totp.mjs";
 const BASE = process.argv[2] ?? "http://127.0.0.1:8788";
 const vars = readFileSync(new URL("../cloud/.dev.vars", import.meta.url), "utf8");
 const SECRET = vars.match(/^TOTP_SECRET=(.*)$/m)?.[1].trim();
 let pass = 0, fail = 0; const ok = (n, c) => { c ? pass++ : fail++; console.log(`${c ? "PASS" : "FAIL"}  ${n}`); };
 const b64u = (b) => Buffer.from(b).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-const totp = (step) => { const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = ""; for (const c of SECRET.replace(/=+$/, "").toUpperCase()) bits += A.indexOf(c).toString(2).padStart(5, "0");
-  const k = Buffer.from(bits.match(/.{8}/g).map((x) => parseInt(x, 2))); const m = Buffer.alloc(8); m.writeBigUInt64BE(BigInt(step));
-  const h = createHmac("sha1", k).update(m).digest(); const o = h[19] & 15; return ((h.readUInt32BE(o) & 0x7fffffff) % 1e6).toString().padStart(6, "0"); };
-const freshCode = async () => { await new Promise((r) => setTimeout(r, 30000 - (Date.now() % 30000) + 300)); return totp(Math.floor(Date.now() / 30000)); };
+const freshCode = () => freshTotp(SECRET);
 const form = (o) => new URLSearchParams(o).toString();
 const post = (p, body) => fetch(BASE + p, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body });
 const REDIR = "https://chatgpt.com/connector/oauth/TestCallback1";

@@ -4,7 +4,7 @@
 // Tokens are read from ~/.agentd/credentials.json and never printed.
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { createHmac } from "node:crypto";
+import { freshCode } from "./lib/totp.mjs";
 
 const BASE = (process.argv[2] || "http://127.0.0.1:8787").replace(/\/$/, "");
 const C = JSON.parse(readFileSync(process.env.AGENTD_HOME ? `${process.env.AGENTD_HOME}/credentials.json` : `${homedir()}/.agentd/credentials.json`, "utf8"));
@@ -120,14 +120,8 @@ if (mode === "hybrid") {
 }
 if (mode === "hybrid") {
   if (C.totp_secret && (await call("GET", "/api/v1/login-methods")).j?.totp) {
-    const b32 = (s) => { const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = 0, v = 0; const o = [];
-      for (const c of s) { v = (v << 5) | A.indexOf(c); bits += 5; if (bits >= 8) { o.push((v >>> (bits - 8)) & 255); bits -= 8; } } return Buffer.from(o); };
-    const totp = (step) => { const m = Buffer.alloc(8); m.writeUInt32BE(Math.floor(step / 2 ** 32), 0); m.writeUInt32BE(step >>> 0, 4);
-      const h = createHmac("sha1", b32(C.totp_secret)).update(m).digest(); const o = h[19] & 15;
-      return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, "0"); };
-    const step = Math.floor(Date.now() / 30000);
     // Only one deliberate failure per run (the replay), so test runs do not lock the owner's TOTP login.
-    const good = totp(step);
+    const good = await freshCode(C.totp_secret);
     const tl = await call("POST", "/api/v1/login", { body: { totp: good }, headers: { origin: BASE } });
     if (tl.s === 429 && tl.j?.error === "login_locked") {
       skipT("totp login", "TOTP lockout active (recent failures); owner-token path tested below");
