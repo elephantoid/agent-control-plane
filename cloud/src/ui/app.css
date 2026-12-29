@@ -784,3 +784,68 @@ details.card > summary::-webkit-details-marker { display: none; }
   .topbar-right { gap: 6px; }
 }
 @media (max-width: 768px) { .detail-pane { bottom: calc(var(--bottomnav-h) + var(--health-h)); z-index: 60; } }
+
+/* ===== Design upgrade (docs/design/): triage-first home, one-line rows, agent roster, focus, hierarchy ===== */
+:root {
+  --focus-ring: #C8C8CE;     /* 12.1:1 on --bg-chrome, 11.7:1 on --bg-card, 8.5:1 on a warn tile */
+  --fs-value: 22px;          /* glance numbers */
+  --fs-section: 13px;        /* section headings: above card titles (12px), below the value */
+}
+/* Focus: one ring for every control, including inputs that previously only shifted their border (1.3:1). */
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.input:focus-visible, .select:focus-visible, .cmd-input:focus-visible, .totp-box:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-color: var(--text-secondary); }
+.list-row:focus-visible, .glance-tile:focus-visible, .table-wrap:focus-visible { outline-offset: -2px; }
+
+/* Hierarchy: section headings read before card content. */
+.section-title:lang(ko) { font-size: var(--fs-section); color: var(--text-primary); }
+
+/* Glance bar — four tiles, quiet at zero, tinted only when the owner must act. */
+.glance { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.glance-tile {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0;
+  padding: 10px 12px; text-align: left; min-height: 78px;
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); color: var(--text-primary);
+}
+.glance-tile:hover { border-color: var(--border-strong); }
+.glance-tile.glance-attn.st-warn   { border-color: var(--bd-warn);   background: linear-gradient(var(--bg-warn), var(--bg-warn)), var(--bg-card); }
+.glance-tile.glance-attn.st-danger { border-color: var(--bd-danger); background: linear-gradient(var(--bg-danger), var(--bg-danger)), var(--bg-card); }
+.glance-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); }
+.glance-value { font-size: var(--fs-value); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.glance-sub { font-size: 11px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+
+/* One-line list rows (inbox): badge · title · meta. Replaces header+body cards that repeated the kind label. */
+.row-list { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); overflow: hidden; }
+.list-row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px;
+  padding: 9px 12px; min-height: 44px; border-top: 1px solid var(--border); cursor: pointer;
+}
+.list-row:first-child { border-top: 0; }
+.list-row:hover { background: var(--bg-elevated); }
+.list-row.selected { background: var(--bg-elevated); box-shadow: inset 2px 0 0 var(--text-secondary); }
+.list-row-main { display: flex; flex-direction: column; min-width: 0; }
+.list-row-title { font-size: 12.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list-row-meta { font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
+
+/* Agent roster */
+.roster th[scope="row"] { font-family: var(--font-sans); text-transform: none; letter-spacing: 0; font-size: 12px; color: var(--text-primary); background: transparent; white-space: nowrap; }
+.roster td { white-space: nowrap; }
+.roster .roster-task { white-space: normal; min-width: 160px; }
+.roster th[scope="col"]:lang(ko) { font-family: var(--font-sans); letter-spacing: 0; font-size: 11px; }
+
+@media (max-width: 768px) {
+  .glance { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .glance-tile { min-height: 72px; }
+  .list-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "main main" "badge meta"; row-gap: 6px; }
+  .list-row-badge { grid-area: badge; }
+  .list-row-main { grid-area: main; }
+  .list-row-meta { grid-area: meta; text-align: right; overflow: hidden; text-overflow: ellipsis; }
+  .list-row-title { white-space: normal; font-size: 14px; }
+}
+tr:last-child th[scope="row"] { border-bottom: none; }
+@media (max-width: 768px) {
+  /* Health strip: fit all six counts at 390px instead of clipping the last two (the glance bar carries the headline). */
+  .health-strip { padding: 0 10px; }
+  .health-items { gap: 9px; }
+  .health-items > .fw-600 { display: none; }
+}
+.health-strip:focus-visible { outline-offset: -2px; }

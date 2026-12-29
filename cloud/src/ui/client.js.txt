@@ -89,6 +89,19 @@
   function hhmm(t) { return t ? new Date(t * 1000).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—"; }
   function short(id) { return String(id || "").slice(0, 12); }
 
+  /* Agent status, shared by the home glance bar, the roster table and the detail cards.
+   * Executability comes from the registry; liveness only from signals the server saw (pull / check-in). */
+  function agentExec(a) {
+    return a.enabled ? (a.status === "VERIFIED_SCHEDULED" ? ["succeeded", "자동 · 검증됨"] : ["running", "자동 · 연결됨(실행 미검증)"]) : ["blocked", "수동 · " + a.status];
+  }
+  function agentSignal(a) {
+    var at = Math.max(a.last_pull || 0, a.last_checkin || 0);
+    if (!at) return { cls: "off", label: "신호 없음", at: 0 };
+    // Fresh = within two scheduled wake-ups (or 30 min when the server does not know the schedule).
+    var win = Math.max(180, (a.poll_interval_min ? a.poll_interval_min * 2 : 30) * 60);
+    return now() - at <= win ? { cls: "success", label: "최근 신호", at: at } : { cls: "unknown", label: "조용함", at: at };
+  }
+
   /* Domain workspaces are a client-side view over capability tags / packs (no extra backend). */
   var DOMAINS = [
     { id: "engineering", name: "Engineering", ko: "개발", caps: ["design", "code", "review", "development"], hint: "저장소 분석·구현·리뷰" },
@@ -319,13 +332,39 @@
         el("span", { class: "xs mut mono", text: (r.planner || "planner …") + " · " + ago(r.updated_at) })])
     ], { click: function () { go("request", { requestId: r.id }); } });
   }
+  /* Glance bar: the four things an operator checks first. Each tile is a button into the view that resolves it.
+   * Numbers stay in text ink; status is carried by the dot + label (never colour alone). Zero = quiet. */
+  function glanceBar() {
+    var d = S.d, c = { danger: 0, unknown: 0, info: 0, queued: 0 };
+    d.tasks.forEach(function (t) { if (t.state === "cancelled") return; var k = stClass(t.state, t.reason); if (k in c) c[k]++; });
+    var owner = inboxItems().filter(function (x) { return x.kind !== "effect" || x.ready; }).length;
+    var live = d.agents.filter(function (a) { return agentSignal(a).cls === "success"; }).length;
+    var stuck = c.danger + c.unknown;
+    var tiles = [
+      { key: "owner", label: "오너 확인 대기", value: owner, cls: owner ? "warn" : "off", attn: owner > 0, sub: owner ? "승인·질문·수동 처리" : "없음", go: function () { go("inbox"); } },
+      { key: "stuck", label: "막힌 작업", value: stuck, cls: stuck ? "danger" : "off", attn: stuck > 0, sub: "차단·실패 " + c.danger + " · 결과 불명 " + c.unknown, go: function () { S.taskFilter = "stuck"; go("work"); } },
+      { key: "run", label: "실행 중", value: c.info, cls: c.info ? "info" : "off", sub: "대기열 " + c.queued, go: function () { S.taskFilter = "active"; go("work"); } },
+      { key: "agents", label: "에이전트 신호", value: live + "/" + d.agents.length, cls: live ? "success" : "off", sub: "최근 pull·check-in 기준", go: function () { go("agents"); } }
+    ];
+    return el("div", { class: "glance", role: "group", "aria-label": "지금 상황 요약" }, tiles.map(function (x) {
+      return el("button", { type: "button", class: "glance-tile" + (x.attn ? " glance-attn st-" + x.cls : ""), onclick: x.go,
+        "aria-label": x.label + " " + x.value + " — " + x.sub }, [
+        el("span", { class: "glance-label" }, [el("span", { class: "dot dot-" + x.cls }), x.label]),
+        el("span", { class: "glance-value", text: String(x.value) }),
+        el("span", { class: "glance-sub", text: x.sub })
+      ]);
+    }));
+  }
   function viewHome() {
     var w = el("div", { class: "stack" });
-    w.appendChild(commandBox());
+    w.appendChild(glanceBar());
     var items = inboxItems().filter(function (x) { return x.kind !== "effect" || x.ready; });
     w.appendChild(section("오너 확인 필요 (" + items.length + ")", el("button", { type: "button", class: "btn btn-sm", text: "승인함 열기", onclick: function () { go("inbox"); } })));
     if (!items.length) w.appendChild(el("div", { class: "empty", text: "지금 확인할 항목이 없습니다." }));
-    items.slice(0, 4).forEach(function (it) { w.appendChild(inboxCard(it)); });
+    else w.appendChild(el("div", { class: "row-list" }, items.slice(0, 5).map(function (it) { return inboxCard(it); })));
+    if (items.length > 5) w.appendChild(el("button", { type: "button", class: "btn btn-sm", style: "align-self:flex-start", text: "나머지 " + (items.length - 5) + "건 보기", onclick: function () { go("inbox"); } }));
+    w.appendChild(section("새 요청"));
+    w.appendChild(commandBox());
     w.appendChild(section("최근 요청"));
     if (!S.reqs.length) w.appendChild(el("div", { class: "empty", text: "아직 요청이 없습니다. 위에 자연어로 적어 보세요." }));
     S.reqs.slice(0, 5).forEach(function (r) { w.appendChild(requestCard(r)); });
@@ -342,16 +381,21 @@
   }
 
   /* ---------- Inbox ---------- */
+  /* One line per item: kind badge · title · who/where · age. The kind label is shown once (badge), not twice. */
   function inboxCard(it) {
-    var t = it.t, title, sub, b;
-    if (it.kind === "clarify") { title = vis(it.r.text).slice(0, 100); sub = "planner가 더 많은 정보를 요청했습니다"; b = badge("needs_info"); }
-    else if (it.kind === "native" || it.kind === "question") { title = t ? vis(t.title) : it.a.action; sub = it.a.action + " · " + short(it.a.task_id); b = badge(it.kind === "native" ? "waiting_approval" : "waiting_input"); }
-    else { title = vis(t.title); sub = (t.assignee || "미배정") + " · " + (t.step || t.action); b = badge(t.state, t.reason, KIND_LABEL[it.kind]); }
+    var t = it.t, title, sub, b, at;
+    if (it.kind === "clarify") { title = vis(it.r.text).slice(0, 100); sub = "planner 추가 정보 요청"; b = badge("needs_info"); at = it.r.updated_at; }
+    else if (it.kind === "native" || it.kind === "question") { title = t ? vis(t.title) : it.a.action; sub = (t && t.assignee || "runner") + " · " + it.a.action; b = badge(it.kind === "native" ? "waiting_approval" : "waiting_input", "", KIND_LABEL[it.kind]); at = t && t.updated_at; }
+    else { title = vis(t.title); sub = (t.assignee || "미배정") + " · " + (t.step || t.action); b = badge(t.state, t.reason, KIND_LABEL[it.kind]); at = t.updated_at; }
     var sel = S.sel === it.key;
-    return card([el("span", { class: "fw-600 sm", text: title }), el("span", { class: "xs mono mut", text: KIND_LABEL[it.kind] })], [
-      el("div", { class: "row-between" }, [b, el("span", { class: "xs mut mono", text: sub })]),
-      it.kind === "effect" && !it.ready ? el("div", { class: "xs mut", text: "선행 단계가 끝나면 승인할 수 있습니다 (결과를 본 뒤 승인)." }) : null
-    ], { cls: sel ? "selected" : "", click: function () { if (S.sel !== it.key) { S.totp = ""; S.totpFor = ""; } S.sel = it.key; render(true); openDetail(); } });
+    var open = function () { if (S.sel !== it.key) { S.totp = ""; S.totpFor = ""; } S.sel = it.key; render(true); openDetail(); };
+    return el("div", { class: "list-row clickable" + (sel ? " selected" : ""), role: "button", tabindex: "0", "aria-current": sel ? "true" : null, onclick: open,
+      onkeydown: function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } } }, [
+      el("span", { class: "list-row-badge" }, b),
+      el("span", { class: "list-row-main" }, [el("span", { class: "list-row-title", text: title }),
+        it.kind === "effect" && !it.ready ? el("span", { class: "xs mut", text: "선행 단계가 끝나면 승인할 수 있습니다 (결과를 본 뒤 승인)." }) : null]),
+      el("span", { class: "list-row-meta mono", text: sub + (at ? " · " + ago(at) : "") })
+    ]);
   }
   function viewInbox() {
     var w = el("div", { class: "stack" }), items = inboxItems();
@@ -361,7 +405,7 @@
       var xs = items.filter(function (x) { return x.kind === k; });
       if (!xs.length) return;
       w.appendChild(el("h3", { class: "nav-label inbox-group", style: "padding:10px 0 2px", text: KIND_LABEL[k] + " · " + xs.length }));
-      xs.forEach(function (it) { w.appendChild(inboxCard(it)); });
+      w.appendChild(el("div", { class: "row-list" }, xs.map(function (it) { return inboxCard(it); })));
     });
     return w;
   }
@@ -537,7 +581,8 @@
       t.reason ? el("div", { class: "xs sec", text: "사유: " + t.reason }) : null
     ];
     if (t.result) body.push(visNode(t.result.text != null ? t.result.text : JSON.stringify(t.result, null, 1), "payload-box result-box"));
-    var c = card([el("span", { class: "fw-500 sm", text: vis(t.title) }), null], body);
+    var k = stClass(t.state, t.reason);
+    var c = card([el("span", { class: "fw-500 sm", text: vis(t.title) }), null], body, { cls: t.state !== "cancelled" && (k === "danger" || k === "warn" || k === "unknown") ? "accent-" + k : "" });
     taskActions(c.querySelector(".card-body"), t);
     return c;
   }
@@ -546,7 +591,7 @@
     w.appendChild(section("요청 · 계획 (" + S.reqs.length + ")"));
     if (!S.reqs.length) w.appendChild(el("div", { class: "empty", text: "요청이 없습니다." }));
     S.reqs.forEach(function (r) { w.appendChild(requestCard(r)); });
-    var filters = [["active", "진행 중"], ["attention", "확인 필요"], ["done", "끝남"], ["all", "전체"]];
+    var filters = [["active", "진행 중"], ["stuck", "막힘"], ["attention", "확인 필요"], ["done", "끝남"], ["all", "전체"]];
     var chips = el("div", { class: "chip-row", role: "tablist" }, filters.map(function (f) {
       return el("button", { type: "button", class: "chip" + (S.taskFilter === f[0] ? " active" : ""), role: "tab", "aria-selected": S.taskFilter === f[0] ? "true" : "false", text: f[1], onclick: function () { S.taskFilter = f[0]; render(true); } });
     }));
@@ -554,6 +599,7 @@
     var list = S.d.tasks.filter(function (t) {
       var k = stClass(t.state, t.reason);
       if (S.taskFilter === "active") return ["queued", "leased", "running"].indexOf(t.state) >= 0;
+      if (S.taskFilter === "stuck") return t.state !== "cancelled" && (k === "danger" || k === "unknown");
       if (S.taskFilter === "attention") return k === "warn" || k === "danger" || k === "unknown";
       if (S.taskFilter === "done") return t.state === "succeeded" || t.state === "cancelled";
       return true;
@@ -629,9 +675,11 @@
         [el("div", { class: "xs mut", text: "마지막 heartbeat " + ago(r.last_seen) + " · 3분 넘게 없으면 응답 없음으로 표시" })]));
     });
     w.appendChild(section("에이전트 (" + d.agents.length + ")", el("span", { class: "xs mut", text: "실행 가능 여부는 등록·검증 상태 기준" })));
+    w.appendChild(agentRoster(d.agents));
+    w.appendChild(section("에이전트 상세"));
     var g = el("div", { class: "agent-grid" });
     d.agents.forEach(function (a) {
-      var exec = a.enabled ? (a.status === "VERIFIED_SCHEDULED" ? ["succeeded", "자동 · 검증됨"] : ["running", "자동 · 연결됨(실행 미검증)"]) : ["blocked", "수동 · " + a.status];
+      var exec = agentExec(a);
       var kv = [
         "플랫폼", a.platform,
         "연결", a.connection ? a.connection.auth.split(";")[0] : (a.status === "UNVERIFIED" ? "미연결 · 미검증" : "로컬 runner 경유"),
@@ -649,6 +697,26 @@
     });
     w.appendChild(g);
     return w;
+  }
+
+  /* Roster: one row per agent so liveness, load and executability are comparable at a glance.
+   * Attention first: current work / queued, then signal freshness; ties keep registry order. */
+  function agentRoster(list) {
+    var rank = function (a) { var sg = agentSignal(a).cls; return (a.current_task ? 0 : a.queued ? 1 : 2) * 3 + (sg === "success" ? 0 : sg === "unknown" ? 1 : 2); };
+    var rows = list.map(function (a, i) { return { a: a, i: i, r: rank(a) }; }).sort(function (x, y) { return x.r - y.r || x.i - y.i; });
+    var head = el("tr", null, ["에이전트", "신호", "실행", "현재 작업", "대기", "가용성"].map(function (h) { return el("th", { scope: "col", text: h }); }));
+    var body = el("tbody", null, rows.map(function (x) {
+      var a = x.a, sg = agentSignal(a), ex = agentExec(a);
+      return el("tr", null, [
+        el("th", { scope: "row", class: "roster-id" }, [el("span", { class: "fw-600", text: a.id }), el("span", { class: "xs mut", text: " " + a.role })]),
+        el("td", null, el("span", { class: "signal-dots" }, [el("span", { class: "dot dot-" + sg.cls }), sg.label + (sg.at ? " · " + ago(sg.at) : "")])),
+        el("td", null, badge(ex[0], "", ex[1])),
+        el("td", { class: "roster-task" }, a.current_task ? vis(a.current_task.title).slice(0, 48) + " (" + (STATE_KO[a.current_task.state] || a.current_task.state) + ")" : el("span", { class: "mut", text: "없음" })),
+        el("td", { class: "mono" }, String(a.queued || 0)),
+        el("td", { class: "sec" }, a.availability ? a.availability.status : "—")
+      ]);
+    }));
+    return el("div", { class: "table-wrap", role: "region", "aria-label": "에이전트 상태 표", tabindex: "0" }, el("table", { class: "roster" }, [el("thead", null, head), body]));
   }
 
   /* ---------- Domain workspace ---------- */
