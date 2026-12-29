@@ -32,6 +32,8 @@
 | | `--font-mono` | ui-monospace 계열 | ID · digest · 수치 · 영문 라벨 |
 | 치수 | `--topbar-h` 50 · `--sidebar-w` 228 · `--detail-w` 390 · `--health-h` 36 · `--bottomnav-h` 58 | px | 셸 |
 | 모서리 | `--radius` 8 · `--radius-sm` 5 | px | 카드 / 버튼·입력 |
+| 포커스 | `--focus-ring` | `#C8C8CE` | 모든 컨트롤의 2 px 링 (배경 대비 8.5–12.6:1) |
+| 크기 | `--fs-value` 22 · `--fs-section` 13 | px | 요약 수치 / 섹션 제목 (카드 제목보다 위) |
 
 ## 3. 타이포그래피
 
@@ -57,11 +59,11 @@ topbar ─ brand · POLL pill(남은 초 / 갱신 중 / 연결 오류 / 탭 숨�
 shell
  ├ sidebar ─ nav(홈·승인함·업무·에이전트·더보기, 승인함 대기 수) · 도메인 8개(진행 중 건수)
  ├ center ─ paused-banner(실제 범위 문구) · err-banner(통신 실패) · view
- │   ├ 홈: 명령 카드(자연어) · 오너 확인 필요 · 최근 요청 · 도메인 그리드
+ │   ├ 홈: 상황 요약 4칸(glance) · 오너 확인 필요(한 줄 행) · 새 요청(명령 카드) · 최근 요청 · 도메인 그리드
  │   ├ 승인함: 종류별 그룹 → inbox card
- │   ├ 업무: 요청 카드 · 태스크 필터 칩 · task card · 수동 태스크(등록 Action)
+ │   ├ 업무: 요청 카드 · 태스크 필터 칩(진행 중·막힘·확인 필요·끝남·전체) · task card(막힘·대기는 accent-*) · 수동 태스크(등록 Action)
  │   ├ 요청 상세: 원문 · 9단계 파이프라인 · 계획(목표·완료 조건·경고) · 단계 타임라인(배정 근거)
- │   ├ 에이전트: runner 카드 · agent 카드(kv 10행)
+ │   ├ 에이전트: runner 카드 · 에이전트 표(roster) · agent 카드(kv 10행, "상세")
  │   ├ 도메인: 담당 가능 에이전트 · 명령 카드 · 요청 · 개별 태스크
  │   └ 더보기: 세션 · 일시정지 범위 · 로그인 시도 · 감사 로그
  ├ detail ─ 종류별 상세(아래 7절)
@@ -70,7 +72,7 @@ bottom nav (≤768)
 toast (role=status)
 ```
 
-기본 블록: `card`(header/body), `badge.st-*`, `dot-*`, `tag-neutral`, `chip`, `btn` / `btn-sm` / `btn-approve` / `btn-reject`, `payload-box` (+`payload-full`), `u-marker`, `totp-grid`, `kv`, `pipeline`, `warn-banner`, `empty`.
+기본 블록: `glance-tile`, `row-list`/`list-row`, `roster`(table-wrap), `card`(header/body), `badge.st-*`, `dot-*`, `tag-neutral`, `chip`, `btn` / `btn-sm` / `btn-approve` / `btn-reject`, `payload-box` (+`payload-full`), `u-marker`, `totp-grid`, `kv`, `pipeline`, `warn-banner`, `empty`.
 
 ## 6. 내비게이션
 
@@ -84,6 +86,8 @@ toast (role=status)
 - 에이전트 상태는 두 축을 나눠 보인다.
   - **실행 가능성**(registry): `자동·검증됨`(VERIFIED_SCHEDULED) / `자동·연결됨(실행 미검증)`(CONNECTED) / `수동·<status>`
   - **생존 신호**: 마지막 pull(runner 표), 마지막 check-in(agent_seen), 가용성 보고, 현재 작업, 대기 업무
+  - 요약·표의 신호 점(`agentSignal`): `max(last_pull, last_checkin)` 이 `max(3분, 2 × poll_interval_min)`(모르면 30분) 안이면 "최근 신호", 넘으면 "조용함"(경고 아님), 기록 없으면 "신호 없음"
+- 홈 상황 요약: 숫자는 본문색, 상태는 점+라벨. 0이면 회색, 오너 확인·막힘이 있을 때만 상태색 틴트. 비용은 서버가 수집하지 않아 표시하지 않는다 ([design/dashboard-upgrade.md](design/dashboard-upgrade.md))
 - 예약 실행은 서버가 아는 `poll_interval_min` 만 보인다. 외부 앱 자체 스케줄은 "서버에서 확인 불가"로 적는다.
 
 ## 8. 상호작용 — 확인 종류 네 가지 + 보조 두 가지
