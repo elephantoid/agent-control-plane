@@ -5,7 +5,8 @@
 // NOTE: registers throwaway sentinel (and forge/atlas, revoked at the end) mailbox tokens. On a live ledger, re-run
 // `agentd agent-token issue --agent sentinel --url <URL>` afterwards.
 import { readFileSync } from "node:fs";
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { freshCode } from "./lib/totp.mjs";
 import { homedir } from "node:os";
 
 const BASE = (process.argv[2] || "http://127.0.0.1:8787").replace(/\/$/, "");
@@ -318,18 +319,12 @@ ok("MCP without token 401", (await call("POST", "/api/v1/mcp", { body: { jsonrpc
 
 // --- Owner approval of external effects (dashboard flow, TOTP step-up)
 {
-  const b32 = (x) => { const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = 0, v = 0; const o = [];
-    for (const c of x) { v = (v << 5) | A.indexOf(c); bits += 5; if (bits >= 8) { o.push((v >>> (bits - 8)) & 255); bits -= 8; } } return Buffer.from(o); };
-  const code = (step) => { if (!C.totp_secret) return ""; const m = Buffer.alloc(8); m.writeUInt32BE(Math.floor(step / 2 ** 32), 0); m.writeUInt32BE(step >>> 0, 4);
-    const h = createHmac("sha1", b32(C.totp_secret)).update(m).digest(); const o = h[19] & 15; return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, "0"); };
-  // Step-up codes are single use (also across runs): try the ±1 window, else wait for the next 30 s step.
+  // Step-up codes are single use and shared with login (also across runs): freshCode waits for an unused step.
   const approve = async (id, totp) => {
     const view = (await call("GET", `/api/v1/tasks?id=${id}`, { tok: O })).j?.task?.approval_view;
     const send = (c) => call("POST", "/api/v1/decisions", { tok: O, body: { task_id: id, kind: "approve_effect", totp: c, inputs_digest: digestFor[id] ?? view?.inputs_digest } });
     if (totp !== undefined || !C.totp_secret) return send(totp ?? "");
-    // codes are shared with login and single use: always wait for a step nobody has used yet
-    await new Promise((res) => setTimeout(res, 30000 - (Date.now() % 30000) + 300));
-    return send(code(Math.floor(Date.now() / 30000)));
+    return send(await freshCode(C.totp_secret));
   };
   const tok = {};
   for (const a of ["atlas", "forge"]) { tok[a] = "agt_" + randomBytes(32).toString("hex");
