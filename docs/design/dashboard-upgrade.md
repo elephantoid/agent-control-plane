@@ -104,3 +104,14 @@
 > **남은 것**: 비용은 서버가 수집하지 않아 표시하지 않음 (백엔드 작업 필요). 에이전트 "최근 신호" 기준은 휴리스틱. 배포는 별도 승인 후 `wrangler deploy` (스키마 변경 없음, `wrangler rollback` 으로 원복 가능).
 >
 > 🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+## 9. 후속 수정 (fix/dashboard-nits, Sentinel 지적 3건)
+
+| # | 문제 | 수정 | 회귀 검사 |
+|---|---|---|---|
+| 1 | `input_gate:` 보류 태스크가 `stClass` 에서 danger → "막힌 작업"과 "오너 확인 대기"에 이중 집계 | 승인함과 같은 술어 `isGateHold()` 로 warn 분류. 헬스 스트립에서도 "차단·실패" → "대기·승인"으로 옮겨 셈 | `scripts/ui-logic-test.mjs` (gate reason 4종, taskTally, 이중 집계 없음) |
+| 2 | "에이전트 신호 n/m" 분모에 `enabled:false`(gemini) 포함 | `signalTally()` — 분자·분모 모두 자동 실행 대상만. 제외 수는 부제에 "수동 N 제외" | 같은 파일 (fixture + `config/agents.json` 분모 = enabled 수) |
+| 3a | 모바일 에이전트 표 가로 스크롤 단서 없음 | 가려진 쪽 가장자리에만 페이드 (`.table-scroll.more-left/right`, 스크롤·리사이즈 때 갱신). 포커스 링은 바깥 래퍼로 옮겨 페이드에 가리지 않음 (`:has` 미지원 브라우저는 기존 링 유지) | 스크린샷 + axe |
+| 3b | 승인함 행이 `div role=button` + `aria-current` | 네이티브 `<button>` (Enter/Space 기본 동작, 수동 keydown 제거). `aria-current="true"` 는 "상세 창이 보여 주는 항목"이라는 뜻으로 유지 (사이드 nav 와 같은 규칙), `aria-controls="detailPane"` 추가 | 같은 파일 (정적 검사) + axe (선택 상태 포함) |
+
+스크린샷: `docs/design/screenshots/nits-{before,after}-{desktop-home,mobile-home,mobile-agents,desktop-inbox-focus}.png`, `nits-after-mobile-agents-{scrolled,focus}.png`.

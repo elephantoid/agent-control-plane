@@ -71,16 +71,37 @@
   var STATE_KO = { queued: "대기", leased: "수임", running: "실행 중", succeeded: "완료", failed: "실패", blocked: "차단",
     waiting_input: "질문 대기", waiting_approval: "승인 대기", outcome_unknown: "결과 불명", cancelled: "취소",
     planning: "계획 중", planned: "계획됨", needs_info: "추가 정보 필요", rejected: "거부됨" };
+  /* ui-logic:begin — pure helpers (no DOM, no S). scripts/ui-logic-test.mjs runs this block in Node. */
+  /* A task held by the input gate (rejected, or waiting for the reviewer) is owner work: it is listed in the
+   * inbox ("입력 검사 차단") and therefore warn, never danger — otherwise the glance bar counts it twice. */
+  function isGateHold(state, reason) {
+    reason = String(reason || "");
+    return state === "blocked" && reason.indexOf("input_gate:") === 0 && reason.indexOf("input_gate:passed") !== 0;
+  }
   function stClass(state, reason) {
     reason = String(reason || "");
     if (state === "succeeded") return "success";
     if (state === "running" || state === "leased" || state === "planning") return "info";
     if (state === "waiting_input" || state === "waiting_approval" || state === "needs_info") return "warn";
     if (state === "blocked" && /^(approval_required|manual_required|approved:)/.test(reason)) return "warn";
+    if (isGateHold(state, reason)) return "warn";
     if (state === "blocked" || state === "failed" || state === "rejected") return "danger";
     if (state === "outcome_unknown") return "unknown";
     return "queued";
   }
+  /* Glance-bar task counts by class; cancelled tasks are not counted. */
+  function taskTally(tasks) {
+    var c = { danger: 0, unknown: 0, info: 0, queued: 0 };
+    tasks.forEach(function (t) { if (t.state === "cancelled") return; var k = stClass(t.state, t.reason); if (k in c) c[k]++; });
+    return c;
+  }
+  /* "에이전트 신호 live/total": only enabled (auto-run) agents. Manual agents (enabled:false) are reported apart,
+   * so the ratio cannot read as "an agent is down" when it was never expected to signal. */
+  function signalTally(agents, isLive) {
+    var on = agents.filter(function (a) { return a.enabled; });
+    return { live: on.filter(isLive).length, total: on.length, manual: agents.length - on.length };
+  }
+  /* ui-logic:end */
   function badge(state, reason, label) {
     var c = stClass(state, reason);
     return el("span", { class: "badge st-" + c }, [el("span", { class: "dot dot-" + c }), label || (STATE_KO[state] || state)]);
@@ -155,7 +176,7 @@
         out.push({ key: "eff:" + t.id, kind: "effect", t: t, ready: ready });
       } else if (t.state === "blocked" && reason.indexOf("manual_required:") === 0) {
         out.push({ key: "man:" + t.id, kind: "manual", t: t });
-      } else if (t.state === "blocked" && reason.indexOf("input_gate:") === 0 && reason.indexOf("input_gate:passed") !== 0) {
+      } else if (isGateHold(t.state, reason)) {
         out.push({ key: "gate:" + t.id, kind: "gate", t: t });
       }
     });
@@ -335,16 +356,15 @@
   /* Glance bar: the four things an operator checks first. Each tile is a button into the view that resolves it.
    * Numbers stay in text ink; status is carried by the dot + label (never colour alone). Zero = quiet. */
   function glanceBar() {
-    var d = S.d, c = { danger: 0, unknown: 0, info: 0, queued: 0 };
-    d.tasks.forEach(function (t) { if (t.state === "cancelled") return; var k = stClass(t.state, t.reason); if (k in c) c[k]++; });
+    var d = S.d, c = taskTally(d.tasks);
     var owner = inboxItems().filter(function (x) { return x.kind !== "effect" || x.ready; }).length;
-    var live = d.agents.filter(function (a) { return agentSignal(a).cls === "success"; }).length;
+    var sig = signalTally(d.agents, function (a) { return agentSignal(a).cls === "success"; }), live = sig.live;
     var stuck = c.danger + c.unknown;
     var tiles = [
       { key: "owner", label: "오너 확인 대기", value: owner, cls: owner ? "warn" : "off", attn: owner > 0, sub: owner ? "승인·질문·수동 처리" : "없음", go: function () { go("inbox"); } },
       { key: "stuck", label: "막힌 작업", value: stuck, cls: stuck ? "danger" : "off", attn: stuck > 0, sub: "차단·실패 " + c.danger + " · 결과 불명 " + c.unknown, go: function () { S.taskFilter = "stuck"; go("work"); } },
       { key: "run", label: "실행 중", value: c.info, cls: c.info ? "info" : "off", sub: "대기열 " + c.queued, go: function () { S.taskFilter = "active"; go("work"); } },
-      { key: "agents", label: "에이전트 신호", value: live + "/" + d.agents.length, cls: live ? "success" : "off", sub: "최근 pull·check-in 기준", go: function () { go("agents"); } }
+      { key: "agents", label: "에이전트 신호", value: live + "/" + sig.total, cls: live ? "success" : "off", sub: (sig.manual ? "수동 " + sig.manual + " 제외 · " : "") + "최근 pull·check-in 기준", go: function () { go("agents"); } }
     ];
     return el("div", { class: "glance", role: "group", "aria-label": "지금 상황 요약" }, tiles.map(function (x) {
       return el("button", { type: "button", class: "glance-tile" + (x.attn ? " glance-attn st-" + x.cls : ""), onclick: x.go,
@@ -389,8 +409,9 @@
     else { title = vis(t.title); sub = (t.assignee || "미배정") + " · " + (t.step || t.action); b = badge(t.state, t.reason, KIND_LABEL[it.kind]); at = t.updated_at; }
     var sel = S.sel === it.key;
     var open = function () { if (S.sel !== it.key) { S.totp = ""; S.totpFor = ""; } S.sel = it.key; render(true); openDetail(); };
-    return el("div", { class: "list-row clickable" + (sel ? " selected" : ""), role: "button", tabindex: "0", "aria-current": sel ? "true" : null, onclick: open,
-      onkeydown: function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } } }, [
+    // Native button (Enter/Space for free); aria-current marks the one item the detail pane shows, as the nav does.
+    return el("button", { type: "button", class: "list-row clickable" + (sel ? " selected" : ""), "aria-current": sel ? "true" : null,
+      "aria-controls": "detailPane", onclick: open }, [
       el("span", { class: "list-row-badge" }, b),
       el("span", { class: "list-row-main" }, [el("span", { class: "list-row-title", text: title }),
         it.kind === "effect" && !it.ready ? el("span", { class: "xs mut", text: "선행 단계가 끝나면 승인할 수 있습니다 (결과를 본 뒤 승인)." }) : null]),
@@ -716,8 +737,19 @@
         el("td", { class: "sec" }, a.availability ? a.availability.status : "—")
       ]);
     }));
-    return el("div", { class: "table-wrap", role: "region", "aria-label": "에이전트 상태 표", tabindex: "0" }, el("table", { class: "roster" }, [el("thead", null, head), body]));
+    var wrap = el("div", { class: "table-wrap", role: "region", "aria-label": "에이전트 상태 표", tabindex: "0", onscroll: function () { scrollEdges(wrap); } },
+      el("table", { class: "roster" }, [el("thead", null, head), body]));
+    requestAnimationFrame(function () { scrollEdges(wrap); });
+    return el("div", { class: "table-scroll" }, wrap);
   }
+  /* Horizontal-scroll cue: fade the edge(s) that hide more columns (narrow screens only ever overflow). */
+  function scrollEdges(w) {
+    var p = w.parentNode, rest = w.scrollWidth - w.clientWidth - w.scrollLeft;
+    if (!p) return;
+    p.classList.toggle("more-left", w.scrollLeft > 1);
+    p.classList.toggle("more-right", rest > 1);
+  }
+  window.addEventListener("resize", function () { Array.prototype.forEach.call(document.querySelectorAll(".table-scroll > .table-wrap"), scrollEdges); });
 
   /* ---------- Domain workspace ---------- */
   function viewDomain() {
