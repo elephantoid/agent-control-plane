@@ -849,3 +849,24 @@ tr:last-child th[scope="row"] { border-bottom: none; }
   .health-items > .fw-600 { display: none; }
 }
 .health-strip:focus-visible { outline-offset: -2px; }
+
+/* ===== Dashboard nits (fix/dashboard-nits) ===== */
+/* Inbox rows are native <button>s now: drop UA button chrome so they look exactly like the former div rows. */
+button.list-row { width: 100%; margin: 0; font: inherit; color: inherit; text-align: left; background: transparent; border: 0; border-top: 1px solid var(--border); border-radius: 0; }
+button.list-row:first-child { border-top: 0; }
+button.list-row:hover, button.list-row.selected { background: var(--bg-elevated); }
+
+/* Roster horizontal-scroll cue: an edge fade appears only on the side that hides columns (toggled by scrollEdges).
+ * The fade sits just inside the 1px border; the keyboard focus ring moves to the outer wrapper so the fade never covers it. */
+.table-scroll { position: relative; border-radius: var(--radius); }
+.table-scroll::before, .table-scroll::after {
+  content: ""; position: absolute; top: 1px; bottom: 1px; width: 40px; z-index: 1;
+  pointer-events: none; opacity: 0; transition: opacity 0.15s;
+}
+.table-scroll::before { left: 1px; border-radius: var(--radius) 0 0 var(--radius); background: linear-gradient(to right, var(--bg-card) 10%, transparent); }
+.table-scroll::after { right: 1px; border-radius: 0 var(--radius) var(--radius) 0; background: linear-gradient(to left, var(--bg-card) 10%, transparent); }
+.table-scroll.more-left::before, .table-scroll.more-right::after { opacity: 1; }
+@supports selector(:has(*)) {
+  .table-scroll > .table-wrap:focus-visible { outline: none; }
+  .table-scroll:has(> .table-wrap:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+}
