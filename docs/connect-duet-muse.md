@@ -76,6 +76,7 @@ pbcopy < ~/.agentd/agents/duet.token   # 클립보드로만 옮긴다. 채팅·�
 - **즉시 깨우기를 할 수 없다.** Claude scheduled task를 바깥에서 시작하는 공식 API를 찾지 못했다. 그래서 지연은 예약 주기만큼 생긴다(매시간이면 최대 1시간). 빨라야 하는 작업은 Orca 봇에게 둔다.
 - 작업이 없어도 매 실행마다 모델이 돈다. Orca 봇처럼 precheck로 건너뛸 수 없다. 기존 구독 사용량 안에서 쓰지만, 빈도는 낮게 잡는다.
 - 예약 작업 개수 상한, 클라우드 작업의 최소 주기: UNVERIFIED
+- **커넥터를 켠 모든 대화가 서버 안내문을 받는다.** 2027-01-01 18:16 KST, 예약 작업이 없는데도 Claude 쪽(Anthropic 망, UA `Claude-User`)에서 duet 토큰으로 probe를 claim·완료했다. 그래서 MCP `initialize` 안내문은 도구 설명만 하고, "사용자나 예약 작업 프롬프트가 ACP 루틴을 시키지 않으면 check-in·claim 하지 않는다"고 적는다. 강제력은 없으므로(모델이 따를 뿐) 실제 차단은 registry `enabled:false`(새 배정 manual_required)가 맡는다. 필요 없는 대화에서는 커넥터를 꺼 둔다.
 
 출처: claude.com/docs/connectors/custom/remote-mcp, support.claude.com 11175166, claude.com/docs/cowork/scheduled-tasks
 
