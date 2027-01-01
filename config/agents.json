@@ -256,7 +256,7 @@
       "interactive_input": "manual_required",
       "auth_status": "connected",
       "last_verified": "2026-12-27T16:00:00Z",
-      "enabled": true,
+      "enabled": false,
       "reason": "Owner identified 2026-12-27: Claude AI agent assistant. RESEARCHED (docs only, not tested): supported_free_candidate. Uses subscription quota (100 API fires/h/account, 30/task); zero cost only with usage credits OFF. Custom MCP connector does not wake Claude. Needs owner approval to create a scheduled task + store fire token as Worker secret. Sources: code.claude.com/docs/en/routines, platform.claude.com/docs/en/api/claude-code/routines-fire",
       "capability_tags": [
         "strategy",
@@ -290,6 +290,11 @@
         "verified_at": "2026-12-27T16:00:00Z",
         "evidence": "owner connected; live ledger shows authenticated MCP calls from the Claude connector after issuance (runners agent:duet)",
         "not_yet_verified": "scheduled pull completing a real task (claim → submit) and its latencies"
+      },
+      "schedule": {
+        "configured": false,
+        "checked_at": "2027-01-01",
+        "note": "Owner checked: no ACP scheduled task exists on this platform (only old Offhand ones). MCP connection works interactively. Re-enable after one scheduled claim→succeeded (docs/connect-duet-muse.md §4)."
       }
     },
     {
@@ -302,7 +307,7 @@
       "interactive_input": "manual_required",
       "auth_status": "connected",
       "last_verified": "2026-12-27T16:04:52Z",
-      "enabled": true,
+      "enabled": false,
       "reason": "RESEARCHED: manual_only. Custom MCP is Business/Enterprise per Help Center and cannot wake ChatGPT; OpenAI API is metered (excluded). Gmail-triggered task workaround UNVERIFIED. Source: help.openai.com/en/articles/10291617, /12584461",
       "capability_tags": [
         "mail",
@@ -340,6 +345,11 @@
         "verified_at": "2026-12-27T16:04:52Z",
         "evidence": "audit oauth_consent + oauth_token_issued 16:04:50/52Z, then MCP calls from ChatGPT",
         "not_yet_verified": "scheduled pull completing a real task (claim → submit) and its latencies"
+      },
+      "schedule": {
+        "configured": false,
+        "checked_at": "2027-01-01",
+        "note": "Owner checked: no ACP scheduled task exists on this platform (only old Offhand ones). MCP connection works interactively. Re-enable after one scheduled claim→succeeded (docs/connect-duet-muse.md §4). ChatGPT Plus: custom MCP may be read-only in scheduled tasks (third-party reports, unverified); claim_task/submit_result are write tools."
       }
     },
     {
@@ -352,7 +362,7 @@
       "interactive_input": "manual_required",
       "auth_status": "connected",
       "last_verified": "2026-12-27T16:14:42Z",
-      "enabled": true,
+      "enabled": false,
       "reason": "Owner identified 2026-12-27: Meta AI agent assistant. Only unofficial reports of scheduled/event-driven background tasks; no official external trigger API or cost terms verified -> manual_only.",
       "capability_tags": [
         "personal",
@@ -387,6 +397,11 @@
         "verified_at": "2026-12-27T16:14:42Z",
         "evidence": "owner-relayed agent_checkin HTTP 200 (agent=muse) with cf-ray; matching MCP POSTs in live tail 16:14:42-45Z",
         "not_yet_verified": "scheduled pull completing a real task (claim → submit) and its latencies"
+      },
+      "schedule": {
+        "configured": false,
+        "checked_at": "2027-01-01",
+        "note": "Owner checked: no ACP scheduled task exists on this platform (only old Offhand ones). MCP connection works interactively. Re-enable after one scheduled claim→succeeded (docs/connect-duet-muse.md §4)."
       }
     },
     {
