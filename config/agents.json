@@ -292,9 +292,12 @@
         "not_yet_verified": "scheduled pull completing a real task (claim → submit) and its latencies"
       },
       "schedule": {
-        "configured": false,
-        "checked_at": "2027-01-01",
-        "note": "Owner checked: no ACP scheduled task exists on this platform (only old Offhand ones). MCP connection works interactively. Re-enable after one scheduled claim→succeeded (docs/connect-duet-muse.md §4)."
+        "configured": true,
+        "checked_at": "2027-01-02",
+        "verified_at": null,
+        "cadence": "hourly",
+        "name": "ACP mailbox · duet",
+        "note": "Scheduled Run now checked in 2027-01-02 00:00:38 KST (no ready task, so claim not yet seen from the schedule). Enable after a scheduled claim→succeeded."
       }
     },
     {
@@ -306,9 +309,9 @@
       "result_mode": "chat + push/email only",
       "interactive_input": "manual_required",
       "auth_status": "connected",
-      "last_verified": "2026-12-27T16:04:52Z",
-      "enabled": false,
-      "reason": "RESEARCHED: manual_only. Custom MCP is Business/Enterprise per Help Center and cannot wake ChatGPT; OpenAI API is metered (excluded). Gmail-triggered task workaround UNVERIFIED. Source: help.openai.com/en/articles/10291617, /12584461",
+      "last_verified": "2027-01-01T15:10:30Z",
+      "enabled": true,
+      "reason": "VERIFIED 2027-01-02 KST: ChatGPT Plus scheduled task 'ACP mailbox · dot' checked in, claimed probe tsk_e3a468…, reported started+succeeded (client openai-mcp/1.0.0 (Codex), Azure egress). Write tools worked in the scheduled run.",
       "capability_tags": [
         "mail",
         "ops"
@@ -319,7 +322,7 @@
         "Google Calendar",
         "ChatGPT Tasks"
       ],
-      "adapter": "MCPEventAdapter(ChatGPT MCP Events) — UNVERIFIED",
+      "adapter": "ScheduledPullAdapter(ChatGPT scheduled task + custom connector MCP)",
       "runtime": "chatgpt",
       "permissions": {
         "read": [
@@ -337,8 +340,8 @@
         "account_available": false,
         "e2e_auto": false
       },
-      "status": "CONNECTED",
-      "poll_interval_min": null,
+      "status": "VERIFIED_SCHEDULED",
+      "poll_interval_min": 720,
       "tools_source": "owner org chart (Offhand), not independently verified",
       "connection": {
         "auth": "OAuth 2.1 (client acp-dot, PKCE, owner TOTP consent); ChatGPT custom MCP",
@@ -347,9 +350,12 @@
         "not_yet_verified": "scheduled pull completing a real task (claim → submit) and its latencies"
       },
       "schedule": {
-        "configured": false,
-        "checked_at": "2027-01-01",
-        "note": "Owner checked: no ACP scheduled task exists on this platform (only old Offhand ones). MCP connection works interactively. Re-enable after one scheduled claim→succeeded (docs/connect-duet-muse.md §4). ChatGPT Plus: custom MCP may be read-only in scheduled tasks (third-party reports, unverified); claim_task/submit_result are write tools."
+        "configured": true,
+        "checked_at": "2027-01-02",
+        "verified_at": "2027-01-02",
+        "cadence": "1-2x daily (owner-set)",
+        "name": "ACP mailbox · dot",
+        "note": "Verified by a real scheduled run (owner confirmed it was the scheduled task, not a chat). No result arrives until the run finishes."
       }
     },
     {
@@ -399,9 +405,12 @@
         "not_yet_verified": "scheduled pull completing a real task (claim → submit) and its latencies"
       },
       "schedule": {
-        "configured": false,
-        "checked_at": "2027-01-01",
-        "note": "Owner checked: no ACP scheduled task exists on this platform (only old Offhand ones). MCP connection works interactively. Re-enable after one scheduled claim→succeeded (docs/connect-duet-muse.md §4)."
+        "configured": true,
+        "checked_at": "2027-01-02",
+        "verified_at": null,
+        "cadence": "09:00,18:00 Asia/Seoul",
+        "name": "ACP mailbox · muse",
+        "note": "Immediate run after creating the cron claimed probe tsk_a166b5… and succeeded 2027-01-02 00:13:57 KST; may have run in-chat. Enable after the 09:00 cron run shows a new check-in."
       }
     },
     {

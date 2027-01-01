@@ -37,7 +37,7 @@ pbcopy < ~/.agentd/agents/duet.token   # 클립보드로만 옮긴다. 채팅·�
 ### 3. Scheduled task 추가
 `claude.ai/scheduled-task` → **New task**
 - 이름: `ACP mailbox · duet`
-- 빈도: 매시간 또는 매일. 실행은 클라우드에서 하므로 Mac이 켜져 있지 않아도 된다.
+- 빈도: **매시간** (Duet 추천). 여러 단계 요청은 단계마다 한 주기를 기다리므로, 매일로 하면 요청 하나가 며칠 걸린다. 실행은 클라우드에서 하므로 Mac이 켜져 있지 않아도 된다.
 - 승인 모드: **Auto** (묻지 않고 실행하는 쪽).
 - 커넥터 도구 권한(설정 → 커넥터 → Agent Control Plane): `agent_checkin`, `claim_task`, `update_task_status`,
   `submit_result`, `request_user_input` 을 **Always allow**. "Always ask"로 두면 예약 실행이 답을 기다리거나 도구 없이 끝난다
@@ -74,7 +74,7 @@ pbcopy < ~/.agentd/agents/duet.token   # 클립보드로만 옮긴다. 채팅·�
 
 ### 한계
 - **즉시 깨우기를 할 수 없다.** Claude scheduled task를 바깥에서 시작하는 공식 API를 찾지 못했다. 그래서 지연은 예약 주기만큼 생긴다(매시간이면 최대 1시간). 빨라야 하는 작업은 Orca 봇에게 둔다.
-- 작업이 없어도 매 실행마다 모델이 돈다. Orca 봇처럼 precheck로 건너뛸 수 없다. 기존 구독 사용량 안에서 쓰지만, 빈도는 낮게 잡는다.
+- 작업이 없어도 매 실행마다 모델이 돈다. Orca 봇처럼 precheck로 건너뛸 수 없다. 빈 실행은 "체크인 → 대기 작업 없음"으로 끝나 비용이 작다. 주기는 지연과 빈 실행 비용의 맞교환이다: Duet 매시간, Dot 하루 1~2회(Plus 작업 개수 상한), Muse 09·18시. 급한 일은 주기를 줄이지 말고 Orca 봇에 배정한다.
 - 예약 작업 개수 상한, 클라우드 작업의 최소 주기: UNVERIFIED
 - **커넥터를 켠 모든 대화가 서버 안내문을 받는다.** 2027-01-01 18:16 KST, 예약 작업이 없는데도 Claude 쪽(Anthropic 망, UA `Claude-User`)에서 duet 토큰으로 probe를 claim·완료했다. 그래서 MCP `initialize` 안내문은 도구 설명만 하고, "사용자나 예약 작업 프롬프트가 ACP 루틴을 시키지 않으면 check-in·claim 하지 않는다"고 적는다. 강제력은 없으므로(모델이 따를 뿐) 실제 차단은 registry `enabled:false`(새 배정 manual_required)가 맡는다. 필요 없는 대화에서는 커넥터를 꺼 둔다.
 
@@ -133,3 +133,12 @@ DCR·CIMD 안내 문구는 정상이다(서버가 일부러 지원하지 않는�
 - `agentd agent-token issue --agent <id> --url <WORKER_URL>` → 원장 해시가 교체되어 이전 토큰은 즉시 무효.
 - 토큰은 채팅에 출력하지 않는다. 프롬프트에 넣어야 하면 셸에서 파일을 읽어 클립보드로만 옮긴다.
 - 에이전트를 폐기(`revoke`)하면 그 에이전트의 OAuth 토큰·코드·family도 함께 삭제된다.
+
+## 예약 실행 검증 기록 (2027-01-02 KST)
+| 에이전트 | 예약 작업 | 결과 | 판정 |
+|---|---|---|---|
+| Dot | ChatGPT Plus `ACP mailbox · dot` | 00:10 checkin → probe claim → succeeded. 클라이언트 `openai-mcp/1.0.0 (Codex)`, 출처 Azure. **Plus 예약 작업에서도 쓰기 도구가 동작했다.** 실행이 끝나기 전에는 서버에 요청이 오지 않는다(진행 중인 실행은 흔적이 없다). | VERIFIED_SCHEDULED |
+| Duet | claude.ai `ACP mailbox · duet` (매시간) | 00:00 Run now로 checkin. 대기 작업이 없어 claim은 아직 못 봄. | 예약 claim 확인 뒤 켬 |
+| Muse | Muse cron `ACP mailbox · muse` (09·18시) | 00:13 즉시 실행이 probe를 처리(대화 안 실행일 수 있음). | 09:00 cron 실행 뒤 켬 |
+
+- 2027-01-01 18:16 Duet probe는 예약 작업 없이 커넥터가 켜진 Claude 대화가 처리했다(Anthropic ASN, UA `Claude-User`). 그래서 PR #18에서 MCP 안내문을 도구 설명만 하도록 바꿨다.
