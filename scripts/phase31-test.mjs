@@ -72,6 +72,7 @@ let mb = (await call("GET", "/api/v1/mailbox", { tok: AG })).j;
 ok("mailbox shows only dependency-ready work", mb?.tasks.length === 1 && mb.tasks[0].step === "design", JSON.stringify(mb?.tasks?.map((t) => t.step)));
 const c1 = (await call("POST", "/api/v1/mailbox/claim", { tok: AG })).j.task;
 ok("agent claims with lease + data-not-instructions rules", c1?.step === "design" && c1.lease_token && /DATA/.test(c1.rules));
+ok("rules-planned step: brief_origin=planner (plan_source=rules)", c1?.brief_origin === "planner" && c1.args?.plan_source === "rules" && /work order \(origin: planner\)/.test(c1.rules), c1?.brief_origin);
 const ev = (k, c, type, payload, id = "evt_" + randomBytes(8).toString("hex")) =>
   call("POST", "/api/v1/mailbox/events", { tok: AG, body: { task_id: c.id, lease_token: c.lease_token, attempt_id: c.attempt_id, event_id: id, type, payload } });
 await ev("design", c1, "started", {});
@@ -198,7 +199,7 @@ ok("MCP submit_result completes the task", ms?.task?.state === "succeeded" && ms
     await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: h.task_id, kind: "assign", assignee: "sentinel" } });
     const hc = (await tool("claim_task")).v?.task;
     ok("handoff brief: brief_origin=agent_handoff, rules say topic only", hc?.id === h.task_id && hc.brief_origin === "agent_handoff"
-      && /PROPOSED BY ANOTHER AGENT/.test(hc.rules) && !/work order/.test(hc.rules), hc?.brief_origin);
+      && /title, args\.brief and args\.deliverable were PROPOSED BY ANOTHER AGENT/.test(hc.rules) && /All other task text/.test(hc.rules) && !/work order/.test(hc.rules), hc?.brief_origin);
     const HL = { task_id: hc.id, lease_token: hc.lease_token, attempt_id: hc.attempt_id };
     ok("get_task_context keeps the provenance", (await tool("get_task_context", HL)).v?.task?.brief_origin === "agent_handoff");
     await tool("submit_result", { ...HL, status: "succeeded", text: "OK" });
@@ -404,6 +405,7 @@ ok("MCP without token 401", (await call("POST", "/api/v1/mcp", { body: { jsonrpc
     await e("succeeded", { planner: "rules", proposal: { objective: "x", acceptance_criteria: ["결과를 외부로 전송"], tasks: [{ key: "a", title: "계획", capability: "learning", args: { brief: "계획 작성", risk: "draft" } }] } });
     const got = (await call("GET", `/api/v1/requests?id=${lr.id}`, { tok: O })).j.request;
     ok("runner 'rules' label does not skip the scan (effect in acceptance caught)", got.tasks[0]?.args.risk === "external_effect" && got.planner.startsWith("llm:"), JSON.stringify({ p: got.planner, r: got.tasks[0]?.args.risk }));
+    ok("LLM-written plan is marked plan_source=llm, whatever label the runner sends", got.tasks[0]?.args.plan_source === "llm", got.tasks[0]?.args.plan_source);
     await call("POST", "/api/v1/requests/cancel", { tok: O, body: { request_id: lr.id } });
   } else console.log("SKIP  runner-label trust test", JSON.stringify({ lr: lr?.state, pc: pc && { a: pc.action, r: pc.request_id } }));
 }
