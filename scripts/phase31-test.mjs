@@ -172,7 +172,9 @@ ok("MCP submit_result completes the task", ms?.task?.state === "succeeded" && ms
   const tool = async (name, args = {}) => { const r = (await mcp({ id: 50, method: "tools/call", params: { name, arguments: args } })).j.result;
     return { err: r?.isError ? r.content[0].text : null, v: r?.isError ? null : JSON.parse(r.content[0].text) }; };
   const names = (await mcp({ id: 49, method: "tools/list" })).j.result.tools.map((x) => x.name);
-  ok("MCP instructions explain brief_origin", /brief_origin/.test((await mcp({ id: 48, method: "initialize", params: {} })).j.result?.instructions ?? ""));
+  const ins = (await mcp({ id: 48, method: "initialize", params: {} })).j.result?.instructions ?? "";
+  ok("MCP instructions explain brief_origin", /brief_origin/.test(ins));
+  ok("MCP instructions describe only: opt-in routine, no 'Routine:' imperative", /ONLY when your own user or your own scheduled-task prompt/.test(ins) && !/^Routine:/.test(ins) && !/if ready_tasks is 0, stop\. Else claim/.test(ins));
   ok("MCP v2 exposes the 11 routine tools", ["agent_checkin", "get_assigned_tasks", "claim_task", "get_task_context", "update_task_status", "submit_result",
     "request_user_input", "request_approval", "propose_task_handoff", "get_agent_capabilities", "report_availability"].every((n) => names.includes(n)));
   ok("checkin with nothing ready → next=stop", (await tool("agent_checkin")).v?.next === "stop");
