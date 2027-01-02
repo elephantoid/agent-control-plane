@@ -908,4 +908,59 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ok(`review c31a6c9: a real next item or the end is still accepted: ${JSON.stringify(t)}`, residualSecrets(t).length === 0);
 }
 
+// Sentinel re-check 7: secrets tied to a key by POSITION (tables, CSV/TSV, aligned columns, two-cell arrays, flat
+// objects, XML/HTML name/value) — text and structured values; every secret gone and nothing blocked, the raw form
+// blocks, benign tables pass unblocked. Cases: scripts/redact-tabular-cases.mjs.
+{
+  const { SECRETS, BENIGN, TOOL_SHAPES, TOOL_SECRET } = await import("./redact-tabular-cases.mjs");
+  const out = (v) => (typeof v === "string" ? redactText(v).text : redactDeep(v).value);
+  const has = (o, x) => JSON.stringify(o).includes(JSON.stringify(x).slice(1, -1));
+  const forms = {};
+  for (const c of SECRETS) {
+    const o = out(c.text), f = (forms[c.form] ??= { n: 0, bad: [] }); f.n++;
+    if (c.secrets.some((x) => has(o, x)) || residualSecrets(o).length) f.bad.push(JSON.stringify(o).slice(0, 160));
+    if (!residualSecrets(c.text).length) f.bad.push("raw not blocked: " + JSON.stringify(c.text).slice(0, 120));
+  }
+  for (const [form, f] of Object.entries(forms)) ok(`tabular ${form}: ${f.n} cases, every secret masked and not blocked, raw blocks`, f.n >= 20 && f.bad.length === 0, f.bad.slice(0, 3).join(" | "));
+  for (const [name, t] of Object.entries(TOOL_SHAPES)) {
+    const o = out(t);
+    ok(`tabular tool shape ${name}: masked, not blocked`, !has(o, TOOL_SECRET) && residualSecrets(o).length === 0, JSON.stringify(o).slice(0, 200));
+  }
+  for (const t of BENIGN) { const o = out(t); ok(`tabular benign not blocked: ${JSON.stringify(t).slice(0, 70)}`, residualSecrets(o).length === 0, JSON.stringify(o)); }
+  // exact outputs: only the value cell goes; padding, header, other rows stay
+  const ex = [
+    ["| Key | Value |\n|---|---|\n| DB_HOST | db.local |\n| DB_PASSWORD | hunter2 |", "| Key | Value |\n|---|---|\n| DB_HOST | db.local |\n| DB_PASSWORD | [REDACTED:secret] |"],
+    ["user,password\nadmin,hunter2\nops,", "user,password\nadmin,[REDACTED:secret]\nops,"],
+    ["name\tpassword\tnote\nsvc\thunter2\tok", "name\tpassword\t[REDACTED:secret]\nsvc\t[REDACTED:secret]\tok"],
+    // the first array is also a header row, so the key column under it is masked too (over-masking, the safe side)
+    ['[["DB_PASSWORD","hunter2"],["PORT","5432"]]', '[["DB_PASSWORD",[REDACTED:secret]],[[REDACTED:secret],"5432"]]'],
+    ["<env><name>DB_PASSWORD</name><value>hunter2</value></env>", "<env><name>DB_PASSWORD</name><value>[REDACTED:secret]</value></env>"],
+    ["| password | ok |", "| password | ok |"],
+    ["| 키 | 값 |\n|---|---|", "| 키 | 값 |\n|---|---|"],
+  ];
+  for (const [t, want] of ex) ok(`tabular exact: ${JSON.stringify(t).slice(0, 60)}`, redactText(t).text === want, JSON.stringify(redactText(t).text));
+  // not keys: the generic label key/키, a two-word cell whose last word is not a key, a Korean word with a particle, a mask
+  for (const t of ["| Key | Value |\n|---|---|\n| host | db |", "password 정책, 12자 이상", "비밀번호는, 다음 주에 바꾼다", "[REDACTED:secret], [REDACTED:email]"])
+    ok(`tabular: no key cell in ${JSON.stringify(t)}`, redactText(t).text === t.replace("hunter2", "") || !redactText(t).text.includes("[REDACTED:secret]") || t.includes("REDACTED"), redactText(t).text);
+  // structured: a header property and the rows beside it, a flat object naming a secret in any order, a row after the key
+  const d = redactDeep({ headers: ["user", "password"], rows: [["admin", "hunter2"]], meta: [{ v: "hunter2", k: "token" }], split: ["password", "=", "hunter2"] });
+  ok("tabular structured: header/rows, reversed flat object, split row all masked", !JSON.stringify(d.value).includes("hunter2") && residualSecrets(d.value).length === 0, JSON.stringify(d.value));
+  ok("tabular structured: an unmasked cell under a secret header blocks", residualSecrets({ headers: ["user", "password"], rows: [["admin", "hunter2"]] }).length > 0);
+}
+
+// N3 (Sentinel re-check 7): "- key: LOG_LEVEL" after a secret item is masked whole by the key rule; the residual check
+// still sees an item there, so a fully masked env list is not blocked. The masker does not cut at a literal "- [REDACTED]".
+{
+  for (const t of ["env:\n- name: JWT_SECRET\n  value: hunter2zq\n- key: LOG_LEVEL\n  value: info", "env:\n- key: API_KEY\n  value: hunter2zq\n- key: PORT\n  value: \"5432\"",
+    "    spec:\n      containers:\n      - name: app\n        env:\n        - name: REDIS_PASSWORD\n          value: hunter2zq\n        - key: NODE_ENV\n          value: 'x'\n        resources: {}"]) {
+    const x = redactText(t).text;
+    ok(`N3: fully masked env list not blocked: ${JSON.stringify(t).slice(0, 60)}`, !x.includes("hunter2zq") && residualSecrets(x).length === 0, x);
+  }
+  const lit = redactText("- name: DB_PASSWORD\n- [REDACTED]\n  value: hunter2zq").text;
+  ok("N3: a literal masked item line does not split the masker's segment", !lit.includes("hunter2zq"), lit);
+  ok("N3: a plain line under a masked item line still blocks (it may be a value's rest)", residualSecrets("- name: DB_PASSWORD\n  value: [REDACTED:secret]\n- [REDACTED:secret]\n  hunter2zq").length > 0);
+  const cont = "- name: DB_PASSWORD\n  value: x\n- key: API\n  hunter2zq", cx = redactText(cont).text;
+  ok("N3: the rest of a masked key's multi-line value is never sent (masked, or blocked)", !cx.includes("hunter2zq") || residualSecrets(cx).length > 0, cx);
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
