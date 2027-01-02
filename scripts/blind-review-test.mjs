@@ -2,7 +2,7 @@
 // Canary check for the blind reviewer input: fake claim_task payloads (shape of agentClaim in cloud/src/index.ts)
 // carry a marker in every proposal/conclusion field; none of it may reach the reviewer. Offline, no ACP server.
 // Usage: node scripts/blind-review-test.mjs
-import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted, prepareReview, MAX_INPUT_BYTES, MAX_INPUT_DEPTH, inputBytes, inputDepth, serializeInput } from "./lib/blind-review.mjs";
+import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted, prepareReview, maskedShare, MAX_MASKED_SHARE, MAX_INPUT_BYTES, MAX_INPUT_DEPTH, inputBytes, inputDepth, serializeInput } from "./lib/blind-review.mjs";
 import { redactText, residualSecrets } from "./lib/redact.mjs";
 const CANARY = "CANARY-PROPOSAL-7f3", FIRST = "CANARY-FIRST-PASS-7f3", LEASE = "lse_CANARY_LEASE";
 let pass = 0, fail = 0;
@@ -115,6 +115,23 @@ const leak = prepareReview({ ...planner, inputs: [{ step: "c", from: "scout", re
 ok("prepare: residual secret → 비밀 제거 실패, nothing to send", !leak.ok && leak.reason === "비밀 제거 실패" && leak.input === null);
 const opaque = prepareReview({ ...planner, inputs: [{ step: "c", from: "scout", result: "blob " + Buffer.from("x-secret: hunter2hunter2hunter2").toString("base64") }] });
 ok("prepare: unknown high-entropy blob → 비밀 제거 실패 (fail closed)", !opaque.ok && opaque.reason === "비밀 제거 실패");
+// a result masked almost whole leaves the second review nothing to read: not sent, and not recorded as reviewed
+// (the routine writes "2차 리뷰 없음: 입력이 거의 가려짐"); the tail-masking rule itself is unchanged
+{ const one = (result) => prepareReview({ title: "t", args: { brief: "b" }, rules: "", inputs: [{ step: "tool", from: "tool", result }] });
+  const NEAR = "입력이 거의 가려짐";
+  const cut = one('[{"number":101,"title":"fix a","state":"OPEN"},{"number":102,' + "\n… output truncated");
+  ok("near-empty: cut JSON list masked from the cut to the end → 입력이 거의 가려짐, nothing to send", !cut.ok && cut.reason === NEAR && cut.input === null && cut.masked_share >= MAX_MASKED_SHARE);
+  const half = one("The range [0, 10) is half-open.\n" + "Step ok. ".repeat(60));
+  ok("near-empty: an unclosed bracket in prose masking the rest → 입력이 거의 가려짐", !half.ok && half.reason === NEAR);
+  const lone = one("password: hunter2hunter2");
+  ok("near-empty: a result that is only a secret → 입력이 거의 가려짐 (no counts lost)", !lone.ok && lone.reason === NEAR && lone.redacted_total === 1);
+  const some = one("deploy ok\npassword: hunter2hunter2\nservice restarted on host web-1, 3 workers up, health green");
+  ok("near-empty: a result that keeps most of its content is sent, with masked_share", some.ok && some.masked_share > 0 && some.masked_share < 0.5, JSON.stringify(some.masked_share));
+  const clean = one("build finished in 3 minutes, 42 tests green");
+  ok("near-empty: nothing masked → share 0, sent", clean.ok && clean.masked_share === 0);
+  ok("near-empty: the topic and work order do not dilute the share (material only)", maskedShare({ topic: "x".repeat(500), inputs: [{ result: "abcd" }] }, { topic: "x".repeat(500), inputs: [{ result: "[REDACTED:secret]" }] }) === 1);
+  ok("near-empty: keys count as content, masks do not", Math.abs(maskedShare({ inputs: [{ result: { name: "a", value: "bbbb" } }] }, { inputs: [{ result: { name: "a", value: "[REDACTED:secret]" } }] }) - 4 / 14) < 1e-9);
+  ok("near-empty: threshold is 0.9", MAX_MASKED_SHARE === 0.9); }
 
 // Input limit (Atlas 2027-01-02, N1): UTF-8 bytes of the serialized reviewer input (JSON.stringify of the whitelisted
 // input, keys, quotes and nulls included), checked before masking, and again on the masked input that is sent; over it
@@ -272,6 +289,12 @@ process.stdout.write(JSON.stringify(process.env.STUB_OUT ? JSON.parse(process.en
   ok("CLI prepare: over the input limit → 입력 과대, no folder, no reviewer call, claim consumed", pBig.ok === false && pBig.reason === "입력 과대" && !pBig.dir
     && pBig.input_bytes > MAX_INPUT_BYTES && pBig.limit === MAX_INPUT_BYTES && calls().length === callsBig && !JSON.stringify(pBig).includes("hunter2")
     && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpBig && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(pBig));
+  const callsNear = calls().length, tmpNear = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length;
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, handoff_source: { inputs: [{ kind: "tool", result: "password: hunter2hunter2" }] } } }));
+  const pNear = cli(["prepare", T]);
+  ok("CLI prepare: result masked almost whole → 입력이 거의 가려짐, no folder, no reviewer call, claim consumed", pNear.ok === false && pNear.reason === "입력이 거의 가려짐" && !pNear.dir
+    && calls().length === callsNear && !JSON.stringify(pNear).includes("hunter2") && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpNear
+    && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(pNear));
   let deepResult = "hunter2hunter2"; for (let i = 0; i < 2000; i++) deepResult = [deepResult];
   fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, handoff_source: { ...secretSource, inputs: [{ kind: "tool", result: deepResult }] } } }));
   const pDeep = cli(["prepare", T]);

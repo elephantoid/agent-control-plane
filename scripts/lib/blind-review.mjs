@@ -106,6 +106,28 @@ export function inputDepth(v, limit = MAX_INPUT_DEPTH) {
 
 // Step 4b end to end, before anything is sent: whitelist → "원자료 없음" check → input limit → mask → residual-secret check.
 // Returns { ok, reason, input, redactions, redacted_total, input_bytes }; reason is the "2차 리뷰 없음" text when ok is false.
+// Share of the reviewed material that masking removed: characters of every string, number and object key, before
+// masking against after with the masks themselves taken out (a mask is not content the reviewer can read).
+// Structure (brackets, quotes, the wrapper's own keys) is not content, so a result masked down to its keys counts as
+// masked. Above MAX_MASKED_SHARE the second review would read next to nothing, so it is not run ("입력이 거의 가려짐").
+// 0.9 (Sentinel acp22d): truncated tool output whose tail is masked sits at 0.95–1.0 (the share of cut JSON lists at or
+// above any threshold from 0.6 to 0.95 is the same 17.7%); over-masked normal results stay below 0.77 but for a few
+// near-total ones. 0.8 would also drop a readable log at 0.896.
+export const MAX_MASKED_SHARE = 0.9;
+const contentChars = (v) => {
+  if (typeof v === "string") return v.replace(MASK_RX, "").length;
+  if (typeof v === "number" || typeof v === "bigint") return String(v).length;
+  if (!v || typeof v !== "object") return 0;
+  let n = 0; for (const [k, y] of Object.entries(v)) n += (Array.isArray(v) ? 0 : k.length) + contentChars(y);
+  return n;
+};
+export function maskedShare(before, after) { // the wrapper's own keys (topic, inputs, step, result) are not content;
+  // over the material under review: each input row's result (the topic,
+  // work order and rules are the reviewer's instructions, not what it checks, and would dilute a small masked result)
+  const wrap = (x) => (Array.isArray(x?.inputs) ? x.inputs.map((r) => r?.result) : []);
+  const b = wrap(before).reduce((n, y) => n + contentChars(y), 0), a = wrap(after).reduce((n, y) => n + contentChars(y), 0);
+  return b > 0 ? Math.max(0, 1 - a / b) : 0;
+}
 export function prepareReview(task, opts = {}) {
   try { return prepare(task, opts); } catch (e) {
     if (e?.code === "INPUT_DEPTH") return { ok: false, reason: "입력 과대", input: null, redactions: {}, redacted_total: 0, depth_limit: JSON_DEPTH };
@@ -123,7 +145,9 @@ function prepare(task, opts) {
   const roots = raw.inputs.map((_, i) => ["inputs", i, "result"]); // the label rule's roots: each tool result
   const { value, counts, total } = redactDeep(raw, roots);
   if (residualSecrets(value, roots).length) return { ok: false, reason: "비밀 제거 실패", input: null, redactions: counts, redacted_total: total, input_bytes: bytes };
+  const share = maskedShare(raw, value);
+  if (share >= MAX_MASKED_SHARE) return { ok: false, reason: "입력이 거의 가려짐", input: null, redactions: counts, redacted_total: total, input_bytes: bytes, masked_share: +share.toFixed(3) };
   const sent = inputBytes(value);
   if (sent > limit) return { ok: false, reason: "입력 과대", input: null, redactions: counts, redacted_total: total, input_bytes: bytes, sent_bytes: sent, limit };
-  return { ok: true, reason: null, input: value, redactions: counts, redacted_total: total, input_bytes: bytes, sent_bytes: sent };
+  return { ok: true, reason: null, input: value, redactions: counts, redacted_total: total, input_bytes: bytes, sent_bytes: sent, masked_share: +share.toFixed(3) };
 }

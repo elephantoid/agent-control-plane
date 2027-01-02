@@ -2,6 +2,9 @@
 // scripts/lib/redact.mjs: one positive and one negative (false-positive guard) case per kind, plus the residual check.
 // All secrets below are fake, built at runtime so no literal key sits in the repo. Usage: node scripts/redact-test.mjs
 import { redactText, redactDeep, residualSecrets } from "./lib/redact.mjs";
+// "not blocked" in the masking tests means the residual check raised no false block; a result masked almost whole is
+// not sent either, by its own rule ("입력이 거의 가려짐", tested in blind-review-test), and leaks nothing
+const NEAR_EMPTY = "입력이 거의 가려짐", passed = (r) => r.ok || r.reason === NEAR_EMPTY;
 let pass = 0, fail = 0;
 const ok = (name, cond, extra = "") => { cond ? pass++ : fail++; if (!cond) console.log("FAIL ", name, extra); };
 const r = (s) => redactText(s);
@@ -410,7 +413,7 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   ok("NFKC: full-width object key masked", redactDeep({ [fwKey]: "hunter2x" }).value[fwKey] === "[REDACTED:secret]");
   ok("NFKC: residual flags a raw full-width object key", residualSecrets({ [fwKey]: "hunter2x" }).length > 0);
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-  ok("image: base64 PNG masked, not blocked", send(`이미지 ${png}`).ok && redactText(`data:image/png;base64,${png}`).text === "[REDACTED:image]");
+  ok("image: base64 PNG masked, not blocked", passed(send(`이미지 ${png}`)) && redactText(`data:image/png;base64,${png}`).text === "[REDACTED:image]");
   // NFKC: full-width digits, ＠ and dashes
   for (const [v, kind] of [["０１０-１２３４-５６７８", "phone"], ["hong＠example.com", "email"], ["９００１０１－１２３４５６７", "rrn"], ["ｐａｓｓｗｏｒｄ＝hunter2x", "secret"]])
     ok(`NFKC: ${v} → ${kind}`, redactText(v).text.includes(`[REDACTED:${kind}]`), redactText(v).text);
@@ -985,11 +988,11 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     const bad = [];
     for (const [name, v] of cases) for (const [mode, x] of modes(v)) {
       const r = send(x);
-      if (!r.ok) bad.push(`${name}/${mode} blocked ${r.reason}`); else if (JSON.stringify(r.input).includes(SECRET)) bad.push(`${name}/${mode} leaks`);
+      if (!passed(r)) bad.push(`${name}/${mode} blocked ${r.reason}`); else if (r.ok && JSON.stringify(r.input).includes(SECRET)) bad.push(`${name}/${mode} leaks`);
     }
     ok(`struct ${set}: ${cases.length} cases × modes, every secret masked, none blocked`, bad.length === 0, bad.join(" | "));
   }
-  const blocked = []; for (const [name, v] of CONTROLS) for (const [mode, x] of modes(v)) { const r = send(x); if (!r.ok) blocked.push(`${name}/${mode} ${r.reason}`); }
+  const blocked = []; for (const [name, v] of CONTROLS) for (const [mode, x] of modes(v)) { const r = send(x); if (!passed(r)) blocked.push(`${name}/${mode} ${r.reason}`); }
   ok(`struct controls: ${CONTROLS.length} secret-free results × modes, none blocked`, blocked.length === 0, blocked.join(" | "));
   // exact shapes: the label rule masks the rows a header elsewhere describes, keeps the labels
   const bq = redactDeep({ schema: { fields: [{ name: "user" }, { name: "password" }] }, rows: [{ f: [{ v: "alice" }, { v: "hunter2" }] }] }).value;
@@ -1053,7 +1056,7 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ["label with a hash", [{ label: "#password", value: "hunter2zq" }]],
     ["Korean label with an aside", [{ 항목: "비밀번호(운영)", 값: "hunter2zq" }]],
     ["label with a dash note", [{ label: "API key - legacy", value: "hunter2zq" }]],
-  ]) for (const [mode, x] of modes(v)) { const r = send(x); ok(`label rule review: ${name}/${mode} masked, not blocked`, r.ok && !JSON.stringify(r.input).includes("hunter2zq"), JSON.stringify(r.reason ?? r.input?.inputs[0].result).slice(0, 200)); }
+  ]) for (const [mode, x] of modes(v)) { const r = send(x); ok(`label rule review: ${name}/${mode} masked, not blocked`, passed(r) && !JSON.stringify(r.input).includes("hunter2zq"), JSON.stringify(r.reason ?? r.input?.inputs[0].result).slice(0, 200)); }
   { const full = JSON.stringify({ meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq"]] }), a = full.indexOf("hunter2zq"), bad = [];
     for (let cut = a + 4; cut <= full.length; cut++) { const x = full.slice(0, cut), part = x.slice(a, Math.min(cut, a + 9)), r = send(x);
       if (r.ok && JSON.stringify(r.input).includes(part)) bad.push(cut); }
@@ -1066,13 +1069,31 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
         const full = JSON.stringify(v), enc = JSON.stringify(sec).slice(1, -1), a = full.indexOf(enc);
         for (let cut = a + 3; cut <= full.length; cut++) for (const tail of ["", "\n…[truncated 4096 bytes]"]) {
           const x = full.slice(0, cut) + tail, part = full.slice(a, Math.min(cut, a + enc.length)), r = send(x);
-          if (!r.ok || JSON.stringify(r.input).includes(part) || JSON.stringify(r.input.inputs[0].result).includes(part.slice(0, 5))) bad.push(`${JSON.stringify(sec)}@${cut}${tail ? "+marker" : ""}:${r.ok ? "leak" : r.reason}`);
+          if (!passed(r) || r.ok && (JSON.stringify(r.input).includes(part) || JSON.stringify(r.input.inputs[0].result).includes(part.slice(0, 5)))) bad.push(`${JSON.stringify(sec)}@${cut}${tail ? "+marker" : ""}:${r.ok ? "leak" : r.reason}`);
         }
       }
     ok("truncated JSON: every cut (escapes, literals, numbers, a marker after it) masked, not blocked", bad.length === 0, bad.slice(0, 5).join(" | ")); }
   { const t0 = performance.now(); send('{"a":' + " ".repeat(11000) + '"x'); send('["x",'.repeat(2000) + " ".repeat(1500));
     ok("truncated JSON: repair is linear (long whitespace tail, many openers) < 200 ms", performance.now() - t0 < 200); }
   { const r = send("[".repeat(6000)); ok("JSON scan over its work budget → 입력 과대, nothing sent (not a silent stop)", r.ok === false && r.reason === "입력 과대" && r.input === null, JSON.stringify(r.reason)); }
+  // Sentinel acp22d L3 on the text path: labelForms judges a text "key: value" key, a key alone on its line and the
+  // markdown/CSV/TSV/HTML header cells, as it does structured labels
+  { const S = "Summer2024!", bad = [];
+    const forms = ["Password (prod): S", "DB password (prod) = S", "비밀번호(운영): S", "비밀번호（운영）：S", "API key [prod]: S", "token — prod: S",
+      "Password - prod: S", "#password: S", "**Password**: S", "Password (prod)\nS", "- Password (prod): `S`", "password(prod)=S", "Password\nS",
+      "Stripe (API key): S", "Postgres login (password): S", "name: app\nPassword (prod): S\nport: 5432", "[REDACTED:x] Password (prod): S",
+      "| Service | Password (prod) | Owner |\n|---|---|---|\n| db | S | ops |", "| Service | **Password** | Owner |\n|---|---|---|\n| db | S | ops |",
+      "| 서비스 | 비밀번호(운영) | 담당 |\n|---|---|---|\n| db | S | 김 |", "| Service | 토큰 [prod] | Owner |\n|---|---|---|\n| db | S | ops |",
+      "service,Password (prod),owner\ndb,S,ops", "service,#password,owner\ndb,S,ops", "service,비밀번호：운영,owner\ndb,S,ops", "service\tPassword (prod)\towner\ndb\tS\tops",
+      "<table><tr><th>Service</th><th>Password (prod)</th></tr><tr><td>db</td><td>S</td></tr></table>", "| Password (prod) | S |\n|---|---|"];
+    for (const f of forms) { const v = f.split(/(?<![A-Za-z])S(?![A-Za-z])/).join(S), o = redactText(v).text, r = send(v);
+      if (o.includes(S) || residualSecrets(o).length || !residualSecrets(v).length || !passed(r) || r.ok && JSON.stringify(r.input).includes(S)) bad.push(JSON.stringify(v) + " → " + JSON.stringify(o)); }
+    ok(`label text path: ${forms.length} punctuated key forms masked, flagged raw, not blocked`, bad.length === 0, bad.slice(0, 4).join(" | "));
+    const keep = [["Note (see docs): build it first", "build it first"], ["Warning - token: expired", "expired"],
+      ["Step 2 - deploy: done in 3m", "done in 3m"], ["Password policy\nminimum 12 characters", "minimum 12"],
+      ["| Password (prod) | [REDACTED:secret] |", "| [REDACTED:secret] |"], ["value,name\nhunter2,DB_PASSWORD\n6379,REDIS_PORT", "6379"]];
+    const kb = keep.filter(([v, k]) => !redactText(v).text.includes(k)).map(([v]) => JSON.stringify(v) + " → " + JSON.stringify(redactText(v).text));
+    ok("label text path: no label or no secret-shaped value, nothing masked", kb.length === 0, kb.join(" | ")); }
   // a punctuated label is judged by its words, but a path, a sentence's comma or a text rule's bracketed mask is no
   // separator or aside: these rows stay as they are
   for (const [name, v] of [

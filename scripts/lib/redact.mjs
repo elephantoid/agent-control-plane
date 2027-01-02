@@ -445,6 +445,24 @@ const KEY_CELL = /^[\p{L}\p{N}_.\- ]{1,60}$/u;
 // a key cell names a secret: one word, or two whose last is itself a key (API Key, DB password — not "password 정책",
 // "비번은 hunter2"); not the generic header label key/키 alone, and not a Korean word with a particle (prose: 비밀번호는,)
 const GENERIC_KEY = /^(?:keys?|키)$/i, KO_PARTICLE_END = new RegExp(`[가-힣](?:${PARTICLE_TAIL})$`);
+// One label normalization for every path that judges a name (structured labels, table and CSV headers, HTML cells,
+// text "key: value" lines): the cell as written, then with asides dropped — ( ) （ ） and [ ] unless the brackets hold a
+// mask ("DB password (prod)", "비밀번호(운영)", "API key [prod]"; "Reset password [REDACTED:secret]" is a text rule's
+// masked value, never a key) — split at a spaced separator or a colon between letters ("DB password / staging", "token — prod", "비밀번호:운영";
+// not '{"name":"DB_PASSWORD"' of a CSV-split JSON line, nor a mask; not a path
+// /auth/token, nor a sentence's comma), with marks and symbols trimmed at both ends ("Password:", "#password",
+// "**Password**", "🔑 API Key"; not "/", brackets or quotes: "/api/auth/token" stays a path, a CSV-split '[["DB_PASSWORD"' no key), and each aside's own text ("Stripe (API key)"). Any form that is a
+// key makes the cell one: a wrong call only over-masks.
+const LABEL_ASIDE = /[(（]([^()（）]*)[)）]|\[(?!REDACTED)([^\[\]]*)\]/gu, LABEL_SEP = /\s[/|>·•–—-]\s|(?<=[\p{L}\p{N}])[:：](?=[\p{L}\p{N}])/u, LABEL_TRIM = /^(?:(?![()\[\]{}"'`/])[\s\p{P}\p{S}])+|(?:(?![()\[\]{}"'`/])[\s\p{P}\p{S}])+$/gu;
+export const LABEL_MAX = 120;
+function labelForms(c) {
+  const x = cellText(String(c)), out = [x];
+  if (x.length > LABEL_MAX || /REDACTED/.test(x) && !/[(（]/.test(x) || /^[\p{L}\p{N}_.\- ]*$/u.test(x) && !/\s-\s/.test(x)) return out; // nothing to normalize
+  const asides = [], y = x.replace(LABEL_ASIDE, (_, a, b) => { asides.push(a ?? b); return " "; });
+  for (const z of [y, ...asides]) for (const p of z.split(LABEL_SEP)) { const w = cellText(p.replace(LABEL_TRIM, "")); if (w && w !== x) out.push(w); }
+  return out;
+}
+const keyLabel = (c) => labelForms(c).some(keyCell); // a key as written or after normalization
 function keyCell(c) {
   let x = cellText(c);
   if (/\[?REDACTED(?::[a-z_]+)?\]?/.test(x)) return false; // a mask is never a key
@@ -490,11 +508,11 @@ function lineKind(line, inMd) {
   return null;
 }
 // the cells of a block of rows (each row an array of [start, end]); header is rows[0] unless noHeader
-function blockCells(t, rows, out) {
-  const hdr = rows[0], H = hdr.map((c, i) => (keyCell(t.slice(c[0], c[1])) ? i : -1)).filter((i) => i >= 0);
+function blockCells(t, rows, out, isKey = keyCell) { // isKey: keyLabel for line and HTML tables (headers as written)
+  const hdr = rows[0], H = hdr.map((c, i) => (isKey(t.slice(c[0], c[1])) ? i : -1)).filter((i) => i >= 0);
   rows.forEach((row, r) => {
     const want = new Set();
-    { const i = row.findIndex((c) => keyCell(t.slice(c[0], c[1]))); if (i >= 0) row.forEach((c, j) => { if (j !== i) want.add(j); }); }
+    { const i = row.findIndex((c) => isKey(t.slice(c[0], c[1]))); if (i >= 0) row.forEach((c, j) => { if (j !== i) want.add(j); }); }
     if (r > 0 && H.length) { if (row.length === hdr.length) H.forEach((j) => want.add(j)); else for (let j = Math.min(...H); j < row.length; j++) want.add(j); }
     for (const j of want) { const [s, e] = row[j], c = t.slice(s, e); if (c.trim() !== "") out.push([s, e, cellOk(c)]); }
   });
@@ -519,7 +537,7 @@ function tableCells(t) { // [start, end, ok] of every cell tied to a secret-name
       if (lineKind(l, inMd) !== kind) break;
       rows.push(splitCells(t, lines[j][0], lines[j][1], kind));
     }
-    if (rows.length) blockCells(t, rows, out);
+    if (rows.length) blockCells(t, rows, out, keyLabel);
     i = Math.max(j, i + 1);
   }
   // JSON/YAML flow arrays: innermost [...]; consecutive ones (only brackets, commas or one "key": between) are a block
@@ -546,14 +564,14 @@ function tableCells(t) { // [start, end, ok] of every cell tied to a secret-name
   // HTML tables: each <tr> is a row of its <td>/<th> cells, consecutive rows (only tags or space between) a block; a
   // <dt>/<dd> pair is a row of two
   let hb = [], hEnd = -1;
-  const hflush = () => { if (hb.length) blockCells(t, hb, out); hb = []; };
+  const hflush = () => { if (hb.length) blockCells(t, hb, out, keyLabel); hb = []; };
   for (const m of t.matchAll(HTML_ROW)) {
     const row = []; for (const c of m[1].matchAll(HTML_CELL)) { const s = m.index + m[0].indexOf(m[1]) + c.index + c[0].indexOf(">") + 1; row.push([s, s + c[2].length]); }
     if (hEnd < 0 || !/^(?:\s|<\/?(?:tbody|thead|tfoot)\b[^>]*>)*$/i.test(t.slice(hEnd, m.index))) hflush();
     if (row.length) hb.push(row); hEnd = m.index + m[0].length;
   }
   hflush();
-  for (const m of t.matchAll(HTML_DT)) { const s1 = m.index + m[0].indexOf(">") + 1, d = m[0].lastIndexOf(m[2]); blockCells(t, [[[s1, s1 + m[1].length], [m.index + d, m.index + d + m[2].length]]], out); }
+  for (const m of t.matchAll(HTML_DT)) { const s1 = m.index + m[0].indexOf(">") + 1, d = m[0].lastIndexOf(m[2]); blockCells(t, [[[s1, s1 + m[1].length], [m.index + d, m.index + d + m[2].length]]], out, keyLabel); }
   // XML name/value elements (<name>DB_PASSWORD</name><value>…</value>): the text is cut at each name/key element; the
   // value elements in a secret name's segment and in the segment before it (a value written before its name) are cells
   const names = [...t.matchAll(XML_NAME)];
@@ -576,9 +594,52 @@ function maskTables(text, counts) {
   return out + text.slice(last);
 }
 const tableResidual = (t) => tableCells(t).some((x) => !x[2]);
+// text "key: value" with a punctuated key ("Password (prod): x", "**Password**: x", "비밀번호(운영): x", "token — prod: x",
+// "- Password (prod): `x`", "password(prod)=x"): the key judged by labelForms, as a table header is; a plain key is
+// left to the rules below. A key alone on its line ("Password (prod)", "Password:") makes the next line's single
+// credential-shaped token its value. The masker and the residual check both use labelLineSpans.
+// Linear per-line scans (no regex whose optional blanks and lazy key overlap: a 12 KB blank line must stay cheap).
+const LINE_PREFIX = /^[ \t]*(?:[-*+•>][ \t]+|\d{1,3}[.)][ \t]+)?/, ALONE_PREFIX = /^[ \t]*(?:[-*+•>#][ \t]*|\d{1,3}[.)][ \t]+)?/;
+const MASK_COLON = /\[REDACTED:([a-z_]+)\]/g, MASK_HELD = /\[REDACTED\u241F[a-z_]+\]/g;
+const punctKey = (k) => { const x = k.replace(MASK_HELD, " ").trim().replace(/^(\\*["'`])(.*)\1$/, "$2"); // a plain or quoted key: the rules below
+  return /[^\p{L}\p{N}_.\- \t]|\s-\s/u.test(x) && keyLabel(x); };
+const isBlank = (c) => c === " " || c === "\t" || c === "\r";
+function trimSpan(t, a, e) { while (a < e && isBlank(t[a])) a++; while (e > a && isBlank(t[e - 1])) e--; return [a, e]; }
+function labelLineSpans(t0) { // [start, end] of every value to mask
+  // scanned on a copy whose masks hold no ":" (same length, so offsets hold): a mask's own colon is no separator
+  // ("| Password (prod) | [REDACTED:secret] |"), and a mask before the key hides nothing ("[REDACTED:x] Password (prod): v")
+  const out = [], t = t0.replace(MASK_COLON, (_, k) => `[REDACTED\u241F${k}]`), lines = [];
+  for (let i = 0; i <= t.length; ) { let e = t.indexOf("\n", i); if (e < 0) e = t.length; lines.push([i, e]); i = e + 1; }
+  lines.forEach(([ls, le], n) => {
+    // "key: value" / "key = value" (":=", "=>", "==" too): the key runs to the line's first ":" or "=", at most 120
+    const p = ls + LINE_PREFIX.exec(t.slice(ls, Math.min(le, ls + 200)))[0].length;
+    let k = p; while (k < le && k - p <= LABEL_MAX && t[k] !== ":" && t[k] !== "=") k++;
+    if (k < le && k > p && k - p <= LABEL_MAX) {
+      let q = k + (t.startsWith(":=", k) || t.startsWith("=>", k) ? 2 : 1); while (t[q] === "=" && q - k < 3) q++;
+      const [va, ve] = trimSpan(t0, q, le), key = t.slice(p, k);
+      if (va < ve && key.trim() !== "" && !cellOk(t0.slice(va, ve)) && punctKey(key)) out.push([va, ve]);
+    }
+    // a key alone on its line ("Password (prod)", "Password:") and one credential-shaped token on the next; neither
+    // holds a cell delimiter (a CSV or table row is the table rules' business)
+    const nx = lines[n + 1]; if (!nx) return;
+    const a = ls + ALONE_PREFIX.exec(t.slice(ls, Math.min(le, ls + 200)))[0].length;
+    let [ka, ke] = trimSpan(t, a, le); if (t[ke - 1] === ":") ke--;
+    const key = t.slice(ka, ke), [va, ve] = trimSpan(t0, nx[0], nx[1]), v = t0.slice(va, ve);
+    if (key.trim() === "" || ke - ka > LABEL_MAX || /[:=,;|\t]/.test(key) || v === "" || /[\s,;|]/.test(v)) return;
+    if (!cellOk(v) && CRED_SHAPE.test(v) && keyLabel(key.replace(MASK_HELD, " ").trim())) out.push([va, ve]);
+  });
+  return out;
+}
+function maskLabelLines(text, counts) {
+  const spans = labelLineSpans(text).sort((a, b) => b[0] - a[0]);
+  let x = text, last = Infinity;
+  for (const [a, e] of spans) { if (e > last) continue; x = x.slice(0, a) + MASK + x.slice(e); last = a; counts.secret = (counts.secret ?? 0) + 1; }
+  return x;
+}
+const labelLineResidual = (t) => labelLineSpans(t).length > 0;
 // the same rules on structured values: [container, key] of every primitive tied to a secret-named key by position
 const prim = (y) => y === null || ["string", "number", "bigint", "boolean"].includes(typeof y);
-const keyPrim = (y) => typeof y === "string" && keyCell(y);
+const keyPrim = (y) => typeof y === "string" && keyLabel(y);
 const primOk = (y) => y === null || typeof y === "boolean" || cellOk(String(y));
 const rowOf = (a) => Array.isArray(a) && a.length > 0 && a.every(prim);
 function colsFor(hdr, row) { // the columns of row under the header's key cells
@@ -634,15 +695,8 @@ const LABEL_KEY = { test: (k) => LABEL_WORD.test(k) || LABEL_CAMEL.test(k) };
 // wider than a table key cell (two words), since a wrong label only over-masks
 const labelBare = (y) => y.length <= 60 && KEY_CELL.test(y.trim())
   && y.trim().split(/\s+/).length <= 4 && keyCell(y.trim().split(/\s+/).pop());
-// a label with punctuation is judged by its words: a parenthesized aside dropped ("DB password (prod)",
-// "비밀번호(운영)"), split at a spaced separator ("DB password / staging", "Password - prod"; not a path /auth/token,
-// nor a sentence's comma), symbols but "/" trimmed at both ends ("Password:", "#password";
-// "/api/auth/token" stays a path, not the resource name "token"); any piece that is a label makes
-// the whole one, since a wrong call only over-masks. A bracketed mask is no aside: "Reset password [REDACTED:secret]"
-// (a text rule's work) stays a masked value, never a key
-const LABEL_ASIDE = /[(（][^()（）]*[)）]/gu, LABEL_SEP = /\s[/|>·•–—-]\s/u, LABEL_TRIM = /^[^\p{L}\p{N}/]+|[^\p{L}\p{N}/]+$/gu;
-const labelPrim = (y) => keyPrim(y) || (typeof y === "string" && y.length <= 120 && (labelBare(y)
-  || y.replace(LABEL_ASIDE, " ").split(LABEL_SEP).some((z) => { const w = z.replace(LABEL_TRIM, ""); return keyPrim(w) || labelBare(w); })));
+// a punctuated label is judged by the same forms as a table header (labelForms)
+const labelPrim = (y) => typeof y === "string" && y.length <= LABEL_MAX && labelForms(y).some((w) => keyCell(w) || labelBare(w));
 function labelHot(v) { // the containers whose primitives must all be cellOk
   const hot = new Set(), arrays = new Map();
   const count = (x) => { if (!x || typeof x !== "object") return 0; let n = Array.isArray(x) && x.length ? 1 : 0; // [] holds no rows
@@ -728,7 +782,8 @@ function escapeNl(t) {
   return o;
 }
 const TRUNC_MARK = /^\s*(?:…|\.\.\.)?\s*\[?\(?truncated[^\n]*\s*$/i; // "…[truncated 4096 bytes]" after a cut value
-const hasLabel = (t) => { for (const m of t.matchAll(/"((?:[^"\\\n]|\\.){1,60})"/g)) if (labelPrim(m[1])) return true; return false; };
+const HAS_LABEL = new RegExp(String.raw`"((?:[^"\\\n]|\\.){1,${LABEL_MAX}})"`, "g"); // as long as labelPrim reads
+const hasLabel = (t) => { for (const m of t.matchAll(HAS_LABEL)) { let y = m[1]; try { y = JSON.parse(`"${y}"`); } catch {} if (labelPrim(y)) return true; } return false; };
 function jsonSpans(s, repair = true) {
   const spans = []; let work = 0, repaired = !repair; const budget = JSON_WORK * s.length + 4096;
   for (let i = 0; i < s.length; i++) {
@@ -897,7 +952,7 @@ const RESIDUAL = [
 // mask (names checked with sensitiveName)
 const RESIDUAL_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "gi");
 const keyResidual = (s) => { const t = String(s);
-  if (xmlResidual(t) || pairResidual(t) || tableResidual(t)) return true;
+  if (xmlResidual(t) || pairResidual(t) || tableResidual(t) || labelLineResidual(t)) return true;
   for (const m of t.matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0])) && !plainAssigned(t.slice(m.index, m.index + m[0].length + 400))) return true;
   return false; };
 // … and, independent of every rule above, anything that still looks random. Scored locally: every 20-character window
@@ -1007,7 +1062,7 @@ function maskBracketValues(text, counts) {
 export function redactText(s) {
   const counts = {};
   // normalize first: NFKC (full-width digits and ＠, compatibility dashes and spaces become ASCII) and mixed-script lookalikes.
-  let text = maskTables(maskPairs(maskBracketValues(maskBlockScalars(normalize(s), counts), counts), counts), counts);
+  let text = maskLabelLines(maskTables(maskPairs(maskBracketValues(maskBlockScalars(normalize(s), counts), counts), counts), counts), counts);
   for (const [kind, re, keep] of RULES) {
     if (!keep) { text = text.replace(re, () => { counts[kind] = (counts[kind] ?? 0) + 1; return `[REDACTED:${kind}]`; }); continue; }
     // a skipped match must not swallow what follows it (tokenizer: x, password=y): resume one character later

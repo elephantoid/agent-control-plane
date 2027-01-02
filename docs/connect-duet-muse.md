@@ -57,7 +57,7 @@ pbcopy < ~/.agentd/agents/duet.token   # 클립보드로만 옮긴다. 채팅·�
    - 발견마다 근거가 된 원자료 구절을 그대로 인용한다. 인용할 수 없는 발견은 적지 않는다.
 4b. 2차 blind 리뷰. brief_origin 이 agent_handoff 이거나, 결론이 결과의 핵심인 분석 작업에만 붙인다. 단순 확인·연결 점검에는 붙이지 않는다.
    - 리뷰어 입력은 이 필드만 담는다: task.rules, 주제, handoff 가 아닐 때만 task.args.brief 와 task.inputs 의 step·from·result(항목의 다른 키는 넣지 않는다). 주제는 handoff 가 아니면 task.title 이고, handoff 면 task.handoff_source.origin_title(원 task 의 제목)이다. handoff 의 원자료는 task.handoff_source.brief(체인 root 의 오너·planner brief)와 task.handoff_source.inputs 중 kind 가 tool 인 항목뿐이다. handoff 에서는 task.inputs 를 넣지 않는다. 원자료가 하나도 없으면 리뷰어를 부르지 않고 "2차 리뷰 없음: 원자료 없음"을 적는다.
-   - 보내기 전에 이메일, 전화, 주소, 주민·계좌·카드 번호, API 키·토큰·비밀번호·개인키를 [REDACTED:<종류>]로 가리고, 가린 건수를 결과에 적는다. 가린 뒤에도 비밀이 남아 있으면 보내지 않고 "2차 리뷰 없음: 비밀 제거 실패"를 적는다. 인용 확인은 가린 원자료를 기준으로 한다.
+   - 보내기 전에 이메일, 전화, 주소, 주민·계좌·카드 번호, API 키·토큰·비밀번호·개인키를 [REDACTED:<종류>]로 가리고, 가린 건수를 결과에 적는다. 가린 뒤에도 비밀이 남아 있으면 보내지 않고 "2차 리뷰 없음: 비밀 제거 실패"를 적는다. 가린 뒤 원자료가 거의 남지 않으면(가린 비율 0.9 이상) 빈 입력 리뷰가 되므로 보내지 않고 "2차 리뷰 없음: 입력이 거의 가려짐"을 적는다. 인용 확인은 가린 원자료를 기준으로 한다.
    - handoff 판정: brief_origin 이 agent_handoff 이거나, task.args.handoff_by 나 task.args.handoff_from 이 있으면 handoff 로 본다. handoff 인데 handoff_by 가 비어 있으면 task.inputs 는 하나도 넣지 않는다.
    - 빼는 필드: handoff 면 task.title, task.args.brief, task.args.deliverable, task.args.acceptance(제안 에이전트가 쓴 목적·완료 기준), task.inputs 중 from 이 task.args.handoff_by 인 항목(제안 에이전트의 결과). 언제나 task.result, task.approval_view, task.approved_effect, task.lease_token, task.attempt_id, 그리고 4단계의 내 결과·초안·메모.
    - 4단계 결과를 먼저 확정한 뒤 리뷰어를 부른다. 리뷰어 결과를 본 뒤 내 결과를 고치지 않는다.
