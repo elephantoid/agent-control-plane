@@ -20,7 +20,7 @@ const SEP = String.raw`\\*["']?[ \t]*${OP}[ \t]*`;
 const VALUE = String.raw`(?:"""[\s\S]*?"""|'''[\s\S]*?'''|(?<e>\\*)(?<q>["'])[\s\S]*?(?<!\\)\k<e>\k<q>|\\*["'][\s\S]*|\r?\n[ \t]*[^\r\n]+|[^\r\n]+)`;
 // Skip only a value that is exactly one mask: quoted with a matching close, or bare with nothing but a delimiter after it.
 const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>|\[REDACTED:[a-z_]+\][ \t]*(?=[,;}\]]|\r?\n|$))`;
-const NOT_DONE = String.raw`(?!${MASKED})`;
+const NOT_DONE = String.raw`(?![ \t]*${MASKED})`; // [ \t]* so SEP cannot backtrack a space to dodge it
 const SENSITIVE_KEY = new RegExp(WORDS, "i"); // object keys: unanchored (userPassword, tokenValue, 비밀번호_확인)
 const MASK = "[REDACTED:secret]";
 const isEmpty = (y) => y == null || y === "" || typeof y === "boolean"
@@ -28,13 +28,15 @@ const isEmpty = (y) => y == null || y === "" || typeof y === "boolean"
 
 // Phone/RRN separators: ASCII and Unicode dashes, dots, spaces, optionally padded with spaces ("010 - 1234 - 5678").
 const D = String.raw`(?:[ \t]*[-.‐‑‒–—―−－][ \t]*|[ \t]+)`;
-// Dash-group numbers that are not accounts when the word right before them says what they are.
-const NOT_ACCOUNT = String.raw`(?<!(?:release|version|ver|build|order|tracking|isbn|issn|주문|버전|빌드|송장|운송장)[ \t:#=no.]{0,4})`;
+// Dash-group numbers that are not accounts when a whole word right before them says what they are (left-anchored, so
+// "Naver"/"receiver" do not exempt). A bank/account word within 20 characters before always wins over the exemption.
+const BANK = String.raw`(?:계좌|은행|입금|예금|송금|account|bank|acct|iban)`;
+const NOT_ACCOUNT = String.raw`(?:(?<=${BANK}[^\n]{0,20})|(?<!(?<![A-Za-z가-힣])(?:release|version|build|order|tracking|isbn|issn|주문|버전|빌드|송장|운송장)[ \t:#=no.]{0,4}))`;
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
-  ["auth_header", /(?<![A-Za-z0-9-])(?:proxy-)?authorization\\*["']?[ \t]*:[ \t]*[^\r\n]+/gi],
-  ["cookie", /(?<![A-Za-z0-9-])(?:set-)?cookie\\*["']?[ \t]*:[ \t]*[^\r\n]+/gi],
+  ["auth_header", /(?<![A-Za-z0-9-])(?:proxy-)?authorization\\*["']?[ \t]*:(?![ \t]*\[REDACTED:[a-z_]+\])[ \t]*[^\r\n]+/gi],
+  ["cookie", /(?<![A-Za-z0-9-])(?:set-)?cookie\\*["']?[ \t]*:(?![ \t]*\[REDACTED:[a-z_]+\])[ \t]*[^\r\n]+/gi],
   ["aws_key", /\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g],
   ["aws_secret", /(?<![A-Za-z0-9])aws_?secret_?(?:access_?)?key["' \t]*(?:[:=]>?|[ \t])[ \t"']*[A-Za-z0-9\/+=]{40}/gi],
   ["github_token", /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b/g],
@@ -87,21 +89,26 @@ const RESIDUAL = [
   /\b(?:agt|own|run|lse)_[A-Za-z0-9]{8,}/, /\bwhsec_[A-Za-z0-9+/=]{8,}/, /\bgl(?:pat|dt|rt|ptt|cbt|soat)-[A-Za-z0-9_-]{8,}/,
   /\bnpm_[A-Za-z0-9]{16,}/, /\bhf_[A-Za-z0-9]{16,}/, /\bSG\.[A-Za-z0-9_-]{8,}\./,
   /hooks\.slack\.com\/(?:services|workflows|triggers)\/|discord(?:app)?\.com\/api\/webhooks\/|\.webhook\.office\.com\//i,
+  // an account-shaped number still next to a bank/account word (the masker should have caught it)
+  new RegExp(String.raw`${BANK}[^\n]{0,20}?(?<![0-9])\d{2,6}-\d{2,6}-\d{2,7}(?![0-9])`, "i"),
   /(?<![A-Za-z0-9-])(?:(?:proxy-)?authorization|(?:set-)?cookie)\\*["']?[ \t]*:[ \t]*["'\\]*(?!\[REDACTED:)\S/i,
   // looser than the masker: after a sensitive key and separator, any quote run, then any non-space that is not exactly a mask
   new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "i"),
 ];
-// … and, independent of every rule above, anything that still looks random. A run of base64/hex/base64url characters
-// of 24+ is "random" when its letter/digit/case changes are frequent (random base64 ≈ 0.6 per char, hex ≈ 0.45;
-// words, paths and camelCase identifiers stay well under 0.3). Masks are removed first.
+// … and, independent of every rule above, anything that still looks random. Scored locally: every 20-character window
+// of a base64/hex/base64url run of 24+ (so a random token behind a long word path or prefix is not diluted). A window
+// is "random" when letter/digit and lower→upper changes are frequent (random base64 ≈ 0.48 per char, hex ≈ 0.47;
+// words, paths and camelCase stay under 0.3: an upper→lower change inside a word is not counted). Masks removed first.
 const RUN = /[A-Za-z0-9+/_-]{24,}={0,2}/g;
+const WIN = 20;
 const cls = (c) => (c >= "0" && c <= "9" ? 0 : c >= "a" && c <= "z" ? 1 : c >= "A" && c <= "Z" ? 2 : 3);
+const score = (a) => { let n = 0; for (let i = 1; i < a.length; i++) { const p = cls(a[i - 1]), c = cls(a[i]); if (p !== c && !(p === 2 && c === 1)) n++; } return n / a.length; };
 export function looksRandom(run) {
-  const a = run.replace(/[^A-Za-z0-9]/g, "");
+  const a = String(run).replace(/[^A-Za-z0-9]/g, "");
   if (a.length < 16) return false;
-  let changes = 0;
-  for (let i = 1; i < a.length; i++) if (cls(a[i]) !== cls(a[i - 1])) changes++;
-  return changes / a.length >= 0.3;
+  if (a.length <= WIN) return score(a) >= 0.3;
+  for (let i = 0; i + WIN <= a.length; i++) if (score(a.slice(i, i + WIN)) >= 0.3) return true;
+  return false;
 }
 const QUERY = /[?&;][^=\s&#"'<>]+=([^&\s#"'<>]{16,})/g;
 function entropyHits(s) {
@@ -126,9 +133,32 @@ function maskBlockScalars(text, counts) {
   }
   return out.join("\n");
 }
+// A bracketed value after a sensitive key or credential header ("Set-Cookie": [ … ], password: { … }, pretty-printed
+// over several lines): mask through the matching close bracket, counting nested brackets outside quotes; if it never
+// closes, to the end of the string. Scanned by hand, because a regex cannot balance brackets.
+const BRACKET_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY}|(?:proxy-)?authorization|(?:set-)?cookie)${SEP}(?=[\[{])`, "gi");
+function maskBracketValues(text, counts) {
+  let out = "", last = 0;
+  BRACKET_KEY.lastIndex = 0;
+  for (let m; (m = BRACKET_KEY.exec(text)); ) {
+    const start = m.index + m[0].length;
+    if (start < last) continue;
+    let depth = 0, q = null, i = start;
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (q) { if (c === "\\") i++; else if (c === q) q = null; continue; }
+      if (c === '"' || c === "'") q = c;
+      else if (c === "[" || c === "{") depth++;
+      else if ((c === "]" || c === "}") && --depth === 0) { i++; break; }
+    }
+    out += text.slice(last, start) + MASK; last = i; counts.secret = (counts.secret ?? 0) + 1;
+    BRACKET_KEY.lastIndex = i;
+  }
+  return out + text.slice(last);
+}
 export function redactText(s) {
   const counts = {};
-  let text = maskBlockScalars(String(s), counts);
+  let text = maskBracketValues(maskBlockScalars(String(s), counts), counts);
   for (const [kind, re, keep] of RULES) {
     text = text.replace(re, (m) => { if (keep && !keep(m)) return m; counts[kind] = (counts[kind] ?? 0) + 1; return `[REDACTED:${kind}]`; });
   }

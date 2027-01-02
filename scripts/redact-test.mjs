@@ -278,4 +278,24 @@ for (const j of ['{"Authorization":"Basic YWRtaW46aHVudGVyMg=="}', '{"Cookie":"s
   if (o) { const d = redactDeep(o); ok(`json header object masked: ${j.slice(0, 22)}`, !/YWRtaW46|abc123|abc\.def/.test(JSON.stringify(d.value)) && residualSecrets(d.value).length === 0, JSON.stringify(d.value));
     ok(`json header object raw flagged: ${j.slice(0, 22)}`, residualSecrets(o).length > 0); }
 }
+// Security review: local entropy windows, and left-anchored account exemptions with bank-word priority.
+{
+  const tok = "q7Rk2Lm9Xa4Tz8Nw3Pb6"; // 20 random-looking chars
+  for (const s of [`tmp/sentinel/very/long/path/name/prefix/${tok}`, `approval_required_external_effect_${tok}`, `handoffSourceInputsDigestValue${tok}`,
+    `${tok}handoffSourceInputsDigestValue`, `${"a".repeat(60)}${tok}`])
+    ok(`entropy window: random tail not diluted: ${s.slice(0, 24)}…`, residualSecrets({ s }).length > 0);
+  for (const s of ["handoffSourceInputsDigestValueAndMore", "scripts/blind-review-test-and-more/probe-e2e-b", "approval_required_external_effect_again"])
+    ok(`entropy window: words stay clean: ${s.slice(0, 24)}`, residualSecrets({ s }).length === 0, JSON.stringify(residualSecrets({ s })));
+  for (const s of ["Naver 110-123-456789", "receiver: 110-123-456789", "server 110-123-456789", "주문 계좌 110-123-456789", "order account 110-123-456789", "release 입금 110-123-456789"])
+    ok(`account: not exempted: ${s}`, redactText(s).text.includes("[REDACTED:account]"), redactText(s).text);
+  ok("residual: account-shaped number next to a bank word blocks", residualSecrets({ s: "계좌 110-123-456789" }).length > 0 && residualSecrets({ s: "주문 2027-0102-123456" }).length === 0);
+}
+// Security review: bracketed values after a sensitive key / credential header, pretty-printed and nested.
+for (const [s, raw, tail] of [['{"Set-Cookie": [\n  "sid=abc123",\n  "csrf=zz9"\n], "ok": 1}', /abc123|zz9/, '"ok": 1}'],
+  ['{"Authorization": [\n "Basic YWRtaW46aHVudGVyMg=="\n]}', /YWRtaW46/, "}"],
+  ['password: {\n  "a": ["x]y", {"b": "hunter2"}]\n}\nnext: fine', /hunter2|x\]y/, "next: fine"],
+  ['cookie: [\n "sid=abc123"', /abc123/, null]]) {
+  const x = redactText(s).text;
+  ok(`bracket value masked whole: ${JSON.stringify(s.slice(0, 18))}`, !raw.test(x) && (tail === null || x.endsWith(tail)) && residualSecrets({ s: x }).length === 0, x);
+}
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
