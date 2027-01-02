@@ -806,4 +806,20 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   ok("review 64dc2e4: a sibling object is not the pair's object", y.includes('"value":"debug"'), y);
 }
 
+// security review of b0d25db: a value of an outer object after a nested pair; quote state for the forward and backward
+// scans (braces inside strings, escaped JSON); flow decided by a real unclosed brace, flow plain values across newlines;
+// an object the scanner cannot bound blocks
+{
+  for (const t of ['{"value":"hunter2","inner":{"name":"password","value":"y1z2"},"name":"api_key"}', '{"name":"api_key","note":"a}b","value":"hunter2"}',
+    '{"note":"x{y","name":"api_key","value":"hunter2"}', '{\\"name\\":\\"api_key\\",\\"note\\":\\"a}b\\",\\"value\\":\\"hunter2\\"}', '{"name":"api_key","value":abc\n hunter2}',
+    "{name: api_key, value: it's hunter2}"]) {
+    const x = redactText(t).text;
+    ok(`review b0d25db: ${JSON.stringify(t)} raw value gone, not blocked`, !x.includes("hunter2") && residualSecrets(x).length === 0, x);
+    ok(`review b0d25db: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
+  }
+  for (const t of ['{"name":"DB_PASSWORD","value":"hunter2"', "- name: DB_PASSWORD\n" + "  x: 1\n".repeat(900) + "  value: hunter2"]) {
+    ok(`review b0d25db: unbounded pair blocks (${t.length} chars)`, residualSecrets(redactText(t).text).length > 0);
+  }
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

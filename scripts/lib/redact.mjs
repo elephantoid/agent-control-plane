@@ -287,40 +287,53 @@ const xmlResidual = (t) => { for (const x of t.matchAll(XML_OPEN)) {
   if (v !== "" && !assignOk(v)) return true; } return false; };
 // a name/value pair object (Kubernetes env, AWS tags, form fields): {name: "DB_PASSWORD", value: "x"} masks value
 const PAIR_NAME = ["name", "key", "Name", "Key"], PAIR_VALUE = ["value", "Value"];
-// The same pair in text (JSON, escaped JSON, YAML/flow, fields in any order and with other fields between): a hand
-// scanner, bounded per match. A name field ("name"/"key") whose value is a secret name marks the object it belongs to:
-//   flow (JSON, {a: b}): the enclosing { … } found by a depth- and quote-aware scan in both directions;
+// The same pair in text (JSON, escaped JSON, YAML/flow, fields in any order and with other fields between). A name field
+// ("name"/"key") whose value is a secret name marks the object it belongs to:
+//   flow (inside a real unclosed { or [): the enclosing { … }, from one structure pass over the text per escape depth
+//     (quotes toggle only when preceded by exactly that many backslashes, as in escaped JSON; a single quote opens only
+//     after , : { [ so apostrophes in plain text do not); an object that never closes runs to the end of the text;
 //   YAML block: the mapping of that key by indentation (lines at or deeper than the key's column, up to the first
-//   shallower line or the next "- " item of the same list; the item's own "- " line belongs to it).
-// A boundary not found within PAIR_LIMIT characters counts as the limit (the span only grows: fail closed).
+//     shallower line or the next "- " item of the same list; the item's own "- " line belongs to it), bounded.
 // Every "value" field in the span is masked whole: quoted to the close at the same escape depth (YAML '' inside),
-// bracketed to its balanced close, in flow any other value to , or } (a value on the next line too), in YAML anything
-// else (plain, empty + indented next lines, block scalars |2- >+ with tags/anchors) through its more-indented lines.
+// bracketed to its balanced close, in flow any other value to the next , } or ] (newlines included), in YAML anything
+// else (plain, empty + indented next lines, block scalars) through its more-indented lines.
 // The residual check uses the same finder but accepts only a value that is exactly a mask or a state word, with only
-// structure after it and no more-indented line under it, so a layout the masker mishandles blocks the send.
+// structure after it and no more-indented line under it; a span it could not bound blocks the send.
 const PAIR_LIMIT = 4000;
-const NAME_FIELD = /(?<![A-Za-z0-9_])\\*["']?(?:name|key|Name|Key)\\*["']?[ \t]*[:=][ \t]*\\*["']?([^"'\\\r\n,{}\[\]]{1,200})/g;
+const NAME_FIELD = /(?<![A-Za-z0-9_])(\\*)(["']?)(?:name|key|Name|Key)\\*["']?[ \t]*[:=][ \t]*(\\*["']?)([^"'\\\r\n,{}\[\]]{1,200})/g;
 const VALUE_FIELD = /(?<![A-Za-z0-9_])\\*["']?(?:value|Value)\\*["']?[ \t]*[:=][ \t]*/g;
 const lineStart = (t, i) => t.lastIndexOf("\n", i - 1) + 1;
 const lineEnd = (t, i) => { const j = t.indexOf("\n", i); return j < 0 ? t.length : j; };
 const indentOf = (line) => /^[ \t]*/.exec(line)[0].length;
-// column of the key that starts at i (a "- " before it on the same line counts as indentation)
-const keyCol = (t, i) => i - lineStart(t, i);
-function flowSpan(t, at, end) {
-  let a = Math.max(0, at - PAIR_LIMIT), d = 0;
-  for (let j = at - 1; j >= Math.max(0, at - PAIR_LIMIT); j--) { const c = t[j];
-    if (c === "}" || c === "]") d++; else if (c === "{" || c === "[") { if (d === 0) { a = j; break; } d--; } }
-  let b = Math.min(t.length, end + PAIR_LIMIT), q = null; d = 0;
-  for (let j = end; j < Math.min(t.length, end + PAIR_LIMIT); j++) { const c = t[j];
-    if (q) { if (c === "\\") j++; else if (c === q) q = null; continue; }
-    if (c === '"') q = c; else if (c === "{" || c === "[") d++; else if (c === "}" || c === "]") { if (d === 0) { b = j; break; } d--; } }
-  return [a, b];
+const keyCol = (t, i) => i - lineStart(t, i); // a "- " before the key on its line counts as indentation
+const bsBefore = (t, j) => { let n = 0; while (j - n > 0 && t[j - n - 1] === "\\") n++; return n; };
+// one forward pass: for every position the innermost open bracket outside quotes (-1: none), and each open's close
+function structure(t, depth) {
+  const encl = new Int32Array(t.length + 1), close = new Map(), stack = [];
+  let q = null;
+  for (let j = 0; j < t.length; j++) {
+    encl[j] = stack.length ? stack[stack.length - 1] : -1;
+    const c = t[j];
+    if (c === '"' || c === "'") {
+      if (bsBefore(t, j) !== depth) continue;
+      if (q === c) { q = null; continue; }
+      if (q === null && (c === '"' || /[,:{\[][ \t\r\n]*\\*$/.test(t.slice(Math.max(0, j - 8 - depth), j)))) q = c;
+      continue;
+    }
+    if (q) continue;
+    if (c === "{" || c === "[") stack.push(j);
+    else if ((c === "}" || c === "]") && stack.length) close.set(stack.pop(), j);
+  }
+  encl[t.length] = stack.length ? stack[stack.length - 1] : -1;
+  return { encl, close };
 }
 function blockSpan(t, at) {
   const col = keyCol(t, at), ls = lineStart(t, at);
-  let a = ls, steps = 0;
-  if (!/^[ \t]*-[ \t]/.test(t.slice(ls, at + 1)) || t.slice(ls, at).trim() !== "-") { // not on the item's own "- " line: walk up
-    for (let p = ls; p > 0 && steps++ < 400 && ls - p < PAIR_LIMIT; ) {
+  let a = ls, steps = 0, bounded = true;
+  if (t.slice(ls, at).trim() !== "-") { // not on the item's own "- " line: walk up
+    let p = ls;
+    for (; p > 0; ) {
+      if (steps++ > 400 || ls - p > PAIR_LIMIT) { bounded = false; break; }
       const ps = lineStart(t, p - 1), line = t.slice(ps, p - 1);
       if (line.trim() === "") { p = ps; continue; }
       const dash = /^([ \t]*)-[ \t]+/.exec(line), c = dash ? dash[0].length : indentOf(line);
@@ -330,17 +343,16 @@ function blockSpan(t, at) {
     }
   }
   let b = lineEnd(t, at);
-  for (let p = b; p < t.length && steps++ < 800 && p - at < PAIR_LIMIT; ) {
+  for (let p = b; p < t.length; ) {
+    if (steps++ > 800 || p - at > PAIR_LIMIT) { bounded = false; break; }
     const ne = lineEnd(t, p + 1), line = t.slice(p + 1, ne);
     if (line.trim() !== "") { if (indentOf(line) < col || (/^[ \t]*-[ \t]/.test(line) && indentOf(line) <= col)) break; b = ne; }
     p = ne;
   }
-  return [a, b];
+  return [a, b, bounded];
 }
-const isFlow = (t, at) => /[{,][ \t\r\n]*$/.test(t.slice(Math.max(0, at - 40), at));
-const FLOW_END = /[,}\]\r\n]/g; // searched from lastIndex, never on a copy of the rest of the text
 // end of the value that starts at i; col is the column of its key (YAML)
-function valueEnd(t, i, flow, col) {
+function valueEnd(t, i, flow, col, depth) {
   if (flow) while (i < t.length && /\s/.test(t[i])) i++;
   let bs = 0; while (t[i + bs] === "\\") bs++;
   const q = t[i + bs];
@@ -348,58 +360,74 @@ function valueEnd(t, i, flow, col) {
     for (let j = i + bs + 1; j < t.length; j++) {
       if (t[j] !== q) continue;
       if (q === "'" && bs === 0 && t[j + 1] === "'") { j++; continue; } // YAML '' inside '…'
-      let k = j, n = 0; while (k > 0 && t[k - 1] === "\\") { k--; n++; }
-      if (n === bs) return [i, j + 1];
+      if (bsBefore(t, j) === bs) return [i, j + 1];
     }
     return [i, t.length]; // unterminated: to the end
   }
   if (t[i] === "[" || t[i] === "{") {
     let d = 0, qq = null;
     for (let j = i; j < t.length; j++) { const c = t[j];
-      if (qq) { if (c === "\\") j++; else if (c === qq) qq = null; continue; }
-      if (c === '"' || c === "'") qq = c; else if (c === "[" || c === "{") d++; else if ((c === "]" || c === "}") && --d === 0) return [i, j + 1]; }
+      if (qq) { if (c === qq && bsBefore(t, j) === depth) qq = null; continue; }
+      if ((c === '"' || c === "'") && bsBefore(t, j) === depth) qq = c; else if (c === "[" || c === "{") d++; else if ((c === "]" || c === "}") && --d === 0) return [i, j + 1]; }
     return [i, t.length];
   }
   if (flow) { FLOW_END.lastIndex = i; const m = FLOW_END.exec(t); return [i, m ? m.index : t.length]; }
-  // YAML: the rest of the line and every following blank or more-indented line (plain continuation, block scalar,
-  // a value on the next line)
+  // YAML: the rest of the line and every following blank or more-indented line
   let e = lineEnd(t, i);
   for (let p = e; p < t.length; ) { const ne = lineEnd(t, p + 1), line = t.slice(p + 1, ne);
     if (line.trim() !== "" && indentOf(line) <= col) break; if (line.trim() !== "") e = ne; p = ne; }
   return [i, e];
 }
-function pairValues(t) { // [start, end, flow, col] of every value field of every sensitive-named pair
-  const out = []; let reach = 0; // a value inside an earlier value (an unterminated quote runs to the end) is covered by it
+const FLOW_END = /[,}\]]/g; // searched from lastIndex, never on a copy of the rest of the text
+// { values: [start, end, flow, col], unbounded } for every value field of every sensitive-named pair
+function pairValues(t) {
+  const out = [], seen = new Set(), structs = new Map();
+  let unbounded = false, tailFrom = Infinity; // a value running to the end of the text covers every value after it
   for (const m of t.matchAll(NAME_FIELD)) {
-    if (!sensitiveName(m[1].trim())) continue;
-    const flow = isFlow(t, m.index), [a, b] = flow ? flowSpan(t, m.index, m.index + m[0].length) : blockSpan(t, m.index);
+    if (!sensitiveName(m[4].trim())) continue;
+    const depth = m[1].length || m[3].replace(/["']/g, "").length;
+    if (!structs.has(depth)) structs.set(depth, structure(t, depth));
+    const st = structs.get(depth), open = st.encl[m.index], flow = open >= 0;
+    let a, b;
+    if (flow) { a = open; b = st.close.get(open) ?? t.length; if (!st.close.has(open)) unbounded = true; }
+    else { let ok; [a, b, ok] = blockSpan(t, m.index); if (!ok) unbounded = true; }
     VALUE_FIELD.lastIndex = a;
     for (let v; (v = VALUE_FIELD.exec(t)) && v.index < b; ) {
-      if (v.index < reach) continue;
-      const col = keyCol(t, v.index), [s, e] = valueEnd(t, v.index + v[0].length, flow, col); out.push([s, e, flow, col]); reach = Math.max(reach, e); }
+      if (seen.has(v.index) || v.index >= tailFrom) continue;
+      seen.add(v.index);
+      const col = keyCol(t, v.index), [s, e] = valueEnd(t, v.index + v[0].length, flow, col, depth);
+      out.push([s, e, flow, col]);
+      if (e >= t.length) tailFrom = Math.min(tailFrom, v.index);
+    }
   }
-  return out;
+  return { values: out, unbounded };
 }
 const PAIR_OK = new RegExp(String.raw`^(?:\\*["']?\[REDACTED:[a-z_]+\]\\*["']?|\\*""\\*|'')$`);
 const pairValueOk = (raw) => { const v = raw.trim(); return PAIR_OK.test(v) || assignOk(v) || assignOk(v.replace(/^\\*["']|\\*["']$/g, "")); };
 function maskPairs(text, counts) {
-  const spans = pairValues(text).filter(([s, e]) => !pairValueOk(text.slice(s, e))).sort((x, y) => x[0] - y[0]);
+  const spans = pairValues(text).values.filter(([s, e]) => !pairValueOk(text.slice(s, e))).sort((x, y) => x[0] - y[0] || y[1] - x[1]);
   let out = "", last = 0;
-  for (const [s, e] of spans) { if (s < last) continue; out += text.slice(last, s) + MASK; last = e; counts.secret = (counts.secret ?? 0) + 1; }
+  for (const [s, e] of spans) {
+    if (e <= last) continue; // inside a value already masked
+    const from = Math.max(s, last);
+    out += text.slice(last, from) + (from === s ? MASK : ""); last = e; if (from === s) counts.secret = (counts.secret ?? 0) + 1;
+  }
   return out + text.slice(last);
 }
 // residual: a pair value must be exactly a mask or a state word (an empty value is not), with only structure after it
-// on its line and, in YAML, no more-indented line under it
+// on its line and, in YAML, no more-indented line under it; an unbounded span blocks
 // (only the next 200 characters are read: structure, then the next key or the end of the line)
 const PAIR_AFTER = /^[ \t]*(?:[,}\]][ \t,}\]]*(?:\\*["']?[A-Za-z_][\w-]*\\*["']?[ \t]*[:=]|\r?$)|\r?$)/;
-const pairResidual = (t) => pairValues(t).some(([s, e, flow, col]) => {
-  const v = t.slice(s, e);
-  if (!pairValueOk(v.split("\n")[0]) || (!flow && v.includes("\n"))) return true;
-  const eol = lineEnd(t, e);
-  if (e < eol && !PAIR_AFTER.test(t.slice(e, Math.min(eol, e + 200)))) return true;
-  if (!flow && eol < t.length) { const next = t.slice(eol + 1, lineEnd(t, eol + 1)); if (next.trim() !== "" && indentOf(next) > col) return true; }
-  return false;
-});
+const pairResidual = (t) => { const { values, unbounded } = pairValues(t);
+  if (unbounded) return true; // a sensitive pair whose object could not be bounded: its value may lie outside the span
+  return values.some(([s, e, flow, col]) => {
+    const v = t.slice(s, e);
+    if (!pairValueOk(v.split("\n")[0]) || v.includes("\n")) return true;
+    const eol = lineEnd(t, e);
+    if (e < eol && !PAIR_AFTER.test(t.slice(e, Math.min(eol, e + 200)))) return true;
+    if (!flow && eol < t.length) { const next = t.slice(eol + 1, lineEnd(t, eol + 1)); if (next.trim() !== "" && indentOf(next) > col) return true; }
+    return false;
+  }); };
 const pairSecret = (o) => PAIR_NAME.some((n) => typeof o[n] === "string" && sensitiveName(o[n]));
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
