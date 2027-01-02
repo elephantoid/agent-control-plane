@@ -1,0 +1,107 @@
+// Blind second-pass review helpers (routine steps 4b/4c in docs/connect-duet-muse.md).
+// Field names follow agentClaim/taskContext in cloud/src/index.ts.
+import { redactDeep, redactText, residualSecrets } from "./redact.mjs";
+
+// Same rule as the server's briefOrigin(): handoff_by/handoff_from mark an agent-written task even if brief_origin
+// is missing or altered in transit. Checked here again so a bad brief_origin fails closed.
+export function isHandoff(task) {
+  const a = task?.args ?? {};
+  return String(task?.brief_origin ?? "").trim().toLowerCase() === "agent_handoff" || a.handoff_by != null || a.handoff_from != null;
+}
+const agentId = (s) => String(s ?? "").trim().toLowerCase().replace(/^agent:/, "");
+
+// Whitelist, not blacklist: topic and raw material only, never an agent's conclusion or the first pass.
+// On a handoff the title, brief, deliverable and acceptance are all proposer text (rulesFor, handoffText), and every
+// dependency output is an agent's result, so the reviewer gets only what the server put in task.handoff_source:
+//   topic  opts.ownerTopic, else handoff_source.origin_title (origin task title), else empty;
+//   inputs the chain root's owner/planner/system brief (handoff_source.brief) and tool outputs upstream of the chain
+//          (handoff_source.inputs, kind "tool"). task.inputs (the proposer's result) is never used on a handoff.
+// Other tasks keep their own title, brief and dependency outputs (the owner's work order and upstream material).
+const TRUSTED_BRIEF = new Set(["owner", "planner", "system"]);
+export function reviewerInput(task, opts = {}) {
+  const args = task?.args ?? {};
+  const row = (x) => ({ step: x?.step ?? null, from: x?.from ?? null, result: x?.result ?? null });
+  if (!isHandoff(task)) return {
+    topic: String(task?.title ?? ""), work_order: String(args.brief ?? ""), rules: String(task?.rules ?? ""),
+    inputs: (Array.isArray(task?.inputs) ? task.inputs : []).map(row),
+  };
+  const hs = task?.handoff_source ?? {};
+  const brief = hs.brief && TRUSTED_BRIEF.has(String(hs.brief.brief_origin)) && typeof hs.brief.text === "string" && hs.brief.text.trim() !== ""
+    ? [{ step: "brief", from: String(hs.brief.brief_origin), result: hs.brief.text }] : [];
+  return {
+    topic: String(opts.ownerTopic ?? hs.origin_title ?? ""),
+    work_order: null,
+    rules: String(task?.rules ?? ""),
+    // kind is re-checked here: anything not marked as a tool output is dropped (fail closed)
+    inputs: [...brief, ...(Array.isArray(hs.inputs) ? hs.inputs : []).filter((x) => x?.kind === "tool").map(row)],
+  };
+}
+
+// Reviewer result from `ai review-blind --json`. Returns { ok, reason }; reason is the "2차 리뷰 없음" text.
+const CLAUDE = /claude|sonnet|opus|haiku|fable/i;
+export function reviewVerdict(res) {
+  if (!res || typeof res !== "object") return { ok: false, reason: "실패" };
+  if (res.backend === "claude" || CLAUDE.test(String(res.model ?? ""))) return { ok: false, reason: "Claude 폴백" };
+  if (typeof res.text !== "string" || res.text.trim() === "") return { ok: false, reason: "빈 출력" };
+  return { ok: true, reason: null };
+}
+
+// Quote check for the union merge. Both passes are checked against the same allow-list text: the reviewer input's
+// work order and input results (what the reviewer saw), never the claim, the topic or the rules. A quote counts only if
+//   - with masks removed it still has at least MIN_QUOTE characters of its own,
+//   - it is not (part of) the rules text or the topic,
+//   - it appears verbatim, whitespace-collapsed and masked, in one allow-list string.
+export const MIN_QUOTE = 12;
+const squash = (s) => String(s).replace(/\s+/g, " ").trim();
+const MASK_RX = /\[REDACTED(?::[a-z_]+)?\]/g;
+function strings(v, out = []) {
+  if (typeof v === "string") out.push(squash(redactText(v).text));
+  else if (Array.isArray(v)) v.forEach((x) => strings(x, out));
+  else if (v && typeof v === "object") Object.values(v).forEach((x) => strings(x, out));
+  return out;
+}
+export function allowList(input) {
+  return strings([input?.work_order ?? "", (Array.isArray(input?.inputs) ? input.inputs : []).map((x) => x?.result ?? null)]).filter(Boolean);
+}
+export function quoteFound(quote, input) {
+  if (typeof quote !== "string") return false;
+  const q = squash(redactText(quote).text);
+  if (squash(q.replace(MASK_RX, " ")).length < MIN_QUOTE) return false;
+  const outside = [squash(redactText(String(input?.rules ?? "")).text), squash(redactText(String(input?.topic ?? "")).text)];
+  if (outside.some((s) => s !== "" && s.includes(q))) return false;
+  return allowList(input).some((s) => s.includes(q));
+}
+export function keepQuoted(findings, input) {
+  const all = Array.isArray(findings) ? findings : [];
+  const kept = all.filter((f) => quoteFound(f?.quote, input));
+  return { kept, dropped: all.length - kept.length };
+}
+
+// Input limit (Atlas decision 2027-01-02), checked before masking, in UTF-8 bytes (not characters): every string the
+// reviewer input holds before masking (topic, work order, rules, the owner brief and each input result, including keys
+// and numbers inside results), summed. Masking is quadratic on its worst input (a keyword repeated with no separator),
+// so a larger input is not masked at all and nothing is sent ("입력 과대", fail closed). The value is the size at which
+// that worst input still masks in under half a second per pass (redactText, residualSecrets); measurements are in
+// docs/acp-mailbox-mac-routine.md ("입력 상한").
+export const MAX_INPUT_BYTES = 12 * 1024;
+export function inputBytes(v) {
+  if (typeof v === "string") return Buffer.byteLength(v, "utf8");
+  if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return Buffer.byteLength(String(v), "utf8");
+  if (Array.isArray(v)) return v.reduce((n, x) => n + inputBytes(x), 0);
+  if (v && typeof v === "object") return Object.entries(v).reduce((n, [k, x]) => n + Buffer.byteLength(k, "utf8") + inputBytes(x), 0);
+  return 0;
+}
+// the reviewer input's own field names (topic, work_order, rules, inputs, step, from, result) are structure, not input
+const rawBytes = (raw) => inputBytes([raw.topic, raw.work_order, raw.rules, ...raw.inputs.map((x) => [x.step, x.from, x.result])]);
+
+// Step 4b end to end, before anything is sent: whitelist → "원자료 없음" check → input limit → mask → residual-secret check.
+// Returns { ok, reason, input, redactions, redacted_total, input_bytes }; reason is the "2차 리뷰 없음" text when ok is false.
+export function prepareReview(task, opts = {}) {
+  const raw = reviewerInput(task, opts);
+  if (isHandoff(task) && raw.inputs.length === 0) return { ok: false, reason: "원자료 없음", input: null, redactions: {}, redacted_total: 0 };
+  const bytes = rawBytes(raw), limit = MAX_INPUT_BYTES; // fixed: no caller can raise it
+  if (bytes > limit) return { ok: false, reason: "입력 과대", input: null, redactions: {}, redacted_total: 0, input_bytes: bytes, limit };
+  const { value, counts, total } = redactDeep(raw);
+  if (residualSecrets(value).length) return { ok: false, reason: "비밀 제거 실패", input: null, redactions: counts, redacted_total: total, input_bytes: bytes };
+  return { ok: true, reason: null, input: value, redactions: counts, redacted_total: total, input_bytes: bytes };
+}
