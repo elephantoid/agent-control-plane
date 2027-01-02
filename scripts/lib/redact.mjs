@@ -8,7 +8,7 @@ const B = "(?<![0-9A-Za-z])", E = "(?![0-9A-Za-z])";
 const luhn = (d) => { let s = 0; for (let i = 0; i < d.length; i++) { let n = +d[d.length - 1 - i]; if (i % 2) { n *= 2; if (n > 9) n -= 9; } s += n; } return s % 10 === 0; };
 const digits = (m) => m.replace(/\D/g, "");
 // Sensitive key names, also inside longer names. Shared by the key=value rule, the residual check and object keys.
-const WORDS = String.raw`password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token|credential|account[_-]?key|shared[_-]?access[_-]?(?:key|signature)|비밀번호|패스워드`;
+const WORDS = String.raw`password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token|credential|account[_-]?key|shared[_-]?access[_-]?(?:key|signature)|authorization|cookie|비밀번호|패스워드`;
 const KEY = String.raw`[A-Za-z0-9_\-가-힣]*(?:${WORDS})[A-Za-z0-9_\-가-힣]*`; // DB_PASSWORD, "apiKey", DB_비밀번호, -비밀번호
 // Whole operators (:=, ==, ===, =>, =, :), so an operator character is never taken for the value.
 const OP = String.raw`(?::=|={1,3}>?|=>|:)`;
@@ -33,8 +33,8 @@ const NOT_ACCOUNT = String.raw`(?<!(?:release|version|ver|build|order|tracking|i
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
-  ["auth_header", /(?<![A-Za-z0-9-])(?:proxy-)?authorization[ \t]*:[ \t]*[^\r\n]+/gi],
-  ["cookie", /(?<![A-Za-z0-9-])(?:set-)?cookie[ \t]*:[ \t]*[^\r\n]+/gi],
+  ["auth_header", /(?<![A-Za-z0-9-])(?:proxy-)?authorization\\*["']?[ \t]*:[ \t]*[^\r\n]+/gi],
+  ["cookie", /(?<![A-Za-z0-9-])(?:set-)?cookie\\*["']?[ \t]*:[ \t]*[^\r\n]+/gi],
   ["aws_key", /\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g],
   ["aws_secret", /(?<![A-Za-z0-9])aws_?secret_?(?:access_?)?key["' \t]*(?:[:=]>?|[ \t])[ \t"']*[A-Za-z0-9\/+=]{40}/gi],
   ["github_token", /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b/g],
@@ -87,7 +87,7 @@ const RESIDUAL = [
   /\b(?:agt|own|run|lse)_[A-Za-z0-9]{8,}/, /\bwhsec_[A-Za-z0-9+/=]{8,}/, /\bgl(?:pat|dt|rt|ptt|cbt|soat)-[A-Za-z0-9_-]{8,}/,
   /\bnpm_[A-Za-z0-9]{16,}/, /\bhf_[A-Za-z0-9]{16,}/, /\bSG\.[A-Za-z0-9_-]{8,}\./,
   /hooks\.slack\.com\/(?:services|workflows|triggers)\/|discord(?:app)?\.com\/api\/webhooks\/|\.webhook\.office\.com\//i,
-  /(?<![A-Za-z0-9-])(?:(?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:[ \t]*(?!\[REDACTED:)\S/i,
+  /(?<![A-Za-z0-9-])(?:(?:proxy-)?authorization|(?:set-)?cookie)\\*["']?[ \t]*:[ \t]*["'\\]*(?!\[REDACTED:)\S/i,
   // looser than the masker: after a sensitive key and separator, any quote run, then any non-space that is not exactly a mask
   new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "i"),
 ];

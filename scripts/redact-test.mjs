@@ -268,4 +268,14 @@ for (const [k, v] of Object.entries(SHORT)) for (const pre of ["\n", "\t", "\r\n
   for (const k of ["주문번호 2027-0102-123456", "버전/커밋 숫자열", "이메일 같은 git 주소", "ISBN/전화 비슷", "타임스탬프 20270102-1234567", "날짜+시간 2027-01-02 10:52:30", "주소 같은 일반 문장"])
     ok(`probe-c over-mask kept as is: ${k}`, redactText(over[k]).text === over[k], redactText(over[k]).text);
 }
+// Security review: JSON-form Authorization/Cookie headers, as text (plain and escaped) and as parsed objects.
+for (const j of ['{"Authorization":"Basic YWRtaW46aHVudGVyMg=="}', '{"Cookie":"sid=abc123"}', '{"Set-Cookie": "sid=abc123; Path=/"}',
+  '"{\\"Authorization\\":\\"Bearer abc.def\\"}"', "{'proxy-authorization': 'Basic Zm9vOmJhcg=='}"]) {
+  const x = redactText(j).text;
+  ok(`json header text masked: ${j.slice(0, 22)}`, !/YWRtaW46|abc123|abc\.def|Zm9vOmJhcg/.test(x) && residualSecrets({ s: x }).length === 0, x);
+  ok(`json header text raw flagged by residual: ${j.slice(0, 22)}`, residualSecrets({ s: j }).length > 0);
+  let o = null; try { o = JSON.parse(j); if (typeof o === "string") o = JSON.parse(o); } catch {}
+  if (o) { const d = redactDeep(o); ok(`json header object masked: ${j.slice(0, 22)}`, !/YWRtaW46|abc123|abc\.def/.test(JSON.stringify(d.value)) && residualSecrets(d.value).length === 0, JSON.stringify(d.value));
+    ok(`json header object raw flagged: ${j.slice(0, 22)}`, residualSecrets(o).length > 0); }
+}
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
