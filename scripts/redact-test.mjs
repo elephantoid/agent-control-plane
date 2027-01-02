@@ -67,6 +67,32 @@ ok("object key: residual flags an unmasked sensitive key", residualSecrets({ pas
 ok("object key: residual clean after redactDeep", residualSecrets(ok1.value).length === 0);
 ok("key words without a value stay", r("max token budget, password policy, secret santa").text === "max token budget, password policy, secret santa");
 
+// Round 2, finding 1: anything under a sensitive key is masked whole (arrays, nested objects), and residual sees it.
+const nest = redactDeep({ password: ["hunter2", "x"], credentials: { user: "kim", pass: "zz" }, tokens: [{ v: "abc" }], secret: 42, tokenEmpty: "" });
+ok("r2-1: arrays/objects under sensitive keys masked whole", nest.value.password === "[REDACTED:secret]" && nest.value.credentials === "[REDACTED:secret]"
+  && nest.value.tokens === "[REDACTED:secret]" && nest.value.secret === "[REDACTED:secret]" && nest.value.tokenEmpty === "", JSON.stringify(nest.value));
+ok("r2-1: residual flags unmasked nested value under a sensitive key", residualSecrets({ password: ["hunter2"] }).length > 0 && residualSecrets({ auth: { api_key: { v: "x" } } }).length > 0);
+ok("r2-1: residual clean after masking nested", residualSecrets(nest.value).length === 0);
+// Round 2, finding 2: object keys are matched unanchored.
+const un = redactDeep({ userPassword: "a", "x-api-key-value": "b", 비밀번호_확인: "c", my_token_v2: "d", note: "ok" });
+ok("r2-2: unanchored sensitive object keys", ["userPassword", "x-api-key-value", "비밀번호_확인", "my_token_v2"].every((k) => un.value[k] === "[REDACTED:secret]") && un.value.note === "ok", JSON.stringify(un.value));
+ok("r2-2: residual flags them unmasked", residualSecrets({ userPassword: "a" }).length > 0 && residualSecrets({ 비밀번호_확인: "c" }).length > 0);
+// Round 2, finding 3: escaped JSON text (a JSON string embedded in a string).
+const esc = JSON.stringify(JSON.stringify({ password: "Hunter Two 22", api_key: alnum(12) })).slice(1, -1); // {\"password\":\"Hunter Two 22\",...}
+const ex = r(esc);
+ok("r2-3: escaped JSON values masked", !ex.text.includes("Hunter") && !ex.text.includes(alnum(12)) && (ex.counts.secret ?? 0) === 2, JSON.stringify(ex));
+ok("r2-3: residual flags escaped JSON secret left unmasked", residualSecrets(esc).length > 0 && residualSecrets(ex.text).length === 0);
+// Round 2, finding 4: a quoted value is masked to its closing quote, spaces included.
+for (const s of [`password: "Correct Horse Battery Staple"`, `password='correct horse battery'`, `"secret": "a b c d e"`]) {
+  const x = r(s); ok(`r2-4: whole quoted value: ${s.slice(0, 20)}`, !/horse|Horse|Staple|b c d/.test(x.text) && x.counts.secret === 1, JSON.stringify(x));
+}
+ok("r2-4: residual flags a short quoted value", residualSecrets(`password: "ab"`).length > 0);
+// Round 2, finding 5: Korean key names with prefixes/dash before them.
+for (const s of ["-비밀번호: qwer1234!", "DB_비밀번호=qwer1234", "관리자비밀번호: qwer1234", "user-패스워드 = abcd1234"]) {
+  const x = r(s); ok(`r2-5: Korean key form: ${s}`, !x.text.includes("qwer1234") && !x.text.includes("abcd1234") && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+ok("r2-5: residual flags a short Korean-key value", residualSecrets("DB_비밀번호=ab").length > 0 && residualSecrets("-비밀번호: x").length > 0);
+
 // Finding 2: residual runs on decoded strings, so a newline/tab before the secret cannot hide it.
 const SHORT = { "sk-": "sk-ant-" + alnum(12), gh: "ghp_" + alnum(12), pw: "password=abc", pk: "-----BEGIN " + "PRIVATE KEY-----", whsec: "whsec_" + alnum(10) };
 for (const [k, v] of Object.entries(SHORT)) for (const pre of ["\n", "\t", "\r\n", "x\n"]) {
