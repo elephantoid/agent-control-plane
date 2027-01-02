@@ -1039,6 +1039,11 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ["indent 8 in text", "응답:\n" + JSON.stringify({ meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq"]] }, null, 8)],
     ["CRLF indented", JSON.stringify({ meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq"]] }, null, 2).replace(/\n/g, "\r\n")],
     ["cut inside the secret's row", '{"meta":{"columns":["user","password"]},"data":[["alice","hunter2zq'],
+    // review of 226e7cc: full-width brackets (the first pass sees the normalized text), raw newlines inside a value
+    ["full-width truncated", "｛＂columns＂：［＂password＂］，＂data＂：［［＂x＂，@@ ＂hunter2zq"],
+    ["raw newline in a value", '{"name":"password","value":"line1\nhunter2zq"}'],
+    ["raw newline in a row cell", '{"columns":["user","password"],"data":[["alice","a\nhunter2zq"]]}'],
+    ["raw newline, cut, no marker", '{"columns":["password"],"data":[["line1\nhunter2zq'],
     ["indented JSON in text", "응답:\n{\n \"meta\": {\"columns\": [\"password\"]},\n \"data\": [[\"hunter2zq\"]]\n}\n끝"],
   ]) for (const [mode, x] of modes(v)) { const r = send(x); ok(`label rule review: ${name}/${mode} masked, not blocked`, r.ok && !JSON.stringify(r.input).includes("hunter2zq"), JSON.stringify(r.reason ?? r.input?.inputs[0].result).slice(0, 200)); }
   { const full = JSON.stringify({ meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq"]] }), a = full.indexOf("hunter2zq"), bad = [];

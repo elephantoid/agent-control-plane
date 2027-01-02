@@ -709,30 +709,44 @@ function jsonOf(s) { // a JSON object or array, or undefined
 // truncated result), so a header in one span makes the rows in another hot.
 const JSON_WORK = 64;
 const JSON_START = /^\s*(?:["{}\[\]\-0-9]|true\b|false\b|null\b)/;
-function jsonSpans(s) {
-  const spans = []; let work = 0; const budget = JSON_WORK * s.length + 4096;
+// raw newlines inside JSON strings (invalid JSON, common in tool output) read as \n
+function escapeNl(t) {
+  let o = "", str = false;
+  for (let k = 0; k < t.length; k++) { const c = t[k];
+    if (str) { if (c === "\\") { o += c + (t[k + 1] ?? ""); k++; continue; } if (c === '"') str = false; else if (c === "\n") { o += "\\n"; continue; } else if (c === "\r") { o += "\\r"; continue; } }
+    else if (c === '"') str = true;
+    o += c; }
+  return o;
+}
+const TRUNC_MARK = /^\s*(?:…|\.\.\.)?\s*\[?\(?truncated[^\n]*\s*$/i; // "…[truncated 4096 bytes]" after a cut value
+const hasLabel = (t) => { for (const m of t.matchAll(/"((?:[^"\\\n]|\\.){1,60})"/g)) if (labelPrim(m[1])) return true; return false; };
+function jsonSpans(s, repair = true) {
+  const spans = []; let work = 0, repaired = !repair; const budget = JSON_WORK * s.length + 4096;
   for (let i = 0; i < s.length; i++) {
     if (s[i] !== "{" && s[i] !== "[") continue;
     let n = i + 1; while (n < s.length && " \t\r\n".includes(s[n])) n++; // any indentation, CRLF included
     work += n - i;
     if (!JSON_START.test(s.slice(n, n + 6)) || (s[i] === "{" && !/^["}]/.test(s[n] ?? ""))) continue;
-    let str = false, end = -1, k = i, cut = false; const open = [];
+    // a newline inside a string does not end the scan (a multi-line value); nl is the first one, openNl the brackets open there
+    let str = false, end = -1, k = i, nl = -1, openNl = null; const open = [];
     for (; k < s.length; k++) {
       const c = s[k];
-      if (str) { if (c === "\\") k++; else if (c === '"') str = false; else if (c === "\n") { cut = true; break; } continue; }
+      if (str) { if (c === "\\") k++; else if (c === '"') str = false; else if (c === "\n" && nl < 0) { nl = k; openNl = open.slice(); } continue; }
       if (c === '"') str = true; else if (c === "{" || c === "[") open.push(c); else if (c === "}" || c === "]") { open.pop(); if (!open.length) { end = k + 1; break; } }
     }
     work += k - i + 1;
     if (work > budget) throw Object.assign(new RangeError("JSON scan over budget"), { code: "INPUT_DEPTH" });
-    let v = end > 0 ? jsonOf(s.slice(i, end)) : undefined;
-    let fixed = false;
-    if (v === undefined && end < 0 && cut) { // a newline inside a string: a truncation marker after a cut value
-      const w = repairTail(s.slice(i, k), true, open); if (w !== undefined) { spans.push([i, k, w, true]); i = k - 1; continue; }
-    }
-    if (v === undefined && end < 0 && !cut && k >= s.length) {
-      v = repairTail(s.slice(i), str, open);
-      if (v === undefined) { spans.tail = i; break; } // unrepairable to the end of the text: masked whole
-      end = s.length; fixed = true;
+    let v, fixed = false;
+    if (end > 0) v = jsonOf(s.slice(i, end)) ?? (nl >= 0 ? jsonOf(escapeNl(s.slice(i, end))) : undefined);
+    else if (!repaired) { // open to the end of the text: a cut result (repaired once per string: the repair is linear)
+      repaired = true;
+      if (nl >= 0 && TRUNC_MARK.test(s.slice(nl))) { // a truncation marker after a value cut at the newline
+        v = repairTail(s.slice(i, nl), true, openNl); if (v !== undefined) { spans.push([i, nl, v, true]); i = nl - 1; continue; }
+      } else if (nl < 0 || hasLabel(s.slice(i))) v = repairTail(nl >= 0 ? escapeNl(s.slice(i)) : s.slice(i), str, open);
+      if (v !== undefined) { end = s.length; fixed = true; }
+      // unrepairable, or multi-line text naming a secret: masked from here to the end (first pass); the scan goes on
+      // inside it, so the later passes and the residual check still see the inner spans
+      else if (nl < 0 || hasLabel(s.slice(i))) spans.tail ??= i;
     }
     if (v === undefined) continue;
     spans.push([i, end, v, fixed]); i = end - 1;
@@ -766,8 +780,10 @@ function repairTail(t, inStr, open) { // linear scans only (no $-anchored regex 
   for (const body of bodies) for (const x of cands(body)) { const v = jsonOf(x + close) ?? jsonOf(quoted(x) + close); if (v !== undefined) return v; }
   return undefined;
 }
-function jsonRegions(s) {
-  const spans = jsonSpans(s), out = [];
+// repair: only on the original text (the first pass); masked text is broken by the text rules' own masks, and a
+// "repair" there could drop text that the first pass already handled
+function jsonRegions(s, repair = true) {
+  const spans = jsonSpans(s, repair), out = [];
   if (spans.length) out.push({ spans: spans.map(([a, e]) => [a, e]), value: spans.length === 1 ? spans[0][2] : spans.map((x) => x[2]), fixed: spans.some((x) => x[3]) });
   if (spans.tail !== undefined) out.tail = spans.tail;
   return out;
@@ -1003,18 +1019,19 @@ export function redactDeep(v, roots = [[]]) {
   const hit = () => { counts.secret = (counts.secret ?? 0) + 1; return MASK; };
   const add = (c) => { for (const [k, n] of Object.entries(c)) counts[k] = (counts[k] ?? 0) + n; };
   const text = (x) => {
-    const regions = jsonRegions(x), edits = [];
+    x = normalize(x); // the text rules see the normalized text (full-width ｛［＂ are { [ "): so does this pass
+    const regions = jsonRegions(x), edits = [], tail = regions.tail ?? x.length;
     if (regions.tail !== undefined) edits.push([regions.tail, x.length, hit()]);
     for (const g of regions) {
       const r = redactDeep(g.value); if (!r.total && !g.fixed) continue;
       add(r.counts); const vals = g.spans.length === 1 ? [r.value] : r.value;
-      g.spans.forEach(([a, e], i) => edits.push([a, e, JSON.stringify(vals[i], null, indentOfJson(x.slice(a, e)) || undefined)]));
+      g.spans.forEach(([a, e], i) => { if (e <= tail) edits.push([a, e, JSON.stringify(vals[i], null, indentOfJson(x.slice(a, e)) || undefined)]); });
     }
     for (const [a, e, t] of edits.sort((p, q) => q[0] - p[0])) x = x.slice(0, a) + t + x.slice(e); // last first: offsets stay valid
     const r = redactText(x); add(r.counts); x = r.text;
     // the text rules can mask a name field inside JSON text ("Key":"Environment"); run the structural rules once more
     // on the result, so the pair safety net masks its value instead of the residual check blocking it
-    const again = [], rg = jsonRegions(x); // no tail masking here: the text rules' own masks can unbalance quotes
+    const again = [], rg = jsonRegions(x, false); // no repair or tail masking: the text rules' own masks break JSON
     for (const g of rg) {
       const q = redactDeep(g.value); if (!q.total && !g.fixed) continue;
       add(q.counts); const vals = g.spans.length === 1 ? [q.value] : q.value;
@@ -1068,7 +1085,7 @@ export function residualSecrets(v, roots = [[]]) {
     for (const h of entropyHits(s)) found.add(h);
     // an unparsable tail is not flagged: the masker masks one in the original text (first pass), and in masked text
     // the text rules' own masks can leave quotes unbalanced
-    const rg = jsonRegions(s0);
+    const rg = jsonRegions(s0, false);
     for (const g of rg) for (const f of residualSecrets(g.value)) found.add("json:" + f); }; // a repaired span: checked as parsed
   const walk = (x, cols = null, hdrs = null) => {
     if (typeof x === "string") { test(x); return; }
