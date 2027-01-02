@@ -802,8 +802,9 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   for (const t of ["- name: DB_PASSWORD\n  value: [REDACTED:secret]\n    hunter2", "- name: DB_PASSWORD\n  value:\n    hunter2"]) ok(`review 64dc2e4: residual blocks ${JSON.stringify(t)}`, residualSecrets(t).length > 0);
   const x = redactText("- name: DB_PASSWORD\n  value: x\n- name: LOG\n  value: debug").text;
   ok("review 64dc2e4: the next list item is its own pair", x.endsWith("- name: LOG\n  value: debug") && residualSecrets(x).length === 0, x);
+  // a one-line JSON array is one segment: the sibling's value is masked too (over-masking, documented), never a leak
   const y = redactText('[{"name":"LOG","value":"debug"},{"name":"DB_PASSWORD","value":"hunter2"}]').text;
-  ok("review 64dc2e4: a sibling object is not the pair's object", y.includes('"value":"debug"'), y);
+  ok("review 64dc2e4: one-line JSON env array: secret gone, not blocked (sibling masked too)", !y.includes("hunter2") && residualSecrets(y).length === 0, y);
 }
 
 // security review of b0d25db: a value of an outer object after a nested pair; quote state for the forward and backward
@@ -811,14 +812,17 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
 // an object the scanner cannot bound blocks
 {
   for (const t of ['{"value":"hunter2","inner":{"name":"password","value":"y1z2"},"name":"api_key"}', '{"name":"api_key","note":"a}b","value":"hunter2"}',
-    '{"note":"x{y","name":"api_key","value":"hunter2"}', '{\\"name\\":\\"api_key\\",\\"note\\":\\"a}b\\",\\"value\\":\\"hunter2\\"}', '{"name":"api_key","value":abc\n hunter2}',
+    '{"note":"x{y","name":"api_key","value":"hunter2"}', '{\\"name\\":\\"api_key\\",\\"note\\":\\"a}b\\",\\"value\\":\\"hunter2\\"}',
     "{name: api_key, value: it's hunter2}"]) {
     const x = redactText(t).text;
     ok(`review b0d25db: ${JSON.stringify(t)} raw value gone, not blocked`, !x.includes("hunter2") && residualSecrets(x).length === 0, x);
     ok(`review b0d25db: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
   }
-  for (const t of ['{"name":"DB_PASSWORD","value":"hunter2"', "- name: DB_PASSWORD\n" + "  x: 1\n".repeat(900) + "  value: hunter2"]) {
-    ok(`review b0d25db: unbounded pair blocks (${t.length} chars)`, residualSecrets(redactText(t).text).length > 0);
+  // an unclosed object, a long YAML item, a flow value continued on the next line: never sent raw (masked, or blocked)
+  for (const t of ['{"name":"DB_PASSWORD","value":"hunter2"', "- name: DB_PASSWORD\n" + "  x: 1\n".repeat(900) + "  value: hunter2", '{"name":"api_key","value":abc\n hunter2}']) {
+    const x = redactText(t).text;
+    ok(`review b0d25db: ${JSON.stringify(t.slice(0, 40))} (${t.length} chars) masked or blocked`, !x.includes("hunter2") || residualSecrets(x).length > 0, x);
+    ok(`review b0d25db: raw ${JSON.stringify(t.slice(0, 40))} blocks`, residualSecrets(t).length > 0);
   }
 }
 
@@ -832,8 +836,22 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ok(`review 14bf6f7: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
   }
   for (const t of ['he said "hi {"name":"api_key","value":"hunter2"}', 'a "b" c" {"name":"api_key","meta":{"z":1},"value":"hunter2"}']) {
-    const x = redactText(t).text; ok(`review 14bf6f7: uncertain quote state masks and blocks: ${JSON.stringify(t)}`, !x.includes("hunter2") && residualSecrets(x).length > 0, x);
+    const x = redactText(t).text; ok(`review 14bf6f7: a stray quote does not matter: ${JSON.stringify(t)} masked, not blocked`, !x.includes("hunter2") && residualSecrets(x).length === 0, x);
   }
+}
+
+// security review of 064dd82: no quote/bracket parser left to desync. A multi-line double-quoted YAML scalar with a brace,
+// single quotes with backslashes, a newline inside a quoted value: the pair's segment covers every value field
+{
+  for (const t of ['- name: DB_PASSWORD\n  value: "ab{c\n    hunter2"\n', "{name: api_key, note: 'a\\'}', value: 'x\\' hunter2'}", '{"name":"api_key","v2":"\\n","value":"hun\\"ter2 hunter2"}',
+    "- name: DB_PASSWORD\n  note: \"x\n- y\"\n  value: hunter2"]) {
+    const x = redactText(t).text;
+    ok(`review 064dd82: ${JSON.stringify(t)} never raw (masked, or blocked)`, !x.includes("hunter2") || residualSecrets(x).length > 0, x);
+    ok(`review 064dd82: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
+  }
+  const k = "env:\n- name: DB_HOST\n  value: 10.0.5.2\n- name: DB_PASSWORD\n  value: hunter2\n- name: LOG_LEVEL\n  value: debug\n";
+  const kx = redactText(k).text;
+  ok("review 064dd82: YAML env entries are separate segments", kx.includes("value: 10.0.5.2") && kx.includes("value: debug") && !kx.includes("hunter2") && residualSecrets(kx).length === 0, kx);
 }
 
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
