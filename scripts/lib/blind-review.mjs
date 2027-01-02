@@ -1,6 +1,6 @@
 // Blind second-pass review helpers (routine steps 4b/4c in docs/connect-duet-muse.md).
 // Field names follow agentClaim/taskContext in cloud/src/index.ts.
-import { redactDeep, redactText, residualSecrets } from "./redact.mjs";
+import { redactDeep, redactText, residualSecrets, JSON_DEPTH } from "./redact.mjs";
 
 // Same rule as the server's briefOrigin(): handoff_by/handoff_from mark an agent-written task even if brief_origin
 // is missing or altered in transit. Checked here again so a bad brief_origin fails closed.
@@ -77,31 +77,77 @@ export function keepQuoted(findings, input) {
   return { kept, dropped: all.length - kept.length };
 }
 
-// Input limit (Atlas decision 2027-01-02), checked before masking, in UTF-8 bytes (not characters): every string the
-// reviewer input holds before masking (topic, work order, rules, the owner brief and each input result, including keys
-// and numbers inside results), summed. Masking is quadratic on its worst input (a keyword repeated with no separator),
-// so a larger input is not masked at all and nothing is sent ("입력 과대", fail closed). The value is the size at which
-// that worst input still masks in under half a second per pass (redactText, residualSecrets); measurements are in
-// docs/acp-mailbox-mac-routine.md ("입력 상한").
+// Input limit (Atlas decision 2027-01-02), in UTF-8 bytes (not characters) of the serialized reviewer input: the
+// JSON.stringify of the whitelisted input before masking (topic, work order, rules, each input row with its keys,
+// quotes, commas and nulls: every byte that would be sent, not just the strings), and again of the masked input that
+// is actually sent (a mask can be longer than what it replaces). Masking is quadratic on its worst input (a keyword
+// repeated with no separator), so a larger input is not masked at all and nothing is sent ("입력 과대", fail closed).
+// The value is the size at which that worst input still masks in under half a second per pass (redactText,
+// residualSecrets); measurements are in docs/acp-mailbox-mac-routine.md ("입력 상한").
 export const MAX_INPUT_BYTES = 12 * 1024;
-export function inputBytes(v) {
-  if (typeof v === "string") return Buffer.byteLength(v, "utf8");
-  if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return Buffer.byteLength(String(v), "utf8");
-  if (Array.isArray(v)) return v.reduce((n, x) => n + inputBytes(x), 0);
-  if (v && typeof v === "object") return Object.entries(v).reduce((n, [k, x]) => n + Buffer.byteLength(k, "utf8") + inputBytes(x), 0);
-  return 0;
+// Nesting limit: deeper input is not walked at all (the masker, the residual check and JSON.stringify recurse), so
+// depth 2000 cannot throw a RangeError half way; it is "입력 과대" like an oversized input.
+export const MAX_INPUT_DEPTH = 64;
+// The one serializer: the limit check measures it and the CLI writes exactly it to input.json, so "every byte that would
+// be sent" is the file's size (no indentation or newline added after the check).
+export const serializeInput = (v) => JSON.stringify(v) ?? "";
+export const inputBytes = (v) => Buffer.byteLength(serializeInput(v), "utf8");
+// depth of nested arrays/objects, iterative (a recursive walk is what overflows); stops counting past limit
+export function inputDepth(v, limit = MAX_INPUT_DEPTH) {
+  let max = 0; const stack = [[v, 0]];
+  while (stack.length) {
+    const [x, d] = stack.pop();
+    if (!x || typeof x !== "object") continue;
+    if (d + 1 > max) { max = d + 1; if (max > limit) return max; }
+    for (const y of Array.isArray(x) ? x : Object.values(x)) if (y && typeof y === "object") stack.push([y, d + 1]);
+  }
+  return max;
 }
-// the reviewer input's own field names (topic, work_order, rules, inputs, step, from, result) are structure, not input
-const rawBytes = (raw) => inputBytes([raw.topic, raw.work_order, raw.rules, ...raw.inputs.map((x) => [x.step, x.from, x.result])]);
 
 // Step 4b end to end, before anything is sent: whitelist → "원자료 없음" check → input limit → mask → residual-secret check.
 // Returns { ok, reason, input, redactions, redacted_total, input_bytes }; reason is the "2차 리뷰 없음" text when ok is false.
+// Share of the reviewed material that masking removed: characters of every string, number and object key, before
+// masking against after with the masks themselves taken out (a mask is not content the reviewer can read).
+// Structure (brackets, quotes, the wrapper's own keys) is not content, so a result masked down to its keys counts as
+// masked. Above MAX_MASKED_SHARE the second review would read next to nothing, so it is not run ("입력이 거의 가려짐").
+// 0.9 (Sentinel acp22d): truncated tool output whose tail is masked sits at 0.95–1.0 (the share of cut JSON lists at or
+// above any threshold from 0.6 to 0.95 is the same 17.7%); over-masked normal results stay below 0.77 but for a few
+// near-total ones. 0.8 would also drop a readable log at 0.896.
+export const MAX_MASKED_SHARE = 0.9;
+const contentChars = (v) => {
+  if (typeof v === "string") return v.replace(MASK_RX, "").length;
+  if (typeof v === "number" || typeof v === "bigint") return String(v).length;
+  if (!v || typeof v !== "object") return 0;
+  let n = 0; for (const [k, y] of Object.entries(v)) n += (Array.isArray(v) ? 0 : k.length) + contentChars(y);
+  return n;
+};
+export function maskedShare(before, after) { // the wrapper's own keys (topic, inputs, step, result) are not content;
+  // over the material under review: each input row's result (the topic,
+  // work order and rules are the reviewer's instructions, not what it checks, and would dilute a small masked result)
+  const wrap = (x) => (Array.isArray(x?.inputs) ? x.inputs.map((r) => r?.result) : []);
+  const b = wrap(before).reduce((n, y) => n + contentChars(y), 0), a = wrap(after).reduce((n, y) => n + contentChars(y), 0);
+  return b > 0 ? Math.max(0, 1 - a / b) : 0;
+}
 export function prepareReview(task, opts = {}) {
+  try { return prepare(task, opts); } catch (e) {
+    if (e?.code === "INPUT_DEPTH") return { ok: false, reason: "입력 과대", input: null, redactions: {}, redacted_total: 0, depth_limit: JSON_DEPTH };
+    return { ok: false, reason: "실패", input: null, redactions: {}, redacted_total: 0 };
+  }
+}
+function prepare(task, opts) {
   const raw = reviewerInput(task, opts);
   if (isHandoff(task) && raw.inputs.length === 0) return { ok: false, reason: "원자료 없음", input: null, redactions: {}, redacted_total: 0 };
-  const bytes = rawBytes(raw), limit = MAX_INPUT_BYTES; // fixed: no caller can raise it
+  const limit = MAX_INPUT_BYTES, depthLimit = MAX_INPUT_DEPTH; // fixed: no caller can raise them
+  const depth = inputDepth(raw, depthLimit);
+  if (depth > depthLimit) return { ok: false, reason: "입력 과대", input: null, redactions: {}, redacted_total: 0, input_depth: depth, depth_limit: depthLimit };
+  const bytes = inputBytes(raw);
   if (bytes > limit) return { ok: false, reason: "입력 과대", input: null, redactions: {}, redacted_total: 0, input_bytes: bytes, limit };
-  const { value, counts, total } = redactDeep(raw);
-  if (residualSecrets(value).length) return { ok: false, reason: "비밀 제거 실패", input: null, redactions: counts, redacted_total: total, input_bytes: bytes };
-  return { ok: true, reason: null, input: value, redactions: counts, redacted_total: total, input_bytes: bytes };
+  const roots = raw.inputs.map((_, i) => ["inputs", i, "result"]); // the label rule's roots: each tool result
+  const { value, counts, total } = redactDeep(raw, roots);
+  if (residualSecrets(value, roots).length) return { ok: false, reason: "비밀 제거 실패", input: null, redactions: counts, redacted_total: total, input_bytes: bytes };
+  const share = maskedShare(raw, value);
+  if (share >= MAX_MASKED_SHARE) return { ok: false, reason: "입력이 거의 가려짐", input: null, redactions: counts, redacted_total: total, input_bytes: bytes, masked_share: +share.toFixed(3) };
+  const sent = inputBytes(value);
+  if (sent > limit) return { ok: false, reason: "입력 과대", input: null, redactions: counts, redacted_total: total, input_bytes: bytes, sent_bytes: sent, limit };
+  return { ok: true, reason: null, input: value, redactions: counts, redacted_total: total, input_bytes: bytes, sent_bytes: sent, masked_share: +share.toFixed(3) };
 }

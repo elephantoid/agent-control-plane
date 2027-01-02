@@ -2,7 +2,7 @@
 // Canary check for the blind reviewer input: fake claim_task payloads (shape of agentClaim in cloud/src/index.ts)
 // carry a marker in every proposal/conclusion field; none of it may reach the reviewer. Offline, no ACP server.
 // Usage: node scripts/blind-review-test.mjs
-import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted, prepareReview, MAX_INPUT_BYTES, inputBytes } from "./lib/blind-review.mjs";
+import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted, prepareReview, maskedShare, MAX_MASKED_SHARE, MAX_INPUT_BYTES, MAX_INPUT_DEPTH, inputBytes, inputDepth, serializeInput } from "./lib/blind-review.mjs";
 import { redactText, residualSecrets } from "./lib/redact.mjs";
 const CANARY = "CANARY-PROPOSAL-7f3", FIRST = "CANARY-FIRST-PASS-7f3", LEASE = "lse_CANARY_LEASE";
 let pass = 0, fail = 0;
@@ -115,38 +115,87 @@ const leak = prepareReview({ ...planner, inputs: [{ step: "c", from: "scout", re
 ok("prepare: residual secret → 비밀 제거 실패, nothing to send", !leak.ok && leak.reason === "비밀 제거 실패" && leak.input === null);
 const opaque = prepareReview({ ...planner, inputs: [{ step: "c", from: "scout", result: "blob " + Buffer.from("x-secret: hunter2hunter2hunter2").toString("base64") }] });
 ok("prepare: unknown high-entropy blob → 비밀 제거 실패 (fail closed)", !opaque.ok && opaque.reason === "비밀 제거 실패");
+// a result masked almost whole leaves the second review nothing to read: not sent, and not recorded as reviewed
+// (the routine writes "2차 리뷰 없음: 입력이 거의 가려짐"); the tail-masking rule itself is unchanged
+{ const one = (result) => prepareReview({ title: "t", args: { brief: "b" }, rules: "", inputs: [{ step: "tool", from: "tool", result }] });
+  const NEAR = "입력이 거의 가려짐";
+  const cut = one('[{"number":101,"title":"fix a","state":"OPEN"},{"number":102,' + "\n… output truncated");
+  ok("near-empty: cut JSON list masked from the cut to the end → 입력이 거의 가려짐, nothing to send", !cut.ok && cut.reason === NEAR && cut.input === null && cut.masked_share >= MAX_MASKED_SHARE);
+  const half = one("The range [0, 10) is half-open.\n" + "Step ok. ".repeat(60));
+  ok("near-empty: an unclosed bracket in prose masking the rest → 입력이 거의 가려짐", !half.ok && half.reason === NEAR);
+  const lone = one("password: hunter2hunter2");
+  ok("near-empty: a result that is only a secret → 입력이 거의 가려짐 (no counts lost)", !lone.ok && lone.reason === NEAR && lone.redacted_total === 1);
+  const some = one("deploy ok\npassword: hunter2hunter2\nservice restarted on host web-1, 3 workers up, health green");
+  ok("near-empty: a result that keeps most of its content is sent, with masked_share", some.ok && some.masked_share > 0 && some.masked_share < 0.5, JSON.stringify(some.masked_share));
+  const clean = one("build finished in 3 minutes, 42 tests green");
+  ok("near-empty: nothing masked → share 0, sent", clean.ok && clean.masked_share === 0);
+  ok("near-empty: the topic and work order do not dilute the share (material only)", maskedShare({ topic: "x".repeat(500), inputs: [{ result: "abcd" }] }, { topic: "x".repeat(500), inputs: [{ result: "[REDACTED:secret]" }] }) === 1);
+  ok("near-empty: keys count as content, masks do not", Math.abs(maskedShare({ inputs: [{ result: { name: "a", value: "bbbb" } }] }, { inputs: [{ result: { name: "a", value: "[REDACTED:secret]" } }] }) - 4 / 14) < 1e-9);
+  ok("near-empty: threshold is 0.9", MAX_MASKED_SHARE === 0.9); }
 
-// Input limit (Atlas 2027-01-02): UTF-8 bytes of the raw reviewer input, checked before masking; over it nothing is
-// masked or sent ("입력 과대"). title "t" is 1 byte, so a brief of LIMIT-1 bytes is exactly at the limit.
+// Input limit (Atlas 2027-01-02, N1): UTF-8 bytes of the serialized reviewer input (JSON.stringify of the whitelisted
+// input, keys, quotes and nulls included), checked before masking, and again on the masked input that is sent; over it
+// nothing is sent ("입력 과대"). O is the fixed overhead of an empty input, so a brief of L - O ASCII bytes is exactly L.
 {
   const L = MAX_INPUT_BYTES, task = (brief, inputs = []) => ({ id: "tsk_lim", title: "t", args: { brief }, rules: "", inputs });
+  const O = inputBytes(reviewerInput(task("")));
   ok("limit: a fixed 12 KiB", L === 12 * 1024);
-  const at = prepareReview(task("a".repeat(L - 1))), over = prepareReview(task("a".repeat(L)));
+  const at = prepareReview(task("a".repeat(L - O))), over = prepareReview(task("a".repeat(L - O + 1)));
   ok("limit: input equal to the limit passes", at.ok === true && at.input_bytes === L, JSON.stringify({ ok: at.ok, b: at.input_bytes }));
   ok("limit: one byte over → 입력 과대, nothing masked or sent", over.ok === false && over.reason === "입력 과대" && over.input === null
     && over.redacted_total === 0 && over.input_bytes === L + 1 && over.limit === L);
-  // multibyte: 가 is 3 bytes, so 4095×가 + "ab" + title = L bytes in 4098 characters (a third of the limit in characters)
-  const ko = "가".repeat(4095) + "ab";
-  ok("limit: Korean counted in bytes, equal passes", Buffer.byteLength(ko) + 1 === L && ko.length === 4097 && prepareReview(task(ko)).ok === true);
-  const ko1 = "가".repeat(4096); // 12288 bytes + title = L + 1
-  ok("limit: Korean one byte over is 입력 과대 (by bytes, not characters)", Buffer.byteLength(ko1) + 1 === L + 1 && ko1.length < L
-    && prepareReview(task(ko1)).reason === "입력 과대");
-  ok("limit: 4097×가 (4097 characters, 12291 bytes) is over", prepareReview(task("가".repeat(4097))).reason === "입력 과대");
-  // every raw string counts: input results (with keys and numbers), step/from, topic, rules; a secret over the limit is
-  // never masked and never returned
+  // multibyte: 가 is 3 bytes, so it is counted in bytes, not characters
+  const n = Math.floor((L - O) / 3), ko = "가".repeat(n) + "a".repeat(L - O - 3 * n);
+  ok("limit: Korean counted in bytes, equal passes", inputBytes(reviewerInput(task(ko))) === L && ko.length < L / 2 && prepareReview(task(ko)).ok === true);
+  ok("limit: Korean one byte over is 입력 과대 (by bytes, not characters)", prepareReview(task(ko + "a")).reason === "입력 과대");
+  // every byte of the serialized input counts: input rows with their keys, quotes and nulls, not only the strings
   const big = prepareReview(task("", [{ step: "s", from: "f", result: { text: "x".repeat(L), password: "hunter2hunter2" } }]));
   ok("limit: input results count; over-limit output holds no raw material", big.reason === "입력 과대" && !JSON.stringify(big).includes("hunter2"));
-  ok("limit: inputBytes counts keys, numbers and multibyte text", inputBytes({ ab: "가", n: 12 }) === 2 + 3 + 1 + 2);
-  const split = task("a".repeat(L - 10), [{ step: "s", from: "f", result: { k: "12345" } }]); // 1 + L-10 + 1 + 1 + 1 + 5 = L - 1
-  ok("limit: a split input just under the limit passes", prepareReview(split).ok === true && prepareReview(split).input_bytes === L - 1);
-  // the worst masking input (a keyword repeated with no separator) just under the limit: each pass well under 1 s
+  ok("limit: inputBytes is the serialized size (keys, quotes, commas, nulls)", inputBytes({ ab: "가", n: 12, z: null }) === Buffer.byteLength('{"ab":"가","n":12,"z":null}'));
+  const rows = Array.from({ length: 400 }, () => ({ step: null, from: null, result: null }));
+  const empty = prepareReview(task("", rows));
+  ok("limit: structure alone (null rows) counts, so it cannot carry an unbounded send", empty.reason === "입력 과대" && empty.input_bytes > L, JSON.stringify({ r: empty.reason, b: empty.input_bytes }));
+  const escaped = prepareReview(task("\n".repeat(Math.ceil((L - O) / 2) + 1)));
+  ok("limit: escapes count as sent (\\n is 2 bytes in JSON)", escaped.reason === "입력 과대");
+  // a mask can be longer than what it replaces: the masked input is checked too (a@b.co → [REDACTED:email])
+  const grow = "a@b.co ".repeat(Math.floor((L - O) / 7));
+  const g = prepareReview(task(grow));
+  ok("limit: raw under the limit but the masked input over it → 입력 과대, nothing sent", inputBytes(reviewerInput(task(grow))) <= L && g.ok === false
+    && g.reason === "입력 과대" && g.input === null && g.sent_bytes > L, JSON.stringify({ r: g.reason, b: g.input_bytes, s: g.sent_bytes }));
+  ok("limit: an ok result reports the sent size", at.sent_bytes === inputBytes(at.input));
+  ok("limit: the limit check and the write share one serializer", inputBytes(at.input) === Buffer.byteLength(serializeInput(at.input)) && serializeInput(at.input) === JSON.stringify(at.input));
+  // the worst masking input (a keyword repeated with no separator) at the limit: each pass well under 1 s
   // (the limit was chosen so it measures under 0.5 s; docs "입력 상한"), so a slow machine still passes
   for (const [name, w] of [["pwd", "pwd"], ["password", "password"], ["apikey", "apikey"], ["<password", "<password"]]) {
-    const v = w.repeat(L).slice(0, L - 1);
+    const v = w.repeat(L).slice(0, L - O);
     let t0 = performance.now(); redactText(v); const tr = performance.now() - t0;
     t0 = performance.now(); residualSecrets(v); const ts = performance.now() - t0;
-    ok(`limit: worst input ${name}×, ${L - 1} bytes: redactText ${tr.toFixed(0)} ms and residualSecrets ${ts.toFixed(0)} ms each < 1000 ms`, tr < 1000 && ts < 1000);
+    ok(`limit: worst input ${name}×, ${L - O} bytes: redactText ${tr.toFixed(0)} ms and residualSecrets ${ts.toFixed(0)} ms each < 1000 ms`, tr < 1000 && ts < 1000);
   }
+}
+
+// Nesting limit (N2): deeper input is "입력 과대" before anything walks it (no RangeError), and nothing is sent.
+{
+  const D = MAX_INPUT_DEPTH, task = (result) => ({ id: "tsk_dep", title: "t", args: { brief: "" }, rules: "", inputs: [{ step: "s", from: "f", result }] });
+  const nest = (k, leaf = "hunter2hunter2") => { let x = leaf; for (let i = 0; i < k; i++) x = [x]; return x; };
+  const base = inputDepth(reviewerInput(task("x"))); // raw object → inputs → row
+  const at = prepareReview(task(nest(D - base))), over = prepareReview(task(nest(D - base + 1)));
+  ok("depth: a fixed limit of 64", D === 64 && base === 3);
+  ok("depth: input at the limit is walked (masked, not 입력 과대)", at.reason !== "입력 과대", JSON.stringify({ r: at.reason }));
+  ok("depth: one level over → 입력 과대, nothing sent", over.ok === false && over.reason === "입력 과대" && over.input === null && over.input_depth === D + 1 && over.depth_limit === D);
+  let deep, err = null;
+  try { deep = prepareReview(task(nest(2000))); } catch (e) { err = e; }
+  ok("depth: 2000 levels → 입력 과대, no RangeError, no raw material", err === null && deep.reason === "입력 과대" && !JSON.stringify(deep).includes("hunter2"), String(err));
+  const o = {}; let c = o; for (let i = 0; i < 5000; i++) { c.a = {}; c = c.a; }
+  ok("depth: 5000 nested objects → 입력 과대", prepareReview(task(o)).reason === "입력 과대");
+  ok("depth: inputDepth stops counting past the limit", inputDepth(nest(100000), D) === D + 1);
+  // the tool result itself: 61 levels (64 less the 3-level wrapper), as a value and as JSON text alike
+  const r61 = prepareReview(task(nest(61))), r62 = prepareReview(task(nest(62)));
+  const j61 = prepareReview(task(JSON.stringify(nest(61)))), j62 = prepareReview(task(JSON.stringify(nest(62))));
+  const j6k = prepareReview(task(JSON.stringify(nest(3000))));
+  ok("depth: a tool result may nest 61 levels; 62 → 입력 과대", r61.ok === true && r62.reason === "입력 과대", JSON.stringify([r61.reason, r62.reason]));
+  ok("depth: a JSON-text result the same: 61 ok, 62 and 3000 → 입력 과대, no raw material", j61.ok === true && j62.reason === "입력 과대" && j6k.reason === "입력 과대"
+    && j62.input === null && !JSON.stringify(j6k).includes("hunter2"), JSON.stringify([j61.reason, j62.reason, j6k.reason]));
 }
 
 // Quotes are checked against the masked material; a first-pass quote of PII matches once masked, a mask alone does not.
@@ -207,6 +256,8 @@ process.stdout.write(JSON.stringify(process.env.STUB_OUT ? JSON.parse(process.en
   ok("CLI prepare: ok, inbox claim consumed", p1.ok === true && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(p1));
   ok("CLI prepare: folder is 0700 and holds only input.json (+ marker)", !!p1.dir && (fs.statSync(p1.dir).mode & 0o777) === 0o700
     && fs.readdirSync(p1.dir).sort().join() === ".acp-blind-review,input.json");
+  ok("CLI prepare: input.json is exactly the measured send (file size = sent_bytes, compact, no indentation)",
+    p1.sent_bytes > 0 && fs.statSync(`${p1.dir}/input.json`).size === p1.sent_bytes && !sent.includes("\n"), JSON.stringify({ s: p1.sent_bytes, f: p1.dir && fs.statSync(`${p1.dir}/input.json`).size }));
   ok("CLI prepare: no canary, lease, first pass or raw secret in the file", sent.includes("RAW-SRC") && ![CANARY, LEASE, FIRST, own, hook, "hunter2"].some((x) => sent.includes(x)));
   ok("CLI review: without first file → 1차 결과 없음, reviewer not called", cli(["review", T, p1.dir]).reason === "1차 결과 없음" && calls().length === 0);
   fs.writeFileSync(`${inbox}/first-${T}.json`, JSON.stringify([{ claim: "f1", quote: "OWNER-BRIEF-RAW 지난주 접속 로그" }, { claim: "f2", quote: `${CANARY} 원인은 캐시 만료다` }]));
@@ -238,6 +289,19 @@ process.stdout.write(JSON.stringify(process.env.STUB_OUT ? JSON.parse(process.en
   ok("CLI prepare: over the input limit → 입력 과대, no folder, no reviewer call, claim consumed", pBig.ok === false && pBig.reason === "입력 과대" && !pBig.dir
     && pBig.input_bytes > MAX_INPUT_BYTES && pBig.limit === MAX_INPUT_BYTES && calls().length === callsBig && !JSON.stringify(pBig).includes("hunter2")
     && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpBig && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(pBig));
+  const callsNear = calls().length, tmpNear = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length;
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, handoff_source: { inputs: [{ kind: "tool", result: "password: hunter2hunter2" }] } } }));
+  const pNear = cli(["prepare", T]);
+  ok("CLI prepare: result masked almost whole → 입력이 거의 가려짐 with masked_share, no folder, no reviewer call, claim consumed", pNear.ok === false && pNear.reason === "입력이 거의 가려짐" && !pNear.dir
+    && typeof pNear.masked_share === "number" && pNear.masked_share >= MAX_MASKED_SHARE
+    && calls().length === callsNear && !JSON.stringify(pNear).includes("hunter2") && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpNear
+    && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(pNear));
+  let deepResult = "hunter2hunter2"; for (let i = 0; i < 2000; i++) deepResult = [deepResult];
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, handoff_source: { ...secretSource, inputs: [{ kind: "tool", result: deepResult }] } } }));
+  const pDeep = cli(["prepare", T]);
+  ok("CLI prepare: 2000-deep input → one JSON line 입력 과대 (no stack trace), no folder, no reviewer call, claim consumed", pDeep.ok === false
+    && pDeep.reason === "입력 과대" && pDeep.input_depth > pDeep.depth_limit && !pDeep.dir && calls().length === callsBig && !JSON.stringify(pDeep).includes("hunter2")
+    && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpBig && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(pDeep));
   fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, id: "tsk_zzz" } }));
   ok("CLI prepare: claim for another task id → 실패, consumed", cli(["prepare", T]).detail === "claim is for another task" && !fs.existsSync(`${inbox}/claim-${T}.json`));
   fs.writeFileSync(`${inbox}/claim-tsk_fake1.json`, JSON.stringify({ task: { ...handoff, id: "tsk_fake1" } }));

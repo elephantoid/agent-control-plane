@@ -1,0 +1,82 @@
+// Variant sets for two table shapes the redaction must cover (Sentinel PR #22 review, second round), written
+// independently of Sentinel's own attack set (stage4), plus secret-free controls for the over-masking cost.
+//   HEADER_APART: structured results whose header is not a sibling of the rows (the label rule, labelHot in redact.mjs)
+//   REVERSED:     a value written before its secret name (the row rule in both directions)
+//   CONTROLS:     real-looking tool results with no secret (some carry a secret-named column with empty/state values)
+// Every secret value ends in "zq" so a leak is a plain substring test. Structured cases run as the value, as compact
+// JSON text and as indented JSON text (a tool result passed through as a string).
+const S = "Tr0ub4dor&3zq";
+export const HEADER_APART = [
+  ["node-pg rowMode array", { command: "SELECT", rowCount: 1, fields: [{ name: "id", dataTypeID: 23 }, { name: "password", dataTypeID: 25 }], rows: [[1, S]] }],
+  ["BigQuery jobs.query", { kind: "bigquery#queryResponse", schema: { fields: [{ name: "user", type: "STRING" }, { name: "api_key", type: "STRING" }] }, rows: [{ f: [{ v: "alice" }, { v: S }] }], totalRows: "1" }],
+  ["meta.columns + data", { meta: { columns: ["svc", "token"] }, data: [["billing", S]] }],
+  ["Databricks statement", { statement_id: "01ee", manifest: { schema: { column_count: 1, columns: [{ name: "secret", type_name: "STRING", position: 0 }] } }, result: { data_array: [[S]] } }],
+  ["Sheets empty first row", { range: "Sheet1!A1:B3", values: [[], ["name", "password"], ["ops", S]] }],
+  ["Sheets batchGet valueRanges", { valueRanges: [{ range: "A1:B3", values: [["", ""], ["user", "passwd"], ["svc", S]] }] }],
+  ["Snowflake SQL API", { resultSetMetaData: { numRows: 1, rowType: [{ name: "ACCOUNT", type: "text" }, { name: "PRIVATE_KEY", type: "text" }] }, data: [["acme", S]] }],
+  ["ClickHouse JSONCompact", { meta: [{ name: "host", type: "String" }, { name: "db_password", type: "String" }], data: [["ch-1", S]], rows: 1 }],
+  ["Athena GetQueryResults", { ResultSet: { ResultSetMetadata: { ColumnInfo: [{ Name: "k" }, { Name: "client_secret" }] }, Rows: [{ Data: [{ VarCharValue: "app" }, { VarCharValue: S }] }] } }],
+  ["Trino columns + data", { id: "q1", columns: [{ name: "env", type: "varchar" }, { name: "credential", type: "varchar" }], data: [["prod", S]] }],
+  ["Elasticsearch SQL", { columns: [{ name: "service", type: "keyword" }, { name: "apikey", type: "keyword" }], rows: [["search", S]] }],
+  ["GA4 runReport", { dimensionHeaders: [{ name: "user" }, { name: "session_token" }], rows: [{ dimensionValues: [{ value: "u1" }, { value: S }] }] }],
+  ["InfluxDB series", { results: [{ series: [{ name: "cfg", columns: ["time", "password"], values: [["2027-01-02T00:00:00Z", S]] }] }] }],
+  ["cell wrapped in array", [["user", "password"], ["alice", [S]]]],
+  ["cell wrapped in object", [["user", "secret"], ["alice", { v: S }]]],
+  ["value one level deeper", [{ k: "DB_PASSWORD", nested: { v: S } }]],
+  ["plural values", [{ name: "token", values: ["a", S] }]],
+  ["headers + row objects", { headers: ["svc", "passphrase"], rows: [{ cells: ["vpn", S] }] }],
+];
+export const REVERSED = [
+  ["markdown", `| value | name |\n|---|---|\n| ${S} | DB_PASSWORD |\n| 5432 | DB_PORT |`],
+  ["markdown 3 columns key last", `| env | value | key |\n|---|---|---|\n| prod | ${S} | api_key |`],
+  ["csv", `value,name\n${S},REDIS_PASSWORD\n6379,REDIS_PORT`],
+  ["csv quoted", `"value","name"\n"${S}","SMTP_PASSWORD"`],
+  ["tsv", `value\tname\n${S}\tJWT_SECRET`],
+  ["ssv", `value;name\n${S};client_secret`],
+  ["aligned", `VALUE            NAME\n${S}    DB_PASSWORD\n5432             DB_PORT`],
+  ["psql", ` value         | name\n---------------+-------------\n ${S} | db_password\n(1 row)`],
+  ["box drawing", `┏━━━━━━━━━━━━━━━┳━━━━━━━━━┓\n┃ value         ┃ name    ┃\n┡━━━━━━━━━━━━━━━╇━━━━━━━━━┩\n│ ${S} │ token   │\n└───────────────┴─────────┘`],
+  ["JSON text pair list", `[["${S}","DB_PASSWORD"],["5432","DB_PORT"]]`],
+  ["YAML flow rows", `- [${S}, api_token]\n- [info, LOG_LEVEL]`],
+  ["HTML rows", `<table><tr><td>${S}</td><td>password</td></tr></table>`],
+  ["structured pair", [[S, "DB_PASSWORD"]]],
+  ["structured pair list", [["5432", "DB_PORT"], [S, "DB_PASSWORD"]]],
+  ["structured 3 cells key last", [["prod", S, "secret"]]],
+  ["structured flat object value first", { value: S, name: "api_key" }],
+];
+export const CONTROLS = [
+  ["order API", { order: { id: 8812, status: "paid", total: 45000, items: [{ sku: "A-100", qty: 2 }] }, customer: { tier: "gold" } }],
+  ["GitHub issue list", [{ number: 12, title: "Fix login redirect", state: "open", labels: [{ name: "bug" }, { name: "auth" }] }, { number: 13, title: "Bump deps", state: "closed", labels: [] }]],
+  ["GitHub issues, every issue labelled", [{ number: 14, title: "Session expiry", labels: [{ name: "auth" }] }, { number: 15, title: "Typo", labels: [{ name: "docs" }] }]],
+  ["node-pg no secret column", { command: "SELECT", rowCount: 2, fields: [{ name: "id" }, { name: "region" }], rows: [[1, "ap-northeast-2"], [2, "us-east-1"]] }],
+  ["BigQuery no secret column", { schema: { fields: [{ name: "day", type: "DATE" }, { name: "orders", type: "INTEGER" }] }, rows: [{ f: [{ v: "2027-01-01" }, { v: "120" }] }] }],
+  ["Sheets budget", { range: "A1:C3", values: [["item", "q1", "q2"], ["infra", "1200", "1300"], ["ads", "400", "380"]] }],
+  ["k8s pod status", { kind: "Pod", metadata: { name: "api-7c9", namespace: "prod", labels: { app: "api" } }, status: { phase: "Running", containerStatuses: [{ name: "api", ready: true, restartCount: 0 }] } }],
+  ["k8s env no secret", { env: [{ name: "LOG_LEVEL", value: "info" }, { name: "PORT", value: "8080" }] }],
+  ["Prometheus query", { status: "success", data: { resultType: "vector", result: [{ metric: { job: "api" }, value: [1767312000, "0.93"] }] } }],
+  ["Datadog monitors", [{ id: 1, name: "High latency", type: "metric alert", overall_state: "OK", tags: ["team:api"] }]],
+  ["Jira search", { total: 1, issues: [{ key: "OPS-12", fields: { summary: "Disk full on db-2", status: { name: "Done" }, priority: { name: "High" } } }] }],
+  ["Slack history", { ok: true, messages: [{ type: "message", user: "U1", text: "배포 끝났습니다", ts: "1767312000.0001" }] }],
+  ["npm outdated", { react: { current: "19.1.0", wanted: "19.1.2", latest: "19.2.0" }, vite: { current: "7.0.0", wanted: "7.0.4", latest: "7.1.0" } }],
+  ["Trino no secret", { columns: [{ name: "region" }, { name: "cnt" }], data: [["kr", 10], ["us", 7]] }],
+  ["ClickHouse no secret", { meta: [{ name: "host", type: "String" }, { name: "qps", type: "Float64" }], data: [["ch-1", 120.5]], rows: 1 }],
+  ["secret column, empty rows", { fields: [{ name: "user" }, { name: "password" }], rows: [] }],
+  ["secret column, null values", { meta: { columns: ["user", "password"] }, data: [["alice", null], ["bob", null]] }],
+  ["secret column, state values", { columns: [{ name: "svc" }, { name: "token" }], data: [["billing", "expired"], ["search", "missing"]] }],
+  ["Secrets Manager list (names only)", { SecretList: [{ Name: "prod/db", LastChangedDate: "2026-12-01" }, { Name: "prod/api", LastChangedDate: "2026-11-20" }] }],
+  ["terraform plan summary", { format_version: "1.2", resource_changes: [{ address: "aws_s3_bucket.logs", change: { actions: ["update"] } }] }],
+  ["CI run list", { total_count: 2, workflow_runs: [{ id: 91, name: "test", conclusion: "success" }, { id: 92, name: "deploy", conclusion: "failure" }] }],
+  ["markdown status table", "| service | status | p95 |\n|---|---|---|\n| api | ok | 120ms |\n| worker | degraded | 900ms |"],
+  ["csv orders", "id,region,total\n1,kr,45000\n2,us,12000"],
+  ["tsv metrics", "host\tcpu\tmem\nweb-1\t0.42\t0.61\nweb-2\t0.38\t0.55"],
+  ["psql counts", " region | cnt\n--------+-----\n kr     |  10\n us     |   7\n(2 rows)"],
+  ["nginx log", '10.0.3.7 - - [02/Jan/2027:09:12:01 +0900] "GET /api/v1/orders HTTP/1.1" 200 5123 "-" "curl/8.4.0"'],
+  ["Korean incident note", "어제 22시 배포 뒤 결제 API 지연이 늘었다. 캐시 만료 설정을 되돌리자 p95가 900ms에서 120ms로 내려갔다."],
+  ["settings list", [["theme", "dark"], ["language", "ko"], ["timezone", "Asia/Seoul"]]],
+  ["feature flags", { flags: [{ key: "new_checkout", enabled: true }, { key: "dark_mode", enabled: false }] }],
+  ["password policy doc", { policy: { min_length: 12, require_symbols: true, rotation_days: 90 }, applies_to: ["staff", "contractors"] }],
+  ["auth settings (labels, no values)", { fields: [{ name: "password", required: true }, { name: "otp", required: false }], submit: { label: "Sign in" } }],
+  ["GA4 report", { dimensionHeaders: [{ name: "country" }], metricHeaders: [{ name: "sessions" }], rows: [{ dimensionValues: [{ value: "KR" }], metricValues: [{ value: "1200" }] }] }],
+  ["InfluxDB cpu", { results: [{ series: [{ name: "cpu", columns: ["time", "usage"], values: [["2027-01-02T00:00:00Z", 0.42]] }] }] }],
+];
+export const SECRET = S;

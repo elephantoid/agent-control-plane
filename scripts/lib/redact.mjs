@@ -304,6 +304,11 @@ const PAIR_NAME = ["name", "key", "Name", "Key"], PAIR_VALUE = ["value", "Value"
 const NAME_FIELD = /(?<![A-Za-z0-9_])\\*["']?(?:name|key|Name|Key)\\*["']?[ \t]*[:=][ \t]*\\*["']?([^"'\\\r\n,{}\[\]]{1,200})/g;
 const VALUE_FIELD = /(?<![A-Za-z0-9_])\\*["']?(?:value|Value)\\*["']?[ \t]*[:=][ \t]*/g;
 const ITEM_START = /(?:^|\n)([ \t]*)-[ \t]+\\*["']?(?:name|key|Name|Key)\\*["']?[ \t]*[:=]/g;
+// In the residual check an item whose "key: X" line the key rule masked whole ("- key: LOG_LEVEL" → "- [REDACTED]")
+// still starts an item; otherwise the item before it would run on into its value and block a fully masked document.
+// Only the residual check cuts there: the masker ran before the rules, saw "- key: X" (the same cut), and does not cut
+// at a literal "- [REDACTED]", so its segments contain the residual check's and it masks at least what is checked.
+const ITEM_START_MASKED = /(?:^|\n)([ \t]*)-[ \t]+(?:\\*["']?(?:name|key|Name|Key)\\*["']?[ \t]*[:=]|\[REDACTED(?::[a-z_]+)?\][ \t]*(?=\r?\n|$))/g;
 const lineStart = (t, i) => t.lastIndexOf("\n", i - 1) + 1;
 const lineEnd = (t, i) => { const j = t.indexOf("\n", i); return j < 0 ? t.length : j; };
 // indentation of a line: its content column. A leading "-" or "+" followed by whitespace or the line end (a YAML item
@@ -349,8 +354,10 @@ const NEXT_ITEM = /^([ \t]*[-+]?[ \t]*)-([ \t]+)\\*["']?[A-Za-z_][\w.-]*\\*["']?
 // the first non-blank line after an accepted value: a close bracket, a key, or a "- key:" item whose dash is left of
 // the value's key and whose key is not right of it; any other "-" line (a sequence entry, a removed diff line, a
 // deeper "-    x:") may still be the value, so it is not accepted. No such line (end of text) is accepted.
+// an item line that is one whole mask (the key rule masked "- key: LOG_LEVEL" whole): it holds nothing, so it may follow
+const NEXT_MASKED_ITEM = /^([ \t]*[-+]?[ \t]*)-([ \t]+)\[REDACTED(?::[a-z_]+)?\][ \t]*\r?$/;
 function nextOk(line, col) {
-  const it = NEXT_ITEM.exec(line);
+  const it = NEXT_ITEM.exec(line) ?? NEXT_MASKED_ITEM.exec(line);
   if (it) return it[1].length < col && it[1].length + 1 + it[2].length <= col;
   return !/^[ \t]*[-+]/.test(line) && NEXT_OK.test(line);
 }
@@ -360,15 +367,20 @@ function pairOk(t, s, col, segEnd) {
   if (tok === "" || !(PAIR_DONE.test(tok) || assignOk(tok))) return false;
   if (!PAIR_AFTER.test(rest.slice(tok.length))) return false;
   if (valueEnd(t, s, col, segEnd) !== eol) return false;
-  for (let p = eol; p < t.length; ) { const ne = lineEnd(t, p + 1), line = t.slice(p + 1, ne);
-    if (line.trim() !== "") return nextOk(line, col); p = ne; }
+  const nextLine = (p) => { for (; p < t.length; ) { const ne = lineEnd(t, p + 1), line = t.slice(p + 1, ne); if (line.trim() !== "") return [line, ne]; p = ne; } return null; };
+  const n1 = nextLine(eol);
+  if (!n1) return true;
+  if (!nextOk(n1[0], col)) return false;
+  // a masked item line is accepted only when what follows it is a key, an item, a close bracket or the end: a deeper
+  // plain line under it may be the rest of the masked key's value, or this value's
+  if (NEXT_MASKED_ITEM.test(n1[0])) { const n2 = nextLine(n1[1]); return !n2 || NEXT_ITEM.test(n2[0]) || NEXT_MASKED_ITEM.test(n2[0]) || (!/^[ \t]*[-+]/.test(n2[0]) && NEXT_OK.test(n2[0])); }
   return true;
 }
 // segments: text before the first "- name:" item is the root and runs to the end of the text; an item runs to the next
 // item indented no deeper than its own dash, so a nested item list stays inside its parent. Segments nest, so the hot
 // ones merge into disjoint spans.
-function pairValues(t) { // [start, end, ok] of every value field in a segment that holds a secret-named name field
-  const items = []; for (const m of t.matchAll(ITEM_START)) items.push([m.index + (m[0][0] === "\n" ? 1 : 0), m[1].length]);
+function pairValues(t, masked = false) { // [start, end, ok] of every value field in a segment that holds a secret-named name field
+  const items = []; for (const m of t.matchAll(masked ? ITEM_START_MASKED : ITEM_START)) items.push([m.index + (m[0][0] === "\n" ? 1 : 0), m[1].length]);
   const spans = [];
   for (const m of t.matchAll(NAME_FIELD)) if (sensitiveName(m[1].trim())) {
     let lo = -1, hi = items.length; while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (items[mid][0] <= m.index) lo = mid; else hi = mid; }
@@ -399,8 +411,464 @@ function maskPairs(text, counts) {
   }
   return out + text.slice(last);
 }
-const pairResidual = (t) => pairValues(t).some((x) => !x[2]);
-const pairSecret = (o) => PAIR_NAME.some((n) => typeof o[n] === "string" && sensitiveName(o[n]));
+const pairResidual = (t) => pairValues(t, true).some((x) => !x[2]);
+// a name field that is itself a mask is not read as a name ("secret" is the mask's kind); pairMasked() treats it as
+// possibly naming a secret instead (fail closed), in the masker and in the residual check
+const wholeMask = (y) => typeof y === "string" && /^\[REDACTED(?::[a-z_]+)?\]$/.test(y.trim()); // any kind: [REDACTED:cookie] too
+const pairMasked = (o) => PAIR_NAME.some((n) => wholeMask(o[n]));
+const pairSecret = (o) => PAIR_NAME.some((n) => typeof o[n] === "string" && !/^\[REDACTED(?::[a-z_]+)?\]$/.test(o[n].trim()) && sensitiveName(o[n]));
+// Tables: a value tied to a secret-named key by POSITION, not by an operator — a markdown table, CSV/TSV, aligned CLI
+// columns, a two-cell array or a flat object (| DB_PASSWORD | hunter2 |, user,password\nadmin,hunter2,
+// [["password","x"]], {k:"token",v:"x"}). No new key list: a cell is a key when sensitiveName() says so (the same
+// synonym set as everywhere), and a cell is left only when cellOk() accepts it — empty, one whole mask, or the
+// assignOk() state words and placeholders that pairOk() accepts. Rules, the same for the masker and the residual check
+// (tableCells is the one predicate both use, so they cannot disagree):
+//   row:    in any row holding a key cell, every cell but the first key cell, before or after it (| value | name |,
+//           hunter2,DB_PASSWORD, ["hunter2","DB_PASSWORD"]: a pair is judged in both directions; a value that itself reads
+//           as a key, 비번1234zq after Password, is still masked);
+//   column: in a block of rows (consecutive lines of one kind, or JSON arrays one after another), the first row is the
+//           header; under each key cell of the header, that column's cell — and when a row's cell count differs from
+//           the header's (a quoted delimiter, a merged cell), every cell from the first key column on;
+//   object: in a flat {…} (no nested brackets), every value other than the key cell.
+// A header row is checked by the row rule too (| password | hunter2 |\n|---| must not leak). Cost: over-masking (a CSV header
+// other than its first key cell, a whole row when the cell count is off, the other fields of a flat object naming a secret).
+const TABLE_MASK_RE = /\[REDACTED(?::[a-z_]+)?\]/g;
+function cellText(c) { // the cell's content without padding, emphasis, code ticks or quotes
+  let x = c.trim();
+  for (let k = 0; k < 3; k++) {
+    const m = /^(\\*["'`]|\*\*|__|\*|`)([\s\S]*)\1$/.exec(x) ?? /^\\*(["'])([\s\S]*)\\*\1$/.exec(x);
+    if (!m) break; x = m[2].trim();
+  }
+  return x;
+}
+const KEY_CELL = /^[\p{L}\p{N}_.\- ]{1,60}$/u;
+// a key cell names a secret: one word, or two whose last is itself a key (API Key, DB password — not "password 정책",
+// "비번은 hunter2"); not the generic header label key/키 alone, and not a Korean word with a particle (prose: 비밀번호는,)
+const GENERIC_KEY = /^(?:keys?|키)$/i, KO_PARTICLE_END = new RegExp(`[가-힣](?:${PARTICLE_TAIL})$`);
+// One label normalization for every path that judges a name (structured labels, table and CSV headers, HTML cells,
+// text "key: value" lines): the cell as written, then with asides dropped — ( ) （ ） and [ ] unless the brackets hold a
+// mask ("DB password (prod)", "비밀번호(운영)", "API key [prod]"; "Reset password [REDACTED:secret]" is a text rule's
+// masked value, never a key) — split at a spaced separator or a colon between letters ("DB password / staging", "token — prod", "비밀번호:운영";
+// not '{"name":"DB_PASSWORD"' of a CSV-split JSON line, nor a mask; not a path
+// /auth/token, nor a sentence's comma), with marks and symbols trimmed at both ends ("Password:", "#password",
+// "**Password**", "🔑 API Key"; not "/", brackets or quotes: "/api/auth/token" stays a path, a CSV-split '[["DB_PASSWORD"' no key), and each aside's own text ("Stripe (API key)"). Any form that is a
+// key makes the cell one: a wrong call only over-masks.
+const LABEL_ASIDE = /[(（]([^()（）]*)[)）]|\[(?!REDACTED)([^\[\]]*)\]/gu, LABEL_SEP = /\s[/|>·•–—-]\s|(?<=[\p{L}\p{N}])[:：](?=[\p{L}\p{N}])/u, LABEL_TRIM = /^(?:(?![()\[\]{}"'`/])[\s\p{P}\p{S}])+|(?:(?![()\[\]{}"'`/])[\s\p{P}\p{S}])+$/gu;
+export const LABEL_MAX = 120;
+// a template placeholder's name: "{{password}}", "${DB_PASSWORD}", "%{api_key}", "{token}"
+const unTemplate = (x) => /^(?:\{\{|[$%#]?\{)\s*([^{}]+?)\s*\}\}?$/u.exec(x)?.[1];
+function labelForms(c) {
+  const x = cellText(String(c)), out = [x];
+  if (x.length > LABEL_MAX || /REDACTED/.test(x) && !/[(（]/.test(x) || /^[\p{L}\p{N}_.\- ]*$/u.test(x) && !/\s-\s/.test(x)) return out; // nothing to normalize
+  const tw = unTemplate(x); if (tw) out.push(tw);
+  const asides = [], y = x.replace(LABEL_ASIDE, (_, a, b) => { asides.push(a ?? b); return " "; });
+  for (const z of [y, ...asides]) for (const p of z.split(LABEL_SEP)) { const w = cellText(p.replace(LABEL_TRIM, "")); if (w && w !== x) out.push(w); }
+  return out;
+}
+const keyLabel = (c) => labelForms(c).some(keyCell); // a key as written or after normalization
+function keyCell(c) {
+  let x = cellText(c);
+  if (/\[?REDACTED(?::[a-z_]+)?\]?/.test(x)) return false; // a mask is never a key
+  if (/^[\w.\-]+(?:[/:][\w.\-]+)+$/.test(x)) x = x.split(/[/:]/).pop(); // a resource path: projects/p/secrets/db-password
+  const w = x.split(" ").filter(Boolean);
+  if (!KEY_CELL.test(x) || w.length > 2 || GENERIC_KEY.test(x)) return false;
+  if (w.some((y) => KO_PARTICLE_END.test(y) && sensitiveName(y.replace(new RegExp(`(?:${PARTICLE_TAIL})$`), "")))) return false;
+  return sensitiveName(x) && (w.length === 1 || sensitiveName(w[1]));
+}
+function cellOk(c) {
+  const x = cellText(c);
+  if (x === "" || x === "-") return true;
+  if (TABLE_MASK_RE.test(x) && x.replace(TABLE_MASK_RE, "").replace(/[\s"'`\\]/g, "") === "") return true;
+  return assignOk(x);
+}
+// a rule line inside a table: markdown |---|:--:|, psql ----+----, mysql/AWS +----+----+, box drawing ┡━━╇━━┩; at least
+// one junction or pipe, so a plain "-----" (a markdown rule or a YAML document marker) is not one
+const RULE_CH = "-─━═=:", JOIN_CH = "|+│┃║┼╋╪╫╬┳┻╇╈┏┓┗┛┡┩┢┪└┘┌┐├┤┬┴╔╗╚╝╠╣╦╩┠┨╀╁╂┯┷┿┝┥┞┦┟┧";
+const MD_SEP = new RegExp(`^[ \\t]*(?=[^\\r\\n]*[${RULE_CH}]{2})(?=[^\\r\\n]*[${JOIN_CH}])[${RULE_CH}${JOIN_CH} \\t]+\\r?$`);
+const PIPES = "|│┃║";
+// split a line into cells [start, end] (absolute offsets) at a delimiter; a markdown row drops the empty cells outside
+// its outer pipes
+function splitCells(t, ls, le, kind) {
+  const line = t.slice(ls, le).replace(/\r$/, ""), cells = [];
+  const re = kind === "md" ? /(?<!\\)[|│┃║]/g : kind === "tsv" ? /\t/g : kind === "csv" ? /,/g : kind === "ssv" ? /;/g : / {2,}|\t/g;
+  let a = 0;
+  for (const m of line.matchAll(re)) { cells.push([ls + a, ls + m.index]); a = m.index + m[0].length; }
+  cells.push([ls + a, ls + line.length]);
+  if (kind === "md") {
+    if (cells.length && t.slice(cells[0][0], cells[0][1]).trim() === "") cells.shift();
+    if (cells.length && t.slice(cells[cells.length - 1][0], cells[cells.length - 1][1]).trim() === "") cells.pop();
+  }
+  if (kind === "aligned" && cells.length && t.slice(cells[0][0], cells[0][1]).trim() === "") cells.shift();
+  return cells;
+}
+function lineKind(line, inMd) {
+  if (/^[ \t]*[|│┃║].*[|│┃║]/.test(line) || (inMd && /[|│┃║]/.test(line))) return "md";
+  if (/\S\t|\t\S/.test(line)) return "tsv";
+  const c = (line.match(/,/g) ?? []).length, s = (line.match(/;/g) ?? []).length;
+  if (s > c) return "ssv";
+  if (c) return "csv";
+  if (/\S {2,}\S/.test(line)) return "aligned";
+  return null;
+}
+// the cells of a block of rows (each row an array of [start, end]); header is rows[0] unless noHeader
+function blockCells(t, rows, out, isKey = keyCell) { // isKey: keyLabel for line and HTML tables (headers as written)
+  const hdr = rows[0], H = hdr.map((c, i) => (isKey(t.slice(c[0], c[1])) ? i : -1)).filter((i) => i >= 0);
+  rows.forEach((row, r) => {
+    const want = new Set();
+    { const i = row.findIndex((c) => isKey(t.slice(c[0], c[1]))); if (i >= 0) row.forEach((c, j) => { if (j !== i) want.add(j); }); }
+    if (r > 0 && H.length) { if (row.length === hdr.length) H.forEach((j) => want.add(j)); else for (let j = Math.min(...H); j < row.length; j++) want.add(j); }
+    for (const j of want) { const [s, e] = row[j], c = t.slice(s, e); if (c.trim() !== "") out.push([s, e, cellOk(c)]); }
+  });
+}
+const HTML_ROW = /<tr\b[^>]*>([\s\S]{0,4000}?)<\/tr>/gi, HTML_CELL = /<(td|th)\b[^>]*>([^<]*)<\/\1>/gi;
+const HTML_DT = /<dt\b[^>]*>([^<]{0,200})<\/dt>\s*<dd\b[^>]*>([^<]*)<\/dd>/gi;
+const XML_NAME = /<(name|key|Name|Key)>([^<]{0,200})<\/\1>/g, XML_VALUE = /<(value|Value)>([^<]*)<\/\1>/g;
+const INNER_ARRAY = /\[([^\[\]{}]{0,4000})\]/g, FLAT_OBJECT = /\{([^{}\[\]]{0,4000})\}/g;
+const ARRAY_GAP = /^[\s,\[\]]*(?:\\*["'][^"'\n]{0,40}\\*["'][ \t]*:[ \t]*)?[\s,\[\]]*$/;
+function tableCells(t) { // [start, end, ok] of every cell tied to a secret-named key by position
+  const out = [], lines = []; for (let i = 0; i <= t.length; ) { const e = lineEnd(t, i); lines.push([i, e]); i = e + 1; }
+  // line tables: blocks of consecutive lines of one kind; a markdown block is the lines around a |---| row
+  for (let i = 0; i < lines.length; ) {
+    const [ls, le] = lines[i], line = t.slice(ls, le);
+    const md = MD_SEP.test(lines[i + 1] ? t.slice(...lines[i + 1]) : "") || (i > 0 && MD_SEP.test(t.slice(...lines[i - 1]))) || MD_SEP.test(line);
+    const kind = lineKind(line, md);
+    if (!kind || MD_SEP.test(line)) { i++; continue; }
+    const rows = []; let j = i; const inMd = kind === "md";
+    for (; j < lines.length; j++) {
+      const l = t.slice(...lines[j]);
+      if (inMd && MD_SEP.test(l)) continue;
+      if (lineKind(l, inMd) !== kind) break;
+      rows.push(splitCells(t, lines[j][0], lines[j][1], kind));
+    }
+    if (rows.length) blockCells(t, rows, out, keyLabel);
+    i = Math.max(j, i + 1);
+  }
+  // JSON/YAML flow arrays: innermost [...]; consecutive ones (only brackets, commas or one "key": between) are a block
+  let block = [], prevEnd = -1;
+  const flush = () => { if (block.length) blockCells(t, block, out); block = []; };
+  for (const m of t.matchAll(INNER_ARRAY)) {
+    if (/^REDACTED(?::[a-z_]+)?$/.test(m[1])) continue; // a mask, not an array
+    const s = m.index + 1, e = s + m[1].length, row = []; let a = s;
+    for (const c of m[1].matchAll(/,/g)) { row.push([a, s + c.index]); a = s + c.index + 1; }
+    row.push([a, e]);
+    if (prevEnd < 0 || !ARRAY_GAP.test(t.slice(prevEnd, m.index))) flush();
+    block.push(row); prevEnd = m.index + m[0].length;
+  }
+  flush();
+  // flat objects: a value that is a key cell makes every other value a cell
+  for (const m of t.matchAll(FLAT_OBJECT)) {
+    const s = m.index + 1, vals = []; let a = 0;
+    const parts = []; for (const c of m[1].matchAll(/,/g)) { parts.push([a, c.index]); a = c.index + 1; } parts.push([a, m[1].length]);
+    for (const [pa, pe] of parts) { const seg = m[1].slice(pa, pe), k = /^[^:=]*[:=]/.exec(seg); vals.push(k ? [s + pa + k[0].length, s + pe] : [s + pa, s + pe]); }
+    const ki = vals.findIndex(([vs, ve]) => keyCell(t.slice(vs, ve)));
+    if (ki < 0) continue;
+    vals.forEach(([vs, ve], i) => { if (i !== ki && t.slice(vs, ve).trim() !== "") out.push([vs, ve, cellOk(t.slice(vs, ve))]); });
+  }
+  // HTML tables: each <tr> is a row of its <td>/<th> cells, consecutive rows (only tags or space between) a block; a
+  // <dt>/<dd> pair is a row of two
+  let hb = [], hEnd = -1;
+  const hflush = () => { if (hb.length) blockCells(t, hb, out, keyLabel); hb = []; };
+  for (const m of t.matchAll(HTML_ROW)) {
+    const row = []; for (const c of m[1].matchAll(HTML_CELL)) { const s = m.index + m[0].indexOf(m[1]) + c.index + c[0].indexOf(">") + 1; row.push([s, s + c[2].length]); }
+    if (hEnd < 0 || !/^(?:\s|<\/?(?:tbody|thead|tfoot)\b[^>]*>)*$/i.test(t.slice(hEnd, m.index))) hflush();
+    if (row.length) hb.push(row); hEnd = m.index + m[0].length;
+  }
+  hflush();
+  for (const m of t.matchAll(HTML_DT)) { const s1 = m.index + m[0].indexOf(">") + 1, d = m[0].lastIndexOf(m[2]); blockCells(t, [[[s1, s1 + m[1].length], [m.index + d, m.index + d + m[2].length]]], out, keyLabel); }
+  // XML name/value elements (<name>DB_PASSWORD</name><value>…</value>): the text is cut at each name/key element; the
+  // value elements in a secret name's segment and in the segment before it (a value written before its name) are cells
+  const names = [...t.matchAll(XML_NAME)];
+  if (names.length) {
+    const cuts = names.map((m) => m.index), hot = new Set();
+    names.forEach((m, k) => { if (sensitiveName(cellText(m[2]))) { hot.add(k); hot.add(k - 1); } });
+    for (const v of t.matchAll(XML_VALUE)) {
+      let k = -1; for (let i = 0; i < cuts.length && cuts[i] <= v.index; i++) k = i;
+      if (!hot.has(k)) continue;
+      const s = v.index + v[0].indexOf(">") + 1, e = s + v[2].length; out.push([s, e, cellOk(v[2])]);
+    }
+  }
+  return out;
+}
+function maskTables(text, counts) {
+  const spans = tableCells(text).filter((x) => !x[2]).map(([s, e]) => { // mask the cell's content, keep its padding
+    const c = text.slice(s, e), a = c.length - c.trimStart().length, b = c.length - c.trimEnd().length; return [s + a, e - b]; }).sort((x, y) => x[0] - y[0]);
+  let out = "", last = 0;
+  for (const [s, e] of spans) { if (s < last) { last = Math.max(last, e); continue; } out += text.slice(last, s) + MASK; last = e; counts.secret = (counts.secret ?? 0) + 1; }
+  return out + text.slice(last);
+}
+const tableResidual = (t) => tableCells(t).some((x) => !x[2]);
+// text "key: value" with a punctuated key ("Password (prod): x", "**Password**: x", "비밀번호(운영): x", "token — prod: x",
+// "- Password (prod): `x`", "password(prod)=x"): the key judged by labelForms, as a table header is; a plain key is
+// left to the rules below. A key alone on its line ("Password (prod)", "Password:") makes the next line's single
+// credential-shaped token its value. The masker and the residual check both use labelLineSpans.
+// Linear per-line scans (no regex whose optional blanks and lazy key overlap: a 12 KB blank line must stay cheap).
+const LINE_PREFIX = /^[ \t]*(?:[-*+•>][ \t]+|\d{1,3}[.)][ \t]+)?/, ALONE_PREFIX = /^[ \t]*(?:[-*+•>#][ \t]*|\d{1,3}[.)][ \t]+)?/;
+const MASK_COLON = /\[REDACTED:([a-z_]+)\]/g, MASK_HELD = /\[REDACTED(?:\u241F[a-z_]+)?\]/g; // a kind-less "[REDACTED]" too
+const punctKey = (k) => {
+  // a plain or quoted key is the rules' business; one behind a mask ("[REDACTED] password: v") or in backticks
+  // ("`password`: v", "`DB_PASSWORD` = v") is judged here, since no rule reads it
+  const k0 = k.trim(), x0 = k0.replace(MASK_HELD, " ").trim(), x = x0.replace(/^(\\*["'`])(.*)\1$/, "$2");
+  if (x0 !== k0) { const tail = k0.split(MASK_HELD).pop().trim(); return keyLabel(x) || tail !== "" && keyLabel(tail); } // "note [REDACTED] **Password**"
+  if (/^\\*`/.test(x0) && x !== x0) return keyLabel(x);
+  const u = /^[^(（\[]*[)）\]](.+)$/u.exec(x); // an aside closed from before an operator: "(role=admin) Password (prod)"
+  return /[^\p{L}\p{N}_.\- \t]|\s-\s/u.test(x) && (keyLabel(x) || !!u && punctKey(u[1])); };
+const isBlank = (c) => c === " " || c === "\t" || c === "\r";
+function trimSpan(t, a, e) { while (a < e && isBlank(t[a])) a++; while (e > a && isBlank(t[e - 1])) e--; return [a, e]; }
+function labelLineSpans(t0) { // [start, end] of every value to mask
+  // scanned on a copy whose masks hold no ":" (same length, so offsets hold): a mask's own colon is no separator
+  // ("| Password (prod) | [REDACTED:secret] |"), and a mask before the key hides nothing ("[REDACTED:x] Password (prod): v")
+  const out = [], t = t0.replace(MASK_COLON, (_, k) => `[REDACTED\u241F${k}]`), lines = [];
+  for (let i = 0; i <= t.length; ) { let e = t.indexOf("\n", i); if (e < 0) e = t.length; lines.push([i, e]); i = e + 1; }
+  lines.forEach(([ls, le], n) => {
+    // "key: value" / "key = value" (":=", "=>", "==" too): the key runs to the line's first ":" or "=", at most 120
+    // the key is also the text after an earlier operator ("INFO: Password (prod): v", "env=prod Password (prod): v"),
+    // judged for the line's first 4 operators
+    let p = ls + LINE_PREFIX.exec(t.slice(ls, Math.min(le, ls + 200)))[0].length;
+    for (let n = 0; n < 4 && p < le; n++) {
+      let k = p; while (k < le && k - p <= LABEL_MAX && t[k] !== ":" && t[k] !== "=") k++;
+      if (k >= le || k - p > LABEL_MAX) break;
+      let q = k + (t.startsWith(":=", k) || t.startsWith("=>", k) ? 2 : 1); while (t[q] === "=" && q - k < 3) q++;
+      const [va, ve] = trimSpan(t0, q, le), key = t.slice(p, k);
+      if (va < ve && key.trim() !== "" && !cellOk(t0.slice(va, ve)) && punctKey(key)) { out.push([va, ve]); break; }
+      p = q;
+    }
+    // a key alone on its line ("Password (prod)", "Password:") and one credential-shaped token on the next; neither
+    // holds a cell delimiter (a CSV or table row is the table rules' business)
+    const nx = lines[n + 1]; if (!nx) return;
+    const a = ls + ALONE_PREFIX.exec(t.slice(ls, Math.min(le, ls + 200)))[0].length;
+    let [ka, ke] = trimSpan(t, a, le); if (t[ke - 1] === ":") ke--;
+    const key = t.slice(ka, ke), [va, ve] = trimSpan(t0, nx[0], nx[1]), v = t0.slice(va, ve);
+    if (key.trim() === "" || ke - ka > LABEL_MAX || /[:=,;|\t]/.test(key) || v === "" || /[\s,;|]/.test(v)) return;
+    if (!cellOk(v) && CRED_SHAPE.test(v) && keyLabel(key.replace(MASK_HELD, " ").trim())) out.push([va, ve]);
+  });
+  return out;
+}
+function maskLabelLines(text, counts) {
+  const spans = labelLineSpans(text).sort((a, b) => b[0] - a[0]);
+  let x = text, last = Infinity;
+  for (const [a, e] of spans) { if (e > last) continue; x = x.slice(0, a) + MASK + x.slice(e); last = a; counts.secret = (counts.secret ?? 0) + 1; }
+  return x;
+}
+const labelLineResidual = (t) => labelLineSpans(t).length > 0;
+// the same rules on structured values: [container, key] of every primitive tied to a secret-named key by position
+const prim = (y) => y === null || ["string", "number", "bigint", "boolean"].includes(typeof y);
+const keyPrim = (y) => typeof y === "string" && keyLabel(y);
+const primOk = (y) => y === null || typeof y === "boolean" || cellOk(String(y));
+const rowOf = (a) => Array.isArray(a) && a.length > 0 && a.every(prim);
+function colsFor(hdr, row) { // the columns of row under the header's key cells
+  const H = hdr.map((c, i) => (keyPrim(c) ? i : -1)).filter((i) => i >= 0), want = [];
+  if (!H.length) return want;
+  if (row.length === hdr.length) return H;
+  for (let j = Math.min(...H); j < row.length; j++) want.push(j);
+  return want;
+}
+function structTargets(x) { // keys/indices of x (an array or object) whose primitive value must be a cellOk value
+  const want = new Set();
+  if (Array.isArray(x)) {
+    if (rowOf(x)) { const i = x.findIndex(keyPrim); if (i >= 0) x.forEach((y, j) => { if (j !== i) want.add(j); }); }
+    return want;
+  }
+  const vals = Object.entries(x).filter(([, y]) => prim(y)), ki = vals.findIndex(([, y]) => keyPrim(y));
+  if (ki >= 0) vals.forEach(([k], i) => { if (i !== ki) want.add(k); });
+  return want;
+}
+// one plan for a container, used by redactDeep and by the residual walk: own = keys of x whose primitive value must
+// be cellOk; kids = key → { cols, hdrs } for children that are rows under a header (cols) or lists of rows under a
+// sibling header property (hdrs: {headers:[…], rows:[[…]]}, {columns:[…], data:[[…]]})
+function tablePlan(x, cols = null, hdrs = null) {
+  const own = structTargets(x), kids = new Map();
+  if (cols) for (const j of cols) own.add(j);
+  const addCols = (k, set) => { const e = kids.get(k) ?? { cols: new Set(), hdrs: null }; for (const j of set) e.cols.add(j); kids.set(k, e); };
+  if (Array.isArray(x)) {
+    if (rowOf(x[0])) x.forEach((r, i) => { if (i > 0 && rowOf(r)) addCols(i, colsFor(x[0], r)); });
+    if (hdrs) x.forEach((r, i) => { if (rowOf(r)) for (const h of hdrs) addCols(i, colsFor(h, r)); });
+  } else {
+    const hs = Object.values(x).filter((h) => rowOf(h) && h.some(keyPrim));
+    if (hs.length) for (const [k, y] of Object.entries(x)) if (Array.isArray(y) && !rowOf(y)) kids.set(k, { cols: kids.get(k)?.cols ?? null, hdrs: hs });
+  }
+  return { own, kids };
+}
+// Coarse fail-closed rule for structured results whose header is not a sibling of the rows (node-pg {fields, rows},
+// BigQuery schema.fields + rows[].f[].v, {meta:{columns}} + data, Databricks manifest + data_array, Sheets values with
+// an empty first row, a cell wrapped in [] or {}): no parser per shape. A label is a string that reads as a key cell
+// (keyPrim) in a column-name position (LABEL_KEY below). Its container is the nearest ancestor of the label (the label's own object or array first)
+// whose subtree holds an array the label is not inside: the rows that a header elsewhere in that container
+// describes. With no such ancestor it is the list element the label sits in (a self-describing row such as a k8s env
+// entry {name, valueFrom:{…}}, or [{k, nested:{v}}]), and with no list on the path the rule's root (the tool result). Every primitive in a container must be a label, null, a boolean or a cellOk value.
+// The masker and the residual check both call labelHot(), and masking only replaces primitives with MASK (no array
+// or label is added or removed), so the check sees the containers the masker saw. Cost: over-masking (every field of
+// a result that names a secret anywhere and lists rows elsewhere).
+// a label is an array element (a column list, a row), the value of a name-like property ({name:"password"},
+// {"k":"DB_PASSWORD"}, columnName, field_name), or any string property inside a list (a row's own nested field:
+// Notion properties.Name.title[].plain_text, [{kind:"api_token", data:{v}}]); a top-level "token_type":"Bearer" is a
+// value, not a label
+const LABEL_WORD = /(?:^|[_\-.\s])(?:name|key|field|column|col|header|label|title|k)$/i, LABEL_CAMEL = /[a-z0-9](?:Name|Key|Field|Column|Header|Label|Title)$/;
+const LABEL_KEY = { test: (k) => LABEL_WORD.test(k) || LABEL_CAMEL.test(k) };
+// a label may be a short phrase whose last word is a key (Notion title "Prod DB password", "Database root password"):
+// wider than a table key cell (two words), since a wrong label only over-masks
+const labelBare = (y) => y.length <= 60 && KEY_CELL.test(y.trim())
+  && y.trim().split(/\s+/).length <= 4 && keyCell(y.trim().split(/\s+/).pop());
+// a punctuated label is judged by the same forms as a table header (labelForms)
+const labelPrim = (y) => typeof y === "string" && y.length <= LABEL_MAX && labelForms(y).some((w) => keyCell(w) || labelBare(w));
+function labelHot(v) { // the containers whose primitives must all be cellOk
+  const hot = new Set(), arrays = new Map();
+  const count = (x) => { if (!x || typeof x !== "object") return 0; let n = Array.isArray(x) && x.length ? 1 : 0; // [] holds no rows
+    for (const y of Object.values(x)) n += count(y); arrays.set(x, n); return n; };
+  count(v);
+  const chain = [];
+  const walk = (x) => {
+    if (!x || typeof x !== "object") return;
+    chain.push(x);
+    const inList = chain.some(Array.isArray); // inside a row: Notion title[].plain_text, [{kind:"api_token", data:{…}}]
+    for (const [k, y] of Object.entries(x)) {
+      if (!(labelPrim(y) && (Array.isArray(x) || LABEL_KEY.test(k) || inList))) { walk(y); continue; }
+      // the outermost ancestor with rows the label is not inside: an array inside the label's own descriptor
+      // ({name:"password", policyTags:{names:[…]}}) must not stop the climb short of the real rows
+      let inside = 0, c = null, row = null; // inside: arrays on the path from this ancestor down to the label
+      for (let i = chain.length - 1; i >= 0; i--) {
+        if (Array.isArray(chain[i])) { inside++; if (!row) row = chain[i + 1] ?? null; }
+        if (arrays.get(chain[i]) > inside) c = chain[i];
+      }
+      hot.add(c ?? row ?? chain[0]);
+    }
+    chain.pop();
+  };
+  walk(v);
+  return hot;
+}
+// in a hot container only a label under a name-like property stays ({name:"password"}); a key-like string in a list
+// is masked like any other cell, since a column list and a row of values look the same (["user","password"] vs
+// ["alice","hunter2_password"])
+// a label is exempt only when it is a key and nothing else: each normalized piece a key or harmless
+// ("Password (prod)", "{{password}}"; not "<secret> / password" or "<secret> (password)")
+const labelWhole = (y) => { const f = labelForms(y).slice(1); return keyCell(y) || f.some(keyCell) && f.every((w) => keyCell(w) || cellOk(w)); };
+const cellBad = (x, k, y) => prim(y) && !primOk(y) && !(!Array.isArray(x) && LABEL_KEY.test(k) && typeof y === "string" && labelWhole(y));
+function maskLabeled(v, hit) {
+  const hot = labelHot(v);
+  if (!hot.size) return v;
+  const go = (x, on) => {
+    if (!x || typeof x !== "object") return x;
+    const o = on || hot.has(x), kid = (k, y) => (cellBad(x, k, y) ? (o ? hit() : y) : go(y, o));
+    return Array.isArray(x) ? x.map((y, i) => kid(i, y)) : Object.fromEntries(Object.entries(x).map(([k, y]) => [k, kid(k, y)]));
+  };
+  return go(v, false);
+}
+function labelResidual(v) {
+  const hot = labelHot(v);
+  let bad = false;
+  const go = (x, on) => { if (bad || !x || typeof x !== "object") return; const o = on || hot.has(x);
+    for (const [k, y] of Object.entries(x)) { if (cellBad(x, k, y)) { if (o) bad = true; } else go(y, o); } };
+  if (hot.size) go(v, false);
+  return bad;
+}
+// A string that is a JSON object or array (a tool result passed through as text, compact or indented) is masked as
+// the structure it encodes, with its own root for the label rule, then re-serialized in its own indentation when
+// anything changed; the text rules still run on the result. Nesting past JSON_DEPTH throws a RangeError with code
+// INPUT_DEPTH (prepareReview reports "입력 과대", as for a structured result nested that deep), since the walks recurse.
+// 61 = MAX_INPUT_DEPTH (64) less the reviewer-input wrapper (input → inputs → row): the same depth a tool result may
+// have as a value.
+export const JSON_DEPTH = 61;
+function jsonOf(s) { // a JSON object or array, or undefined
+  const t = s.trim();
+  if (!/^[\[{]/.test(t) || !/[\]}]$/.test(t)) return undefined;
+  let x; try { x = JSON.parse(t); } catch { return undefined; }
+  if (!x || typeof x !== "object") return undefined;
+  let max = 0; const stack = [[x, 1]];
+  while (stack.length) { const [y, d] = stack.pop(); if (d > max) max = d; if (max > JSON_DEPTH) throw Object.assign(new RangeError("JSON string nested too deep"), { code: "INPUT_DEPTH" });
+    for (const z of Object.values(y)) if (z && typeof z === "object") stack.push([z, d + 1]); }
+  return x;
+}
+// JSON inside a longer text (a fenced block, NDJSON lines, a value mid-sentence, an indented reply, a truncated
+// result): one scan for balanced {…}/[…] spans outside JSON strings. An opener counts only if what follows can start
+// JSON ("[INFO]", "[docs](…)" cost nothing); a candidate that does not close or parse is retried one character later.
+// No failure cap (a cap would silently stop the scan and let later JSON through): the budget is total characters
+// scanned, JSON_WORK × the text length, and running out throws INPUT_DEPTH-coded (prepareReview: "입력 과대",
+// nothing sent) instead of skipping the rest. All spans of one string are one group, masked and checked as one array
+// whatever text separates them (NDJSON, "columns: […]\nrows: […]", timestamp prefixes, the inner arrays of a
+// truncated result), so a header in one span makes the rows in another hot.
+const JSON_WORK = 64;
+const JSON_START = /^\s*(?:["{}\[\]\-0-9]|true\b|false\b|null\b)/;
+// raw newlines inside JSON strings (invalid JSON, common in tool output) read as \n
+function escapeNl(t) {
+  let o = "", str = false;
+  for (let k = 0; k < t.length; k++) { const c = t[k];
+    if (str) { if (c === "\\") { o += c + (t[k + 1] ?? ""); k++; continue; } if (c === '"') str = false; else if (c === "\n") { o += "\\n"; continue; } else if (c === "\r") { o += "\\r"; continue; } }
+    else if (c === '"') str = true;
+    o += c; }
+  return o;
+}
+const TRUNC_MARK = /^\s*(?:…|\.\.\.)?\s*\[?\(?truncated[^\n]*\s*$/i; // "…[truncated 4096 bytes]" after a cut value
+const HAS_LABEL = new RegExp(String.raw`"((?:[^"\\\n]|\\.){1,${LABEL_MAX}})"`, "g"); // as long as labelPrim reads
+const hasLabel = (t) => { for (const m of t.matchAll(HAS_LABEL)) { let y = m[1]; try { y = JSON.parse(`"${y}"`); } catch {} if (labelPrim(y)) return true; } return false; };
+function jsonSpans(s, repair = true) {
+  const spans = []; let work = 0, repaired = !repair; const budget = JSON_WORK * s.length + 4096;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== "{" && s[i] !== "[") continue;
+    let n = i + 1; while (n < s.length && " \t\r\n".includes(s[n])) n++; // any indentation, CRLF included
+    work += n - i;
+    if (!JSON_START.test(s.slice(n, n + 6)) || (s[i] === "{" && !/^["}]/.test(s[n] ?? ""))) continue;
+    // a newline inside a string does not end the scan (a multi-line value); nl is the first one, openNl the brackets open there
+    let str = false, end = -1, k = i, nl = -1, openNl = null; const open = [];
+    for (; k < s.length; k++) {
+      const c = s[k];
+      if (str) { if (c === "\\") k++; else if (c === '"') str = false; else if (c === "\n" && nl < 0) { nl = k; openNl = open.slice(); } continue; }
+      if (c === '"') str = true; else if (c === "{" || c === "[") open.push(c); else if (c === "}" || c === "]") { open.pop(); if (!open.length) { end = k + 1; break; } }
+    }
+    work += k - i + 1;
+    if (work > budget) throw Object.assign(new RangeError("JSON scan over budget"), { code: "INPUT_DEPTH" });
+    let v, fixed = false;
+    if (end > 0) v = jsonOf(s.slice(i, end)) ?? (nl >= 0 ? jsonOf(escapeNl(s.slice(i, end))) : undefined);
+    else if (!repaired) { // open to the end of the text: a cut result (repaired once per string: the repair is linear)
+      repaired = true;
+      if (nl >= 0 && TRUNC_MARK.test(s.slice(nl))) { // a truncation marker after a value cut at the newline
+        v = repairTail(s.slice(i, nl), true, openNl); if (v !== undefined) { spans.push([i, nl, v, true]); i = nl - 1; continue; }
+      } else if (nl < 0 || hasLabel(s.slice(i))) v = repairTail(nl >= 0 ? escapeNl(s.slice(i)) : s.slice(i), str, open);
+      if (v !== undefined) { end = s.length; fixed = true; }
+      // unrepairable, or multi-line text naming a secret: masked from here to the end (first pass); the scan goes on
+      // inside it, so the later passes and the residual check still see the inner spans
+      else if (nl < 0 || hasLabel(s.slice(i))) spans.tail ??= i;
+    }
+    if (v === undefined) continue;
+    spans.push([i, end, v, fixed]); i = end - 1;
+  }
+  return spans;
+}
+// a result cut off mid-value ({"columns":[…],"rows":[["alice","hunt): close the open string (after dropping an
+// incomplete escape: \\, \\u00) and brackets, dropping a dangling comma or, inside an object, a partial key, and parse
+// that. A repaired span is always rewritten from the parsed value, so text a repair discarded is never sent; a tail
+// that no repair parses is masked whole, from its opener to the end of the original text
+function repairTail(t, inStr, open) { // linear scans only (no $-anchored regex over a long tail); tried once per string
+  const close = open.slice().reverse().map((c) => (c === "{" ? "}" : "]")).join(""), inObj = open[open.length - 1] === "{";
+  const WS = " \t\r\n";
+  const back = (x, e, set) => { while (e > 0 && set.includes(x[e - 1])) e--; return e; };
+  const stripEsc = (x) => { let n = 0; while (n < x.length && x[x.length - 1 - n] === "\\") n++; if (n % 2) return x.slice(0, -1);
+    const m = /\\u[0-9a-fA-F]{0,3}$/.exec(x.slice(-6)); return m ? x.slice(0, x.length - m[0].length) : x; };
+  const bodies = inStr ? [t + '"', stripEsc(t) + '"'] : [t];
+  const cands = function* (body) {
+    yield body;
+    const e = back(body, body.length, WS + ","); const trim = body.slice(0, e); yield trim; yield trim + ":null";
+    // a cut literal or number (tru, fals, nul, 12., -): drop the partial token
+    let k = e; while (k > 0 && /[A-Za-z0-9.+\-]/.test(body[k - 1])) k--;
+    if (k < e) { const p = back(body, k, WS), c = body[p - 1]; if (c === ":" ) yield body.slice(0, p) + "null"; else if (c === "," || c === "[") yield body.slice(0, c === "," ? p - 1 : p); }
+    // inside an object, a partial key: drop it (and the comma before it)
+    if (inObj) { let q = back(body, back(body, e, ":"), WS);
+      if (body[q - 1] === '"') { q--; while (q > 0 && !(body[q - 1] === '"' && body[q - 2] !== "\\")) q--; q--; const p = back(body, q, WS);
+        if (body[p - 1] === ",") yield body.slice(0, p - 1); else if (body[p - 1] === "{") yield body.slice(0, p); } }
+  };
+  // a mask the text rules left bare where a JSON value was ("value":[REDACTED:secret]) is read as that string
+  const quoted = (x) => x.replace(/(?<!["\w])\[REDACTED(?::[a-z_]+)?\](?!["\w])/g, '"$&"');
+  for (const body of bodies) for (const x of cands(body)) { const v = jsonOf(x + close) ?? jsonOf(quoted(x) + close); if (v !== undefined) return v; }
+  return undefined;
+}
+// repair: only on the original text (the first pass); masked text is broken by the text rules' own masks, and a
+// "repair" there could drop text that the first pass already handled
+function jsonRegions(s, repair = true) {
+  const spans = jsonSpans(s, repair), out = [];
+  if (spans.length) out.push({ spans: spans.map(([a, e]) => [a, e]), value: spans.length === 1 ? spans[0][2] : spans.map((x) => x[2]), fixed: spans.some((x) => x[3]) });
+  if (spans.tail !== undefined) out.tail = spans.tail;
+  return out;
+}
+const indentOfJson = (s) => { const m = /\n([ \t]+)["\[{\]}]/.exec(s); return m ? m[1] : /\n/.test(s) ? 0 : undefined; };
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
@@ -500,7 +968,7 @@ const RESIDUAL = [
 // mask (names checked with sensitiveName)
 const RESIDUAL_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "gi");
 const keyResidual = (s) => { const t = String(s);
-  if (xmlResidual(t) || pairResidual(t)) return true;
+  if (xmlResidual(t) || pairResidual(t) || tableResidual(t) || labelLineResidual(t)) return true;
   for (const m of t.matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0])) && !plainAssigned(t.slice(m.index, m.index + m[0].length + 400))) return true;
   return false; };
 // … and, independent of every rule above, anything that still looks random. Scored locally: every 20-character window
@@ -610,7 +1078,7 @@ function maskBracketValues(text, counts) {
 export function redactText(s) {
   const counts = {};
   // normalize first: NFKC (full-width digits and ＠, compatibility dashes and spaces become ASCII) and mixed-script lookalikes.
-  let text = maskPairs(maskBracketValues(maskBlockScalars(normalize(s), counts), counts), counts);
+  let text = maskLabelLines(maskTables(maskPairs(maskBracketValues(maskBlockScalars(normalize(s), counts), counts), counts), counts), counts);
   for (const [kind, re, keep] of RULES) {
     if (!keep) { text = text.replace(re, () => { counts[kind] = (counts[kind] ?? 0) + 1; return `[REDACTED:${kind}]`; }); continue; }
     // a skipped match must not swallow what follows it (tokenizer: x, password=y): resume one character later
@@ -624,40 +1092,98 @@ export function redactText(s) {
   }
   return { text, counts };
 }
-export function redactDeep(v) {
+// roots: paths of the label rule's roots (default: the value itself); prepareReview passes each input row's result.
+const at = (v, p) => p.reduce((x, k) => (x && typeof x === "object" ? x[k] : undefined), v);
+export function redactDeep(v, roots = [[]]) {
   const counts = {};
-  const walk = (x) => {
-    if (typeof x === "string") { const r = redactText(x); for (const [k, n] of Object.entries(r.counts)) counts[k] = (counts[k] ?? 0) + n; return r.text; }
-    if (Array.isArray(x)) return x.map(walk);
-    if (x && typeof x === "object") { const pair = pairSecret(x); return Object.fromEntries(Object.entries(x).map(([k, y]) => {
-      // anything stored under a sensitive key name (string, number, array, object) is masked whole, and so is the value
-      // of a name/value pair whose name is sensitive
-      if ((SENSITIVE_KEY.test(k) || (pair && PAIR_VALUE.includes(k))) && !isEmpty(y)) { counts.secret = (counts.secret ?? 0) + 1; return [k, MASK]; }
-      return [k, walk(y)];
-    })); }
+  const hit = () => { counts.secret = (counts.secret ?? 0) + 1; return MASK; };
+  const add = (c) => { for (const [k, n] of Object.entries(c)) counts[k] = (counts[k] ?? 0) + n; };
+  const text = (x) => {
+    x = normalize(x); // the text rules see the normalized text (full-width ｛［＂ are { [ "): so does this pass
+    const regions = jsonRegions(x), edits = [], tail = regions.tail ?? x.length;
+    if (regions.tail !== undefined) edits.push([regions.tail, x.length, hit()]);
+    for (const g of regions) {
+      const r = redactDeep(g.value); if (!r.total && !g.fixed) continue;
+      add(r.counts); const vals = g.spans.length === 1 ? [r.value] : r.value;
+      g.spans.forEach(([a, e], i) => { if (e <= tail) edits.push([a, e, JSON.stringify(vals[i], null, indentOfJson(x.slice(a, e)) || undefined)]); });
+    }
+    for (const [a, e, t] of edits.sort((p, q) => q[0] - p[0])) x = x.slice(0, a) + t + x.slice(e); // last first: offsets stay valid
+    const r = redactText(x); add(r.counts); x = r.text;
+    // the text rules can mask a name field inside JSON text ("Key":"Environment"); run the structural rules once more
+    // on the result, so the pair safety net masks its value instead of the residual check blocking it
+    const again = [], rg = jsonRegions(x, false); // no repair or tail masking: the text rules' own masks break JSON
+    for (const g of rg) {
+      const q = redactDeep(g.value); if (!q.total && !g.fixed) continue;
+      add(q.counts); const vals = g.spans.length === 1 ? [q.value] : q.value;
+      g.spans.forEach(([a, e], i) => again.push([a, e, JSON.stringify(vals[i], null, indentOfJson(x.slice(a, e)) || undefined)]));
+    }
+    for (const [a, e, t] of again.sort((p, q) => q[0] - p[0])) x = x.slice(0, a) + t + x.slice(e);
     return x;
   };
-  const value = walk(v);
+  const walk = (x, cols = null, hdrs = null) => {
+    if (typeof x === "string") return text(x);
+    if (!x || typeof x !== "object") return x;
+    // a primitive tied to a secret-named key by position (a table row or column, a flat object naming a secret)
+    const { own, kids } = tablePlan(x, cols, hdrs);
+    const child = (k, y) => {
+      if (own.has(k) && prim(y) && !primOk(y)) return hit();
+      const kd = kids.get(k); return walk(y, kd?.cols ?? null, kd?.hdrs ?? null);
+    };
+    if (Array.isArray(x)) return x.map((y, i) => child(i, y));
+    const pair = pairSecret(x), o = Object.fromEntries(Object.entries(x).map(([k, y]) => {
+      // anything stored under a sensitive key name (string, number, array, object) is masked whole, and so is the value
+      // of a name/value pair whose name is sensitive
+      if ((SENSITIVE_KEY.test(k) || (pair && PAIR_VALUE.includes(k))) && !isEmpty(y)) return [k, hit()];
+      return [k, child(k, y)];
+    }));
+    // safety net (fail closed): a name field that ended up masked ({key:{name:"DB_PASSWORD"}} masked whole under the
+    // sensitive key name "key", or a name the text rules masked) may have named a secret, so its value fields go too
+    if (pairMasked(o)) for (const k of PAIR_VALUE) if (k in o && !isEmpty(o[k]) && !wholeMask(o[k])) o[k] = hit();
+    return o;
+  };
+  // the label rule first on the original (the walk can mask a header whole — {keys:[…]} is a sensitive key name — and
+  // the rows would lose their label), then again on the masked value, which is what the residual check sees
+  const mapAt = (x, p, f) => { if (!p.length) return f(x); if (!x || typeof x !== "object" || !(p[0] in x)) return x;
+    const c = Array.isArray(x) ? x.slice() : { ...x }; c[p[0]] = mapAt(x[p[0]], p.slice(1), f); return c; };
+  let pre = v; for (const p of roots) pre = mapAt(pre, p, (x) => maskLabeled(x, hit));
+  let value = walk(pre);
+  for (const p of roots) { // the label rule last, on the masked value: what the residual check will see
+    if (!p.length) { value = maskLabeled(value, hit); continue; }
+    const parent = at(value, p.slice(0, -1)), k = p[p.length - 1];
+    if (parent && typeof parent === "object" && k in parent) parent[k] = maskLabeled(parent[k], hit);
+  }
   return { value, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) };
 }
 // Runs on every decoded string and object key (not on JSON.stringify output, whose escapes like \n shift word
 // boundaries), plus any unmasked value under a sensitive key name.
-export function residualSecrets(v) {
+
+export function residualSecrets(v, roots = [[]]) {
   const found = new Set();
   const test = (s0) => { const s = normalize(s0);
     for (const re of RESIDUAL) if (re.test(s)) found.add(String(re));
     if (keyResidual(s)) found.add("sensitive_key_value");
-    for (const h of entropyHits(s)) found.add(h); };
-  const walk = (x) => {
-    if (typeof x === "string") test(x);
-    else if (Array.isArray(x)) x.forEach(walk);
-    else if (x && typeof x === "object") for (const [k, y] of Object.entries(x)) {
+    for (const h of entropyHits(s)) found.add(h);
+    // an unparsable tail is not flagged: the masker masks one in the original text (first pass), and in masked text
+    // the text rules' own masks can leave quotes unbalanced
+    const rg = jsonRegions(s0, false);
+    for (const g of rg) for (const f of residualSecrets(g.value)) found.add("json:" + f); }; // a repaired span: checked as parsed
+  const walk = (x, cols = null, hdrs = null) => {
+    if (typeof x === "string") { test(x); return; }
+    if (!x || typeof x !== "object") return;
+    const { own, kids } = tablePlan(x, cols, hdrs);
+    const child = (k, y) => {
+      if (own.has(k) && prim(y) && !primOk(y)) found.add("sensitive_cell:" + k);
+      const kd = kids.get(k); walk(y, kd?.cols ?? null, kd?.hdrs ?? null);
+    };
+    if (Array.isArray(x)) { x.forEach((y, i) => child(i, y)); return; }
+    for (const [k, y] of Object.entries(x)) {
       test(k);
-      if (SENSITIVE_KEY.test(k) && !isEmpty(y) && y !== MASK) found.add("sensitive_key:" + k);
-      if (PAIR_VALUE.includes(k) && pairSecret(x) && !isEmpty(y) && y !== MASK) found.add("sensitive_pair:" + k);
-      walk(y);
+      if (SENSITIVE_KEY.test(k) && !isEmpty(y) && !wholeMask(y)) found.add("sensitive_key:" + k);
+      if (PAIR_VALUE.includes(k) && (pairSecret(x) || pairMasked(x)) && !isEmpty(y) && !wholeMask(y)) found.add("sensitive_pair:" + k);
+      child(k, y);
     }
   };
   walk(v);
+  for (const p of roots) if (labelResidual(at(v, p))) found.add("sensitive_label:" + p.join("."));
   return [...found];
 }
