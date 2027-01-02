@@ -9,9 +9,13 @@ const digits = (m) => m.replace(/\D/g, "");
 const WORDS = String.raw`password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token|credential|비밀번호|패스워드`;
 const KEY = String.raw`[A-Za-z0-9_\-가-힣]*(?:${WORDS})[A-Za-z0-9_\-가-힣]*`; // DB_PASSWORD, "apiKey", DB_비밀번호, -비밀번호
 // key, optional (escaped) closing quote, separator, then a value: a whole quoted string (escaped quotes too) or a bare run.
-const SEP = String.raw`\\*["']?\s*[:=]\s*`;
-const VALUE = String.raw`(?:\\*"(?:[^"\\]|\\.)+?\\*"|'[^']+'|[^\s"',;]{4,})`;
-const NOT_DONE = String.raw`(?!\\*["']?\[REDACTED)`;
+const SEP = String.raw`\\*["']?[ \t]*[:=][ \t]*`;
+// A value, tried in order: triple-quoted; quoted and closed by the same quote at the same escape depth (so \" inside
+// "…", or \\\" inside \"…\", does not end it); an unterminated quote (masked to end of line); a bare run.
+const VALUE = String.raw`(?:"""[\s\S]*?"""|'''[\s\S]*?'''|(?<e>\\*)(?<q>["'])[\s\S]*?(?<!\\)\k<e>\k<q>|\\*["'][^\r\n]*|[^\s"',;]+)`;
+// Skip only a value that is exactly one mask; "[REDACTED:github_token] plus more" is still masked whole.
+const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>|\[REDACTED:[a-z_]+\](?=[\s,;}\]]|$))`;
+const NOT_DONE = String.raw`(?!${MASKED})`;
 const SENSITIVE_KEY = new RegExp(WORDS, "i"); // object keys: unanchored (userPassword, tokenValue, 비밀번호_확인)
 const MASK = "[REDACTED:secret]";
 const isEmpty = (y) => y == null || y === "" || typeof y === "boolean"
@@ -49,7 +53,8 @@ const RESIDUAL = [
   /-----BEGIN[ A-Z0-9]*PRIVATE KEY/, /\b(?:AKIA|ASIA)[0-9A-Z]{8,}/, /\bgh[pousr]_[A-Za-z0-9]{8,}|github_pat_/, /\bxox[abposr]-/,
   /\bAIza[0-9A-Za-z_-]{10,}/, /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{10,}/, /\b[sr]k_live_/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./,
   /\b(?:agt|own|run|lse)_[A-Za-z0-9]{8,}/, /\bwhsec_[A-Za-z0-9+/=]{8,}/,
-  new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}(?:\\*"(?:[^"\\]|\\.)+?\\*"|'[^']+'|[^\s"',;]+)`, "i"),
+  // looser than the masker: after a sensitive key and separator, any quote run, then any non-space that is not exactly a mask
+  new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}(?!${MASKED})["'\\]*\S`, "i"),
 ];
 
 export function redactText(s) {

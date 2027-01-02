@@ -51,7 +51,7 @@ ok("redactDeep: counts across nesting", d.total === 3 && d.counts.email === 2 &&
 ok("residual: clean after masking", residualSecrets(redactDeep({ s: "password=CorrectHorse9 ghp_" + alnum(36) }).value).length === 0);
 ok("residual: truncated private key (no END)", residualSecrets(redactDeep({ s: "-----BEGIN PRIVATE KEY-----\nMIIE" + alnum(20) }).value).length > 0);
 ok("residual: short sk- key below the mask length", residualSecrets(redactDeep({ s: "sk-ant-" + alnum(12) }).value).length > 0);
-ok("residual: short password value", residualSecrets(redactDeep({ s: "password=abc" }).value).length > 0);
+ok("short password value: masked now, and residual flags it raw", !redactText("password=abc").text.includes("abc") && residualSecrets({ s: "password=abc" }).length > 0);
 ok("residual: short github token", residualSecrets(redactDeep({ s: "ghp_" + alnum(12) }).value).length > 0);
 ok("residual: negatives stay clean", residualSecrets(NEG.map(([, s]) => s)).length === 0);
 
@@ -92,6 +92,29 @@ for (const s of ["-비밀번호: qwer1234!", "DB_비밀번호=qwer1234", "관리
   const x = r(s); ok(`r2-5: Korean key form: ${s}`, !x.text.includes("qwer1234") && !x.text.includes("abcd1234") && residualSecrets(x.text).length === 0, JSON.stringify(x));
 }
 ok("r2-5: residual flags a short Korean-key value", residualSecrets("DB_비밀번호=ab").length > 0 && residualSecrets("-비밀번호: x").length > 0);
+
+// Round 3, finding 1: unterminated quoted values are masked to end of line; residual flags any leftover.
+for (const s of [`password: "Correct Horse Battery`, `api_key='abc def ghi`, `{"secret": "truncated value here`]) {
+  const x = r(s); ok(`r3-1: unterminated quote masked: ${s.slice(0, 18)}`, !/Horse|Battery|def ghi|truncated/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+ok("r3-1: residual flags a raw unterminated value", residualSecrets(`password: "Correct Horse`).length > 0);
+// Round 3, finding 2: an escaped quote inside the value does not end it (plain and escaped JSON).
+const plainEsc = String.raw`password: "abc\"def ghi jkl"`;
+const jsonEsc = JSON.stringify(JSON.stringify({ password: 'abc"def ghi jkl' })).slice(1, -1);
+for (const [n, s] of [["plain", plainEsc], ["escaped JSON", jsonEsc]]) {
+  const x = r(s); ok(`r3-2: escaped quote inside value (${n})`, !/def|ghi|jkl/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+// Round 3, finding 3: a value that is a known token plus extra text is masked whole, not skipped.
+for (const s of [`password: "ghp_${alnum(36)} and-the-rest"`, `api_key=sk-ant-${alnum(24)}tail`, `token: "agt_${alnum(20)} extra words"`]) {
+  const x = r(s); ok(`r3-3: token plus extra masked whole: ${s.slice(0, 14)}`, !/and-the-rest|extra words/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+ok("r3-3: residual flags text after a mask inside a value", residualSecrets(`password: "[REDACTED:github_token] leftover"`).length > 0);
+ok("r3-3: residual accepts an exact mask", residualSecrets(`password: "[REDACTED:secret]"`).length === 0 && residualSecrets(`password=[REDACTED:secret], next`).length === 0);
+// Round 3, finding 4: triple-quoted values.
+for (const s of [`password = """multi\nline secret value"""`, `secret = '''abc def\nghi'''`]) {
+  const x = r(s); ok(`r3-4: triple-quoted value masked: ${JSON.stringify(s.slice(0, 14))}`, !/multi|line secret|abc def|ghi/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+ok("r3-4: residual flags a raw triple-quoted value", residualSecrets(`password = """abc"""`).length > 0);
 
 // Finding 2: residual runs on decoded strings, so a newline/tab before the secret cannot hide it.
 const SHORT = { "sk-": "sk-ant-" + alnum(12), gh: "ghp_" + alnum(12), pw: "password=abc", pk: "-----BEGIN " + "PRIVATE KEY-----", whsec: "whsec_" + alnum(10) };
