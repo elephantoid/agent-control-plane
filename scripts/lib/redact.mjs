@@ -7,12 +7,32 @@
 const B = "(?<![0-9A-Za-z])", E = "(?![0-9A-Za-z])";
 const luhn = (d) => { let s = 0; for (let i = 0; i < d.length; i++) { let n = +d[d.length - 1 - i]; if (i % 2) { n *= 2; if (n > 9) n -= 9; } s += n; } return s % 10 === 0; };
 const digits = (m) => m.replace(/\D/g, "");
-// Sensitive key names. LONG words count wherever they appear in a name (DB_PASSWORD, csrftoken, DB 비번); SHORT words
-// only as a whole segment of it (pin, auth, pass, otp: not pinned, author, passport, compass). WORDS is the pre-filter
-// for the key=value rules; sensitiveName() decides. Separator variants (pass_word, "api key", p@ssword) are listed.
-const LONG = String.raw`password|pass[ _.\-]word|p@ss(?:word)?|passwd|passwort|mot[ _.\-]?de[ _.\-]?passe|pwd|passphrase|passcode|secret|api[ _.\-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|priv[_-]?key|ssh[_-]?key|token|credential|account[_-]?key|shared[_-]?access[_-]?(?:key|signature)|authorization|cookie|session[_-]?id|connection[_-]?string|csrf|xsrf|jwt|bearer|hmac|pincode|비밀번호|패스워드|암호|비번|토큰|인증키|인증번호`;
-const SHORT = ["pw", "pass", "auth", "pin", "otp", "sid", "sig", "signature", "salt", "dsn", "cred", "creds", "session"];
-const WORDS = `${LONG}|${SHORT.join("|")}`;
+// ONE set of secret keywords, used by every key rule: key=value text, JSON/YAML, object keys, the residual check and the
+// prose rule (비번은 hunter2, password is hunter2). `[ _.\-]?` lets a space, _, . or - (or nothing) sit inside a compound
+// (비밀 번호, api key, pass_word), so the same fragment serves names and sentences. Matching is case-insensitive.
+//   LONG: sensitive wherever it appears in a name (DB_PASSWORD, csrftoken, 접속암호, db비번).
+//   HEAD: sensitive as the last segment of a name, which is the head noun (db_pass, login_pw, encryption_key, otp_code,
+//         user_pin, X-Auth), or as the whole name (pass, auth, key, 키). Not as a first segment that a descriptor
+//         follows (pass_rate, sig_figs, dsn_host, auth_url, pin_count): that name is about the thing, not the thing.
+//   key/code need care: HEAD_KEY_OK / HEAD_CODE_OK list the compounds that are not secrets (primary_key, status_code).
+const SEP_IN = String.raw`[ _.\-]?`;
+const LONG_WORDS = ["password", `pass${SEP_IN}word`, "p@ss(?:word)?", "passwd", "passwort", `mot${SEP_IN}de${SEP_IN}passe`, "pwd", `pass${SEP_IN}phrase`,
+  "keyphrase", "passcode", "secret", `api${SEP_IN}key`, `access${SEP_IN}key`, `access${SEP_IN}token`, `auth${SEP_IN}token`, `private${SEP_IN}key`,
+  `priv${SEP_IN}key`, `ssh${SEP_IN}key`, "token", "credential", `account${SEP_IN}key`, `shared${SEP_IN}access${SEP_IN}(?:key|signature)`, "authorization",
+  "cookie", `session${SEP_IN}id`, `connection${SEP_IN}string`, "csrf", "xsrf", "jwt", "bearer", "hmac", `pin${SEP_IN}code`, "totp", "mnemonic",
+  `seed${SEP_IN}phrase`, `recovery${SEP_IN}codes?`, `backup${SEP_IN}codes?`,
+  `비밀${SEP_IN}번호`, `패스${SEP_IN}워드`, "암호", "비번", "토큰", `인증${SEP_IN}키`, `인증${SEP_IN}번호`, `인증${SEP_IN}코드`, `보안${SEP_IN}코드`,
+  `보안${SEP_IN}키`, `비밀${SEP_IN}키`, `개인${SEP_IN}키`, "시크릿", `(?:핀|pin|otp)${SEP_IN}(?:번호|코드)`, `복구${SEP_IN}코드`, `api${SEP_IN}키`];
+const HEAD_WORDS = ["pw", "pass", "auth", "pin", "otp", "sid", "sig", "signature", "salt", "dsn", "cred", "creds", "session", "key", "keys",
+  "code", "codes", "private", "refresh", "키", "코드"];
+const LONG = LONG_WORDS.join("|");
+// run-together names that end in pass/pw (rootpass, adminpw, dbpass), except English words that end that way
+const RUN_PASS = /^[a-z0-9]+(?:pass|pw)$/, RUN_PASS_OK = /^(?:com|by|over|under|sur|tres|encom|mountain|hall|boarding|kit)pass$/;
+const HEAD_KEY_OK = /^(?:primary|foreign|sort|partition|hash|range|cache|object|s3|row|map|dict|lookup|group|index|idempotency|dedup|dedupe|routing|shard|composite|unique|natural|surrogate|public|pub|i18n|translation|hot|short|shortcut|react|list|registry|label|tag|meta|metadata|config|setting|settings|json|yaml|dict|storage|bucket|redis|kv|api_version|sort_order|hotkey|access)$/;
+const HEAD_CODE_OK = /^(?:status|error|err|exit|country|zip|postal|post|area|currency|language|lang|locale|color|colour|http|response|resp|return|ret|source|src|product|item|region|reason|event|op|key|char|iso|dial|phone|bar|qr|program|machine|byte|block|html|inline|sample|example|test|lint|unicode|state|city|airport|station|sku|category|class|type|result|return|diagnostic|rule|lint|exit|signal|tax|industry|department|dept|branch|bank|swift|routing|fault|warning|alarm|alert|trace|step|stage|job|task|order|invoice|shipment|tracking|course|subject|team|project|unit|access_log)$/;
+// a word list for the key=value pre-filter: LONG words plus HEAD words (checked by sensitiveName, so a HEAD word inside
+// a longer word, like pinned or keyboard, is a candidate that sensitiveName rejects)
+const WORDS = `${LONG}|${HEAD_WORDS.join("|")}`;
 const KEY = String.raw`[A-Za-z0-9_\-가-힣]*(?:${WORDS})[A-Za-z0-9_\-가-힣]*`; // DB_PASSWORD, "apiKey", DB_비밀번호, -비밀번호
 // Whole operators (:=, ==, ===, =>, =, :), so an operator character is never taken for the value.
 const OP = String.raw`(?::=|={1,3}>?|=>|:)`;
@@ -41,26 +61,79 @@ const CONFUSABLE = { "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у"
 const CONF_RE = new RegExp(`[${Object.keys(CONFUSABLE).join("")}]`, "g");
 export const normalize = (x) => String(x ?? "").normalize("NFKC").replace(/[\p{L}\p{N}_@.-]+/gu,
   (w) => /[A-Za-z]/.test(w) && /[\u0370-\u03ff\u0400-\u04ff\u0500-\u052f]/.test(w) ? w.replace(CONF_RE, (c) => CONFUSABLE[c]) : w);
-// A name is sensitive when a LONG word is in it or a SHORT word is one of its segments (split at _ - . space and
-// camelCase, after NFKC), unless it only describes a secret: a descriptor as the last segment (password_changed_at,
+// A name is sensitive when a LONG word is in it, or its head (last segment, split at _ - . space and camelCase after
+// NFKC) is a HEAD word, unless it only describes a secret: a descriptor as the last segment (password_changed_at,
 // token_count, secretRef, pin_code_length, credentialType), has_/is_ first (has_password), a plural tokens as an LLM count
 // (max_tokens, prompt_tokens, tokens_per_sec), or an explicit benign word (tokenizer, Secretary, passwordless, 암호화). This is a
 // word list with benign exceptions, not deny-all: a name with none of the words passes. Used by the masker AND the
 // residual check, so both agree.
-const LONG_RE = new RegExp(LONG, "i"), SHORT_SET = new Set(SHORT);
+const LONG_RE = new RegExp(LONG, "i"), HEAD_SET = new Set(HEAD_WORDS);
 const BENIGN = /tokeni[sz](?:e|es|ed|er|ers|ing|ation|ations)(?![a-z])|secretar(?:y|ies|iat|iats)(?![a-z])|passwordless|암호화/g;
-const META_LAST = /^(?:counts?|at|on|policy|policies|length|len|min|max|type|types|kind|name|names|ref|refs|consent|banner|valid|validity|version|per|sec|secs|ms|ttl|expiry|expires|expired|enabled|required|url|uri|endpoint|method|mode|provider|scheme|hint|format|strength|rule|rules|label|path|file|status|changed|updated|created|rotated|set|present|configured)$/;
+// set/mode are not descriptors here: password_set / password_mode may hold the password (a boolean value is never masked)
+const META_LAST = /^(?:counts?|at|on|policy|policies|length|len|min|max|type|types|kind|name|names|ref|refs|consent|banner|valid|validity|version|per|sec|secs|ms|ttl|expiry|expires|expired|enabled|required|url|uri|endpoint|method|provider|scheme|hint|format|strength|rule|rules|label|path|file|status|changed|updated|created|rotated|present|configured|rate|ratio|pct|percent|host|port|id|ids|size|limit|interval|timeout|duration|age|header|field|fields|prefix|suffix|pattern|regex|flag|flags|count_total)$/;
 const TOKEN_COUNT = /^(?:max|min|prompt|completion|total|input|output|cached|reasoning|num|used|remaining|context|generated)$/;
 const META_FIRST = /^(?:has|is|use|uses|enable|enabled|require|requires|allow|show|num|no)$/;
 export function sensitiveName(name) {
   const seg = normalize(name).replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
     .toLowerCase().split(/[^a-z0-9가-힣@]+/).filter(Boolean);
-  if (seg.length > 1 && (META_LAST.test(seg[seg.length - 1].replace(/\d+$/, "")) || META_FIRST.test(seg[0]))) return false;
+  if (!seg.length) return false;
+  const last = seg[seg.length - 1].replace(/\d+$/, "");
+  // session_id, access_key_id are secrets even though id is a descriptor
+  if (seg.length > 1 && (META_LAST.test(last) || META_FIRST.test(seg[0])) && !/(?:session|key)_ids?$/.test(seg.join("_"))) return false;
   // "tokens" as an LLM count (max_tokens, prompt_tokens, tokens_per_sec), not a list of tokens (refresh_tokens stays)
   const body = seg.filter((x, i) => !(x === "tokens" && (TOKEN_COUNT.test(seg[i - 1] ?? "") || seg[i + 1] === "per"))).join("_").replace(BENIGN, " ");
   // also with the inserted separators removed: the camelCase split cuts acronym-style names apart (APIkey → ap_ikey)
-  return LONG_RE.test(body) || LONG_RE.test(body.replace(/_/g, "")) || seg.some((x) => SHORT_SET.has(x.replace(/\d+$/, "")));
+  if (LONG_RE.test(body) || LONG_RE.test(body.replace(/_/g, ""))) return true;
+  if (RUN_PASS.test(last) && !RUN_PASS_OK.test(last)) return true;
+  if (!HEAD_SET.has(last)) return false;
+  const before = seg.slice(0, -1).join("_");
+  if (/^(?:keys?|키)$/.test(last)) return !HEAD_KEY_OK.test(before);
+  if (/^(?:codes?|코드)$/.test(last)) return seg.length > 1 && !HEAD_CODE_OK.test(before); // a bare code: is a status code
+  return true;
 }
+// Is a value an ordinary word rather than a secret? Shared by every text rule and the residual check, so a value the
+// masker keeps never blocks the send. Ordinary: empty; Hangul and punctuation only (바꿨다., 만료됐다); a number with a
+// unit (1234개, 8자, 180cm, 3600초); a boolean/null; or one of the status words that follow a key in logs and prose
+// (auth: login ok, token: expired, password reset sent, token count 512). Anything else counts as a value (fail closed):
+// a number alone (482913, pass: 491), mixed letters and digits, or a word not on the list (hunter2, xyz, admin).
+const PARTICLE_TAIL = "으로|은|는|이|가|을|를|도|로|이다|입니다|이에요|예요|였다|이었다|였음|임|이고|이며|와|과|랑|이랑|에서|요|야|라고|이라고";
+const UNIT = /^\d+(?:[.,]\d+)*(?:%|ms|s|m|h|d|kb|mb|gb|tb|px|cm|mm|km|kg|g|x|개|건|자|자리|글자|회|번|초|분|시간|일|주|개월|달|년|명|차|원|층|호|점|줄|장|권|대|배|살|단계|개씩|건씩|자리수|바이트|비트)$/i;
+const STATUS_WORDS = new Set(("ok okay fine failed fail failure success succeeded successful expired expires expiring expiry reset sent changed " +
+  "change changing updated update rotated rotate rotation revoked revoke required require requires missing invalid valid incorrect wrong " +
+  "mismatch accepted rejected denied granted login logout logged signin signout enabled disabled enable disable none null nil true false " +
+  "yes no on off empty unset hidden masked redacted encrypted hashed protected must should will " +
+  "see please check checked verified verify needed count counts length policy rule rules strength weak strong default " +
+  "same renew renewed refresh refreshed refreshing issued generated created deleted removed stored saved loaded found pending timeout error " +
+  "errors exists expire validation validated manager field value values format type types server service endpoint header headers " +
+  // common English nouns and verbs of technical prose. Never common passwords (admin, dragon, welcome, master, monkey …).
+  "budget limit usage used use size quota cost price plan policy santa santas key keys code codes name names file files path list table " +
+  "column row record records entry entries item items user users account accounts group team role roles access permission permissions " +
+  "request requests response responses api apis call calls job jobs task tasks queue worker workers process thread session sessions " +
+  "cache store storage database db schema index query queries log logs logging metric metrics event events alert alerts report " +
+  "config configuration setting settings option options flag feature features mode version build release deploy deployment branch " +
+  "commit merge review test tests testing debug info warn warning trace step stage pipeline workflow schedule time date day week " +
+  "month year hour minute second rate ratio total sum average min max number numbers id ids string text data input output source " +
+  "target host port address network proxy client customer vendor provider manager owner member guest public private internal external " +
+  "local remote new old current previous next last first temporary temp permanent generation handling management storage rotation " +
+  "expiration lifetime scope scopes claim claims issuer audience signature algorithm hash salt length strength complexity requirement " +
+  "requirements reset recovery backup restore migration upgrade downgrade install setup support help docs documentation guide example " +
+  "sample template format encoding encryption decryption verification validation authentication authorization login logins signup").split(" "));
+// in a sentence (space separator only), function words are not values either: "the key is in the drawer". After : or =
+// they are (token = a b c is masked).
+const FUNCTION_WORDS = new Set("a an the is are was were be been in on at by for to of from with into onto not no and or but if then that this it its".split(" "));
+export function plainValue(tok) {
+  let t = String(tok ?? "").replace(/^[\s"'`([<{]+/, "").replace(/[\s"'`)\]>}.,;:…]+$/, "");
+  const stripped = t.replace(new RegExp(`(?:${PARTICLE_TAIL})$`), "");
+  if (/[A-Za-z0-9]/.test(stripped)) t = stripped; // hunter2로 → hunter2, but 가나다라 stays whole
+  if (t === "") return true;
+  if (/^[가-힣\s.,!?;:…'"()\[\]~-]+$/.test(t)) return true;
+  if (UNIT.test(t) && !/^\d+$/.test(t)) return true;
+  return STATUS_WORDS.has(t.toLowerCase());
+}
+// first token of a key=value value (after the operator, quotes and a line break)
+const OP_RE = /^\\*["']?[ \t]*(?::=|={1,3}>?|=>|:)[ \t]*/;
+const firstValue = (m) => { const rest = String(m).slice(leadName(m).length).replace(OP_RE, "").replace(/^\r?\n[ \t]*/, "").replace(/^\\*["'`]+/, "");
+  return (rest.match(/^[^\s"'`]*/) ?? [""])[0]; };
 // the key part of a key=value match: everything before the operator
 const leadName = (m) => String(m).match(/^[^:=\n"'\\]*/)[0].trimEnd();
 const SENSITIVE_KEY = { test: (k) => sensitiveName(k) }; // object keys
@@ -125,8 +198,11 @@ const NOT_NAME = new RegExp(String.raw`^(?:정말|진짜|이번|이제|이미|�
 const EN_NOT_NAME = /^(?:Who|Strange|Seuss|Oz|No|Pepper|Evil|Bean|Freeze|Octopus|Jekyll|Hyde|Frankenstein)$/;
 const keepName = (m) => !NOT_NAME.test(m);
 const ROLE_NOT_NAME = /^(?:연락처|이메일|전화번|변경됨|미지정|미배정|확인중|부재중|전원이|정보는|정보가|정보를|목록에|이름은|이름이|성명은|주소록)$/;
-const KO_PART = "으로|은|는|이|가|을|를|도|로";
-const KO_TAIL = "이다|입니다|이에요|예요|였다|이었다|였음|임|이고|이며|와|과|랑|이랑|에서|요|야|라고|이라고";
+// prose keywords: the LONG words split into Latin ones (need a Latin word boundary: compass, bypass) and Hangul ones, plus
+// the HEAD words that stand alone in a sentence (pw, pass, pin, otp, key; auth stays out: "auth 서버", "auth: login ok")
+const LONG_EN = [...LONG_WORDS.filter((w) => !/[가-힣]/.test(w)), "pw", "pass", "pin", "otp", "key"].join("|");
+const LONG_KO = LONG_WORDS.filter((w) => /[가-힣]/.test(w)).join("|");
+const KO_SEP = "으로|에서|이랑|은|는|이|가|을|를|도|로|랑|와|과";
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
@@ -152,14 +228,18 @@ export const RULES = [
   // URL parameters that carry credentials: ?key= ?token= &sig= X-Amz-Signature= … (the name stays, the value goes)
   ["url_param", /(?<=[?&;](?:[A-Za-z0-9_.-]*(?:key|token|sig|signature|secret|password|passwd|pwd|auth|credential|session|code)[A-Za-z0-9_.-]*|X-Amz-[A-Za-z-]+|X-Goog-[A-Za-z-]+|AWSAccessKeyId)=)[^&\s#"'<>]+/gi],
   // key=value / "key": "value" / KEY_NAME=value, with prefixed or suffixed key names (DB_PASSWORD, "apiKey", client_secret).
-  ["secret", new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}${VALUE}`, "gi"), (m) => sensitiveName(leadName(m))],
-  // Korean key + particle or space + value, no separator (비번은 hunter2, 인증번호 482913, 토큰은 xyz). The value is the
-  // first token after the key, without a trailing particle, period, comma, quote or bracket (hunter2로 → hunter2;
-  // a trailing ! or ? stays in the value, as it may belong to it). It is NOT a value, and
-  // stays, when it is an ordinary word: only Hangul and punctuation (비번은 바꿨다., 토큰은 만료됐다), or Hangul after
-  // it that is not a particle (토큰 1234개, 비밀번호 8자 이상, 인증번호 6자리). Already masked values are skipped.
-  ["secret", new RegExp(String.raw`(?<=(?:비밀번호|인증번호|인증키|비번|암호|토큰)(?:(?:${KO_PART})[ \t]*|[ \t]+))\S+?(?=(?:${KO_PART}|${KO_TAIL})?[.,…'")\]]*(?:\s|$))`, "g"),
-    (m) => /[^가-힣.,!?;:…'"()\[\]]/.test(m) && !/[가-힣]$/.test(m) && !m.startsWith("[REDACTED")],
+  ["secret", new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}${VALUE}`, "gi"), (m) => sensitiveName(leadName(m)) && !plainValue(firstValue(m))],
+  // Prose: a secret keyword from the same set, then a particle or a separator, then the value (비번은 hunter2, DB password는
+  // hunter2, password is hunter2, API 키: x, 토큰 값은 x, OTP 482913, 비번(hunter2)). The value is the first token; it is
+  // masked unless plainValue() says it is an ordinary word. A trailing particle, period, comma, quote or bracket stays
+  // outside the mask (hunter2로 → [REDACTED:secret]로); ! and ? stay inside, as they may belong to the secret.
+  // "키" alone needs a word boundary on both sides (키보드, 키워드, 키우다, 단축키 are not keys).
+  ["secret", new RegExp(String.raw`(?<=(?:(?<![A-Za-z0-9_.\-])(?:${LONG_EN})(?![A-Za-z0-9_\-])|(?:${LONG_KO})|(?<![가-힣A-Za-z0-9])키)(?:[ \t]*값)?(?:(?<=[가-힣])(?=[A-Za-z0-9])|[ \t]*(?:[:=：]|(?:${KO_SEP})(?![가-힣]))[ \t]*|[ \t]+(?:is|was|=)[ \t]+|[ \t]*\(|[ \t]+)["'\x60<\[(]?)(?![=:：]|\[?REDACTED:)[^\s()\[\]<>"'\x60]+?(?=(?:${PARTICLE_TAIL})?[.,…'"\x60)\]>]*(?:\s|$))`, "gi"),
+    (m) => !plainValue(m) && !FUNCTION_WORDS.has(m.toLowerCase())],
+  // an account with a slash pair after a separator: 계정: admin / hunter2, login is admin / hunter2 — the part after
+  // the slash (a bare space is not enough: "login HTTP/1.1")
+  ["secret", new RegExp(String.raw`(?<=(?<![A-Za-z0-9가-힣])(?:계정|아이디|로그인|접속\s?정보|account|login|user(?:name)?|id)(?:[ \t]*(?:[:=：]|(?:${KO_SEP})(?![가-힣]))[ \t]*|[ \t]+(?:is|was)[ \t]+)[^\s/]+[ \t]*\/[ \t]*)[^\s/]+`, "gi"),
+    (m) => !plainValue(m)],
   // inline images (data:image/…;base64, PNG/JPEG/GIF/WebP bodies): not secrets, masked so they do not stop the review
   // IPv6 before IPv4 so an IPv4-mapped tail (::ffff:8.8.8.8) is judged as one address
   ["ip", /(?<![0-9A-Za-z:.])(?=[0-9A-Fa-f:.]*:[0-9A-Fa-f.]*:)[0-9A-Fa-f:]{2,39}(?::\d{1,3}(?:\.\d{1,3}){3})?(?:%[0-9A-Za-z._-]+)?(?![0-9A-Za-z:]|\.\d)/g, keepV6],
@@ -215,7 +295,9 @@ const RESIDUAL = [
 // looser than the masker: after a sensitive key and separator, any quote run, then any non-space that is not exactly a
 // mask (names checked with sensitiveName)
 const RESIDUAL_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "gi");
-const keyResidual = (s) => { for (const m of String(s).matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0]))) return true; return false; };
+const keyResidual = (s) => { const t = String(s);
+  for (const m of t.matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0])) && !plainValue(firstValue(t.slice(m.index, m.index + m[0].length + 400)))) return true;
+  return false; };
 // … and, independent of every rule above, anything that still looks random. Scored locally: every 20-character window
 // of a base64/hex/base64url run of 24+ (so a random token behind a long word path or prefix is not diluted). A window
 // is "random" when letter/digit and lower→upper changes are frequent (random base64 ≈ 0.48 per char, hex ≈ 0.47;

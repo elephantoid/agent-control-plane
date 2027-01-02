@@ -523,7 +523,7 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ["비번은hunter2", "비번은[REDACTED:secret]"], ["비번은 hunter2로 바꿨다", "비번은 [REDACTED:secret]로 바꿨다"],
     ["비번은 hunter2.", "비번은 [REDACTED:secret]."], ["새 비밀번호는 abc123입니다.", "새 비밀번호는 [REDACTED:secret]입니다."],
     ["DB비번은 qwer1234!", "DB비번은 [REDACTED:secret]"], ["인증번호는 482913이고 5분 뒤 만료", "인증번호는 [REDACTED:secret]이고 5분 뒤 만료"],
-    ["토큰은 \"xyz\"", "토큰은 [REDACTED:secret]\""], ["관리자 암호는 가나다123", "관리자 암호는 [REDACTED:secret]"],
+    ["토큰은 \"xyz\"", "토큰은 \"[REDACTED:secret]\""], ["관리자 암호는 가나다123", "관리자 암호는 [REDACTED:secret]"],
     ["서버 접속 정보: 계정 admin, 비번은 hunter2, 포트 22", "서버 접속 정보: 계정 admin, 비번은 [REDACTED:secret], 포트 22"],
   ];
   for (const [s, want] of KO_POS) { const x = redactText(s); ok(`ko key: ${s} masked`, x.text === want && (x.counts.secret ?? 0) >= 1, JSON.stringify(x)); }
@@ -541,6 +541,89 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   for (const k of ["APIkey", "SECRETkey", "PASSword", "TOKENs", "SSHkey", "DBPassword", "AWSSecretKey"]) {
     const deep = redactDeep({ [k]: V }).value[k] !== V, text = !redactText(`${k}: ${V}`).text.includes(V), json = !redactText(`{"${k}": "${V}"}`).text.includes(V);
     ok(`acronym key: ${k} masked (object, text, JSON) and flagged raw`, deep && text && json && residualSecrets({ [k]: V }).length > 0, JSON.stringify({ deep, text, json }));
+  }
+}
+
+// Sentinel re-check 5 (188e7bf), probe-ko and probe-k2 ported whole: sentences with a low-entropy secret after a keyword,
+// benign sentences, and 85 fresh key spellings. One keyword set and one value test serve all of them (no per-example rules).
+{
+  const KO_LEAK = [ // [label, text, secret]
+ ["비번: 콜론", "DB 비번: hunter2", "hunter2"], ["비번은", "비번은 hunter2", "hunter2"], ["비번 …야", "비번 hunter2야", "hunter2"],
+ ["비번은 …로 바꿨다", "비번은 hunter2로 바꿨다", "hunter2"], ["비번은 …입니다.", "비번은 hunter2입니다.", "hunter2"], ["비번이 …임", "비번이 hunter2임", "hunter2"],
+ ["인증번호 숫자", "인증번호 482913", "482913"], ["인증번호는 숫자입니다", "인증번호는 482913입니다", "482913"], ["인증번호: 482913", "인증번호: 482913", "482913"],
+ ["비밀 번호는(띄어씀)", "비밀 번호는 abc123", "abc123"], ["비밀번호는", "비밀번호는 abc123", "abc123"], ["비밀번호를 …로", "비밀번호를 abc123으로 설정", "abc123"],
+ ["패스워드=", "패스워드=abc123", "abc123"], ["패스워드는", "패스워드는 abc123", "abc123"], ["패스워드 공백", "패스워드 abc123", "abc123"],
+ ["pw는", "pw는 abc123", "abc123"], ["pw:", "pw: abc123", "abc123"], ["PW 공백", "PW abc123", "abc123"], ["pass는", "pass는 abc123", "abc123"],
+ ["DB password는", "DB password는 hunter2", "hunter2"], ["password is", "password is hunter2", "hunter2"], ["password 공백", "password hunter2", "hunter2"],
+ ["api 키:", "api 키: abc123xyz", "abc123xyz"], ["API 키는", "API 키는 abc123xyz", "abc123xyz"], ["api키=", "api키=abc123xyz", "abc123xyz"], ["키는", "키는 abc123xyz", "abc123xyz"],
+ ["암호는", "암호는 qwer1234!", "qwer1234!"], ["암호: ", "암호: qwer1234!", "qwer1234!"], ["DB 접속 암호는 …입니다", "DB 접속 암호는 Tr0ub4dor&3 입니다", "Tr0ub4dor&3"],
+ ["토큰은", "토큰은 abc123xyz", "abc123xyz"], ["토큰 값", "토큰 값은 abc123xyz", "abc123xyz"], ["인증키", "인증키 abc123xyz", "abc123xyz"],
+ ["따옴표", "비번은 \"hunter2\"", "hunter2"], ["작은따옴표", "비번은 'hunter2'", "hunter2"], ["괄호", "비번(hunter2)", "hunter2"], ["괄호2", "비번 (hunter2) 입니다", "hunter2"],
+ ["꺾쇠", "비번은 <hunter2>", "hunter2"], ["백틱", "비번은 `hunter2`", "hunter2"], ["대괄호", "비번 [hunter2]", "hunter2"],
+ ["조사 에서", "비번에서 hunter2", "hunter2"], ["어미 라고", "비번은 hunter2라고 했다", "hunter2"], ["이랑", "비번이랑 hunter2", "hunter2"],
+ ["비번 바로뒤", "비번hunter2", "hunter2"], ["새 비번", "새 비번은 P@ssw0rd 로 변경", "P@ssw0rd"], ["비번 변경", "비번을 P@ssw0rd로 변경했어요", "P@ssw0rd"],
+ ["순서 반대", "hunter2가 비번이야", "hunter2"], ["ID/PW", "ID/PW: admin/hunter2", "hunter2"], ["아이디 비번", "아이디 admin 비번 hunter2", "hunter2"],
+ ["계정 정보", "계정: admin / hunter2", "hunter2"], ["OTP", "OTP 482913", "482913"], ["otp는", "otp는 482913", "482913"], ["PIN 번호", "PIN 번호 4829", "4829"], ["핀번호", "핀번호 4829", "4829"],
+ ["인증 코드", "인증 코드 482913", "482913"], ["인증코드", "인증코드: 482913", "482913"], ["보안코드", "보안코드 482913", "482913"], ["시크릿", "시크릿 키는 abc123xyz", "abc123xyz"],
+ ["한글 비번", "비번은 가나다라", "가나다라"], ["숫자+한글 비번", "비번은 1234가나", "1234가나"], ["줄바꿈", "비번:\nhunter2", "hunter2"], ["전각 콜론", "비번：hunter2", "hunter2"],
+];
+  const KO_BENIGN = ["auth: login ok", "token count 512", "비번 변경 요청 3건", "암호화 방식 AES", "토큰 1234개 사용", "비밀번호 8자 이상", "인증번호 6자리 발송", "비번은 바꿨다.", "토큰은 만료됐다",
+ "비밀번호 재설정 메일 발송 완료", "암호 알고리즘은 AES-256", "토큰 사용량 512", "토큰 512", "인증번호 발송 실패 3건", "pass: 491 fail: 2", "session 3 closed", "pin 고정 해제",
+ "PIN 입력 오류 2회", "토큰화 과정", "암호화된 파일 12개", "비번 규칙: 8자 이상", "비밀번호 정책 변경", "password reset sent", "토큰 만료 시간 3600초", "auth 서버 재시작",
+ "signature 검증 실패", "salt 길이 16", "csrf 검사 통과", "bearer 인증 사용", "jwt 만료", "세션 만료", "sid 없음", "dsn 설정 확인", "인증키 발급 요청 2건", "인증번호 482913 발송(테스트)"];
+  // documented limits (docs: 한계): the value before the keyword, a Hangul-only password
+  const KO_LIMIT = new Set(["순서 반대", "한글 비번"]);
+  // ambiguous, masked on purpose (fail closed): a bare number after 토큰/pass, a real code after 인증번호
+  const KO_FAIL_CLOSED = new Set(["토큰 512", "pass: 491 fail: 2", "인증번호 482913 발송(테스트)"]);
+  ok("probe-ko: 61 sentences, 35 benign", KO_LEAK.length === 61 && KO_BENIGN.length === 35);
+  for (const [lab, t, sec] of KO_LEAK) {
+    const x = redactText(t).text, blocked = residualSecrets(x).length > 0;
+    if (KO_LIMIT.has(lab)) ok(`probe-ko limit still documented: ${lab}`, x.includes(sec) && !blocked);
+    else ok(`probe-ko: ${lab} masked or blocked`, blocked || !x.includes(sec), x);
+  }
+  for (const t of KO_BENIGN) {
+    const x = redactText(t).text, blocked = residualSecrets(x).length > 0;
+    if (KO_FAIL_CLOSED.has(t)) ok(`probe-ko fail-closed: ${t} masked, not blocked`, x !== t && !blocked, x);
+    else ok(`probe-ko benign kept: ${t}`, x === t && !blocked, x);
+  }
+  const V = "hunter2hunter2";
+  const K2_KEYS = ["userPassword","db.password","DB-PASS","mysql_pwd","PGPASSWORD","api_secret","apiSecret","client-secret","consumer_key","consumerSecret","private_token","oauth_token",
+ "aws_access_key_id","secret_access_key","SecretAccessKey","x-api-token","X-Auth","pass1","passwd2","password_hash","password_confirm","passwordConfirmation","new_password","oldPassword",
+ "pin_code","pinCode","otp_code","otpSecret","mfa_secret","totp","totp_secret","recovery_code","backup_codes","license_key","licenseKey","serial_key","encryption_key","enc_key","master_key",
+ "signing_key","webhook_secret","bot_token","botToken","refresh","key","apikey_v2","비밀키","개인키","보안키","접속암호","db비번","로그인 비밀번호","결제 비밀번호","인증 코드","OTP번호","secret-token",
+ "password_set","password_mode","password_value","token_value","auth_key","authKey","auth_code","authCode","sessionKey","session_token","cookie_secret","login_pw","userPw","admin_pass","rootpass",
+ "passcode","pass_phrase","keyphrase","mnemonic","seed_phrase","private","privateKeyPem","client_key","app_key","appSecret","access_code","verification_code","sms_code","2fa_code"];
+  ok("probe-k2: 85 keys", K2_KEYS.length === 85);
+  for (const k of K2_KEYS) {
+    const deep = redactDeep({ [k]: V }).value[k] !== V, text = !redactText(`${k}: ${V}`).text.includes(V), json = !redactText(`{"${k}": "${V}"}`).text.includes(V);
+    ok(`probe-k2: ${k} masked (object, text, JSON) and flagged raw`, deep && text && json && residualSecrets({ [k]: V }).length > 0, JSON.stringify({ deep, text, json }));
+  }
+  const K2_BENIGN = ["auth_url","token_endpoint","password_policy","secret_name","author_id","pinned","passport_no","compass_heading","bypass_cache","sidebar_width","sessions_total","signatureValid",
+ "tokenizer_path","max_tokens","refresh_tokens","session_count","is_authenticated","has_pin","keyboard_layout","monkey_patch","salted","dsn_host","credits","auth_method","pass_rate","pass_count","passed","pin_count","sig_figs","otp_enabled"];
+  for (const k of K2_BENIGN) {
+    const masked = redactDeep({ [k]: "42" }).value[k] !== "42";
+    if (k === "refresh_tokens") ok("probe-k2: refresh_tokens is a list of tokens, masked", masked);
+    else ok(`probe-k2 benign kept: ${k}`, !masked && redactText(`${k}: 42`).text === `${k}: 42`);
+  }
+}
+// Fresh variants written for this round, in neither probe (overfit check): sentences, key=value text and object keys.
+{
+  const SENT_POS = [["관리자 패스워드는 Zx9!q", "Zx9!q"], ["SSH 키: abcd1234ef", "abcd1234ef"], ["secret key is s3cr3tv4l", "s3cr3tv4l"],
+    ["The password was letmein99", "letmein99"], ["wifi 비번 = qwerty123", "qwerty123"], ["OTP 코드는 739201", "739201"], ["pin은 0420", "0420"],
+    ["복구 코드: 8f3k-2m9q", "8f3k-2m9q"], ["Recovery code 4821-9932", "4821-9932"], ["API key = AKx9q2", "AKx9q2"], ["토큰값은 tk_9a8b", "tk_9a8b"],
+    ["인증 키는 K2x9", "K2x9"], ["master password: hunter2", "hunter2"], ["보안 코드 739", "739"], ["비밀키는 abc123", "abc123"],
+    ["계정은 root / toor99", "toor99"], ["새 암호로 Summer2027!을 씀", "Summer2027!"], ["passcode 7731 입력", "7731"], ["시크릿은 sk9x", "sk9x"],
+    ["개인 키는 'pk_77a'", "pk_77a"], ["PIN: 1357", "1357"]];
+  for (const [t, sec] of SENT_POS) { const x = redactText(t).text; ok(`fresh: ${t} masked`, !x.includes(sec) || residualSecrets(x).length > 0, x); }
+  const SENT_NEG = ["password manager 사용 권장", "token budget 초과", "키워드 추천", "핀셋 준비", "secret 관리 정책", "passport 번호 확인", "compass heading 270",
+    "인증 완료", "비밀 유지 서약", "토큰 발급 API", "the key is in the drawer", "pin 번호 변경 안내", "키가 크다", "암호 해독 수업", "비밀번호 찾기 링크"];
+  for (const t of SENT_NEG) { const x = redactText(t).text; ok(`fresh kept: ${t}`, x === t && residualSecrets(x).length === 0, x); }
+  const V = "hunter2hunter2";
+  for (const k of ["wifiPassword", "stripe_secret_key", "admin_pw", "payment_pin", "invite_code", "OTP_CODE", "db_pass", "user.passcode", "resetToken"]) {
+    ok(`fresh key: ${k} masked`, redactDeep({ [k]: V }).value[k] !== V && !redactText(`${k}=${V}`).text.includes(V) && residualSecrets({ [k]: V }).length > 0);
+  }
+  for (const k of ["status_code", "primary_key", "pass_count", "error_code", "sort_key", "country_code", "auth_url", "pinned_at"]) {
+    ok(`fresh key kept: ${k}`, redactDeep({ [k]: "ABC" }).value[k] === "ABC" && redactText(`${k}: ABC`).text === `${k}: ABC`);
   }
 }
 
