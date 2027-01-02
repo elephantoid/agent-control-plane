@@ -1027,10 +1027,30 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ["truncated result", '{"columns":["user","password"],"rows":[["alice","hunter2zq"]'],
     ["columns:/rows: lines", 'columns: ["user","password"]\nrows: ["alice","hunter2zq"]'],
     ["timestamp-prefixed NDJSON", '2027-01-02T00:00:00Z {"columns":["user","password"]}\n2027-01-02T00:00:01Z ["alice","hunter2zq"]'],
+    // Sentinel acp22b N1: a label object under a sensitive key name ("key") masked whole before the label rule
+    ["key object, tags", { data: { node: { key: { name: "DB_PASSWORD", tags: ["prod"] }, value: { text: "hunter2zq" } } } }],
+    ["key object, plain", { key: { name: "DB_PASSWORD" }, value: { text: "hunter2zq" } }],
+    ["key object, edges", { data: { edges: [{ node: { key: { name: "DB_PASSWORD" }, value: { text: "hunter2zq" } } }] } }],
+    // N2: Notion DB properties, the label in the title property's plain_text (no Notion parser: a string inside a row)
+    ["Notion DB properties", { results: [{ properties: { Key: { type: "title", title: [{ plain_text: "github_token" }] }, Val: { type: "rich_text", rich_text: [{ plain_text: "hunter2zq" }] } } }] }],
+    ["Notion realistic, 3-word title", { results: [{ object: "page", properties: { Service: { id: "title", type: "title", title: [{ type: "text", text: { content: "Prod DB password" }, plain_text: "Prod DB password" }] }, Value: { id: "x1", type: "rich_text", rich_text: [{ type: "text", text: { content: "hunter2zq" }, plain_text: "hunter2zq" }] } } }] }],
+    ["label in a row field", [{ kind: "api_token", data: { v: "hunter2zq" } }]],
+    // review of d009980: any indentation after an opener (8 spaces, CRLF, tabs), a result cut off mid-row
+    ["indent 8 in text", "응답:\n" + JSON.stringify({ meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq"]] }, null, 8)],
+    ["CRLF indented", JSON.stringify({ meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq"]] }, null, 2).replace(/\n/g, "\r\n")],
+    ["cut inside the secret's row", '{"meta":{"columns":["user","password"]},"data":[["alice","hunter2zq'],
     ["indented JSON in text", "응답:\n{\n \"meta\": {\"columns\": [\"password\"]},\n \"data\": [[\"hunter2zq\"]]\n}\n끝"],
   ]) for (const [mode, x] of modes(v)) { const r = send(x); ok(`label rule review: ${name}/${mode} masked, not blocked`, r.ok && !JSON.stringify(r.input).includes("hunter2zq"), JSON.stringify(r.reason ?? r.input?.inputs[0].result).slice(0, 200)); }
+  { const full = JSON.stringify({ meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq"]] }), a = full.indexOf("hunter2zq"), bad = [];
+    for (let cut = a + 4; cut <= full.length; cut++) { const x = full.slice(0, cut), part = x.slice(a, Math.min(cut, a + 9)), r = send(x);
+      if (r.ok && JSON.stringify(r.input).includes(part)) bad.push(cut); }
+    ok("truncated JSON: no cut from 4 characters into the secret to the end leaks it", bad.length === 0, bad.join(",")); }
   { const r = send("[".repeat(6000)); ok("JSON scan over its work budget → 입력 과대, nothing sent (not a silent stop)", r.ok === false && r.reason === "입력 과대" && r.input === null, JSON.stringify(r.reason)); }
-  ok("pair: a name field that is a mask names nothing", residualSecrets({ Key: "[REDACTED:secret]", Value: "prod" }).length === 0);
+  // safety net (Atlas, Sentinel acp22b N1): a masked name field may have named a secret: its value is masked (masker)
+  // and an unmasked one blocks (residual check)
+  ok("pair: a masked name field flags its value in the residual check", residualSecrets({ Key: "[REDACTED:secret]", Value: "prod" }).length > 0);
+  const km = redactDeep({ key: { name: "DB_PASSWORD" }, value: { text: "hunter2" } }).value;
+  ok("pair: key object masked whole → its value masked too, not blocked", JSON.stringify(km) === '{"key":"[REDACTED:secret]","value":"[REDACTED:secret]"}' && residualSecrets(km).length === 0, JSON.stringify(km));
 }
 
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

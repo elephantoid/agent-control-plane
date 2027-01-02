@@ -412,7 +412,10 @@ function maskPairs(text, counts) {
   return out + text.slice(last);
 }
 const pairResidual = (t) => pairValues(t, true).some((x) => !x[2]);
-// a name field that is itself a mask ("Key":"[REDACTED:secret]" after the text rules) names nothing: "secret" is the mask's kind
+// a name field that is itself a mask is not read as a name ("secret" is the mask's kind); pairMasked() treats it as
+// possibly naming a secret instead (fail closed), in the masker and in the residual check
+const wholeMask = (y) => typeof y === "string" && /^\[REDACTED(?::[a-z_]+)?\]$/.test(y.trim()); // any kind: [REDACTED:cookie] too
+const pairMasked = (o) => PAIR_NAME.some((n) => wholeMask(o[n]));
 const pairSecret = (o) => PAIR_NAME.some((n) => typeof o[n] === "string" && !/^\[REDACTED(?::[a-z_]+)?\]$/.test(o[n].trim()) && sensitiveName(o[n]));
 // Tables: a value tied to a secret-named key by POSITION, not by an operator — a markdown table, CSV/TSV, aligned CLI
 // columns, a two-cell array or a flat object (| DB_PASSWORD | hunter2 |, user,password\nadmin,hunter2,
@@ -621,10 +624,16 @@ function tablePlan(x, cols = null, hdrs = null) {
 // The masker and the residual check both call labelHot(), and masking only replaces primitives with MASK (no array
 // or label is added or removed), so the check sees the containers the masker saw. Cost: over-masking (every field of
 // a result that names a secret anywhere and lists rows elsewhere).
-// a label is an array element (a column list, a row) or the value of a name-like property ({name:"password"},
-// {"k":"DB_PASSWORD"}, columnName, field_name); "token_type":"Bearer" is a value, not a label
+// a label is an array element (a column list, a row), the value of a name-like property ({name:"password"},
+// {"k":"DB_PASSWORD"}, columnName, field_name), or any string property inside a list (a row's own nested field:
+// Notion properties.Name.title[].plain_text, [{kind:"api_token", data:{v}}]); a top-level "token_type":"Bearer" is a
+// value, not a label
 const LABEL_WORD = /(?:^|[_\-.\s])(?:name|key|field|column|col|header|label|title|k)$/i, LABEL_CAMEL = /[a-z0-9](?:Name|Key|Field|Column|Header|Label|Title)$/;
 const LABEL_KEY = { test: (k) => LABEL_WORD.test(k) || LABEL_CAMEL.test(k) };
+// a label may be a short phrase whose last word is a key (Notion title "Prod DB password", "Database root password"):
+// wider than a table key cell (two words), since a wrong label only over-masks
+const labelPrim = (y) => keyPrim(y) || (typeof y === "string" && y.length <= 60 && KEY_CELL.test(y.trim())
+  && y.trim().split(/\s+/).length <= 4 && keyCell(y.trim().split(/\s+/).pop()));
 function labelHot(v) { // the containers whose primitives must all be cellOk
   const hot = new Set(), arrays = new Map();
   const count = (x) => { if (!x || typeof x !== "object") return 0; let n = Array.isArray(x) && x.length ? 1 : 0; // [] holds no rows
@@ -634,8 +643,9 @@ function labelHot(v) { // the containers whose primitives must all be cellOk
   const walk = (x) => {
     if (!x || typeof x !== "object") return;
     chain.push(x);
+    const inList = chain.some(Array.isArray); // inside a row: Notion title[].plain_text, [{kind:"api_token", data:{…}}]
     for (const [k, y] of Object.entries(x)) {
-      if (!(keyPrim(y) && (Array.isArray(x) || LABEL_KEY.test(k)))) { walk(y); continue; }
+      if (!(labelPrim(y) && (Array.isArray(x) || LABEL_KEY.test(k) || inList))) { walk(y); continue; }
       // the outermost ancestor with rows the label is not inside: an array inside the label's own descriptor
       // ({name:"password", policyTags:{names:[…]}}) must not stop the climb short of the real rows
       let inside = 0, c = null, row = null; // inside: arrays on the path from this ancestor down to the label
@@ -702,20 +712,34 @@ const JSON_START = /^\s*(?:["{}\[\]\-0-9]|true\b|false\b|null\b)/;
 function jsonSpans(s) {
   const spans = []; let work = 0; const budget = JSON_WORK * s.length + 4096;
   for (let i = 0; i < s.length; i++) {
-    if ((s[i] !== "{" && s[i] !== "[") || !JSON_START.test(s.slice(i + 1, i + 8)) || (s[i] === "{" && !/^\s*["}]/.test(s.slice(i + 1, i + 8)))) continue;
-    let d = 0, str = false, end = -1, k = i;
+    if (s[i] !== "{" && s[i] !== "[") continue;
+    let n = i + 1; while (n < s.length && " \t\r\n".includes(s[n])) n++; // any indentation, CRLF included
+    work += n - i;
+    if (!JSON_START.test(s.slice(n, n + 6)) || (s[i] === "{" && !/^["}]/.test(s[n] ?? ""))) continue;
+    let str = false, end = -1, k = i, cut = false; const open = [];
     for (; k < s.length; k++) {
       const c = s[k];
-      if (str) { if (c === "\\") k++; else if (c === '"') str = false; else if (c === "\n") break; continue; }
-      if (c === '"') str = true; else if (c === "{" || c === "[") d++; else if (c === "}" || c === "]") { if (--d === 0) { end = k + 1; break; } }
+      if (str) { if (c === "\\") k++; else if (c === '"') str = false; else if (c === "\n") { cut = true; break; } continue; }
+      if (c === '"') str = true; else if (c === "{" || c === "[") open.push(c); else if (c === "}" || c === "]") { open.pop(); if (!open.length) { end = k + 1; break; } }
     }
     work += k - i + 1;
     if (work > budget) throw Object.assign(new RangeError("JSON scan over budget"), { code: "INPUT_DEPTH" });
-    const v = end > 0 ? jsonOf(s.slice(i, end)) : undefined;
+    let v = end > 0 ? jsonOf(s.slice(i, end)) : undefined;
+    if (v === undefined && end < 0 && !cut && k >= s.length) { v = repairTail(s.slice(i), str, open); if (v !== undefined) end = s.length; }
     if (v === undefined) continue;
     spans.push([i, end, v]); i = end - 1;
   }
   return spans;
+}
+// a result cut off mid-value ({"columns":[…],"rows":[["alice","hunt): close the open string and brackets (dropping a
+// dangling comma, colon or partial key) and parse that, so the cut row is masked with the rest
+function repairTail(t, inStr, open) {
+  const close = open.slice().reverse().map((c) => (c === "{" ? "}" : "]")).join("");
+  const body = inStr ? t + '"' : t;
+  for (const x of [body, body.replace(/[\s,]+$/, ""), body.replace(/[\s,]+$/, "") + ":null", body.replace(/,?\s*"[^"]*"\s*:?\s*$/, "")]) {
+    const v = jsonOf(x + close); if (v !== undefined) return v;
+  }
+  return undefined;
 }
 function jsonRegions(s) {
   const spans = jsonSpans(s);
@@ -960,7 +984,17 @@ export function redactDeep(v, roots = [[]]) {
       g.spans.forEach(([a, e], i) => edits.push([a, e, JSON.stringify(vals[i], null, indentOfJson(x.slice(a, e)) || undefined)]));
     }
     for (const [a, e, t] of edits.sort((p, q) => q[0] - p[0])) x = x.slice(0, a) + t + x.slice(e); // last first: offsets stay valid
-    const r = redactText(x); add(r.counts); return r.text;
+    const r = redactText(x); add(r.counts); x = r.text;
+    // the text rules can mask a name field inside JSON text ("Key":"Environment"); run the structural rules once more
+    // on the result, so the pair safety net masks its value instead of the residual check blocking it
+    const again = [];
+    for (const g of jsonRegions(x)) {
+      const q = redactDeep(g.value); if (!q.total) continue;
+      add(q.counts); const vals = g.spans.length === 1 ? [q.value] : q.value;
+      g.spans.forEach(([a, e], i) => again.push([a, e, JSON.stringify(vals[i], null, indentOfJson(x.slice(a, e)) || undefined)]));
+    }
+    for (const [a, e, t] of again.sort((p, q) => q[0] - p[0])) x = x.slice(0, a) + t + x.slice(e);
+    return x;
   };
   const walk = (x, cols = null, hdrs = null) => {
     if (typeof x === "string") return text(x);
@@ -972,12 +1006,16 @@ export function redactDeep(v, roots = [[]]) {
       const kd = kids.get(k); return walk(y, kd?.cols ?? null, kd?.hdrs ?? null);
     };
     if (Array.isArray(x)) return x.map((y, i) => child(i, y));
-    const pair = pairSecret(x); return Object.fromEntries(Object.entries(x).map(([k, y]) => {
+    const pair = pairSecret(x), o = Object.fromEntries(Object.entries(x).map(([k, y]) => {
       // anything stored under a sensitive key name (string, number, array, object) is masked whole, and so is the value
       // of a name/value pair whose name is sensitive
       if ((SENSITIVE_KEY.test(k) || (pair && PAIR_VALUE.includes(k))) && !isEmpty(y)) return [k, hit()];
       return [k, child(k, y)];
     }));
+    // safety net (fail closed): a name field that ended up masked ({key:{name:"DB_PASSWORD"}} masked whole under the
+    // sensitive key name "key", or a name the text rules masked) may have named a secret, so its value fields go too
+    if (pairMasked(o)) for (const k of PAIR_VALUE) if (k in o && !isEmpty(o[k]) && !wholeMask(o[k])) o[k] = hit();
+    return o;
   };
   // the label rule first on the original (the walk can mask a header whole — {keys:[…]} is a sensitive key name — and
   // the rows would lose their label), then again on the masked value, which is what the residual check sees
@@ -994,7 +1032,7 @@ export function redactDeep(v, roots = [[]]) {
 }
 // Runs on every decoded string and object key (not on JSON.stringify output, whose escapes like \n shift word
 // boundaries), plus any unmasked value under a sensitive key name.
-const wholeMask = (y) => typeof y === "string" && /^\[REDACTED(?::[a-z_]+)?\]$/.test(y); // any kind: [REDACTED:cookie] too
+
 export function residualSecrets(v, roots = [[]]) {
   const found = new Set();
   const test = (s0) => { const s = normalize(s0);
@@ -1014,7 +1052,7 @@ export function residualSecrets(v, roots = [[]]) {
     for (const [k, y] of Object.entries(x)) {
       test(k);
       if (SENSITIVE_KEY.test(k) && !isEmpty(y) && !wholeMask(y)) found.add("sensitive_key:" + k);
-      if (PAIR_VALUE.includes(k) && pairSecret(x) && !isEmpty(y) && !wholeMask(y)) found.add("sensitive_pair:" + k);
+      if (PAIR_VALUE.includes(k) && (pairSecret(x) || pairMasked(x)) && !isEmpty(y) && !wholeMask(y)) found.add("sensitive_pair:" + k);
       child(k, y);
     }
   };
