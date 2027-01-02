@@ -292,7 +292,8 @@ process.stdout.write(JSON.stringify(process.env.STUB_OUT ? JSON.parse(process.en
   const callsNear = calls().length, tmpNear = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length;
   fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, handoff_source: { inputs: [{ kind: "tool", result: "password: hunter2hunter2" }] } } }));
   const pNear = cli(["prepare", T]);
-  ok("CLI prepare: result masked almost whole → 입력이 거의 가려짐, no folder, no reviewer call, claim consumed", pNear.ok === false && pNear.reason === "입력이 거의 가려짐" && !pNear.dir
+  ok("CLI prepare: result masked almost whole → 입력이 거의 가려짐 with masked_share, no folder, no reviewer call, claim consumed", pNear.ok === false && pNear.reason === "입력이 거의 가려짐" && !pNear.dir
+    && typeof pNear.masked_share === "number" && pNear.masked_share >= MAX_MASKED_SHARE
     && calls().length === callsNear && !JSON.stringify(pNear).includes("hunter2") && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpNear
     && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(pNear));
   let deepResult = "hunter2hunter2"; for (let i = 0; i < 2000; i++) deepResult = [deepResult];

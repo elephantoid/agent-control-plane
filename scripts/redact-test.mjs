@@ -1094,6 +1094,26 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
       ["| Password (prod) | [REDACTED:secret] |", "| [REDACTED:secret] |"], ["value,name\nhunter2,DB_PASSWORD\n6379,REDIS_PORT", "6379"]];
     const kb = keep.filter(([v, k]) => !redactText(v).text.includes(k)).map(([v]) => JSON.stringify(v) + " → " + JSON.stringify(redactText(v).text));
     ok("label text path: no label or no secret-shaped value, nothing masked", kb.length === 0, kb.join(" | ")); }
+  // Sentinel acp22e: a kind-less mask before the key (A), a key in backticks (B), an operator before the key; brace
+  // placeholders as labels and a label cell holding a secret beside its key (regressions against f964c9e)
+  { const S = "Summer2024!", bad = [];
+    const forms = ["[REDACTED] Password (prod): S", "[REDACTED] 비밀번호(운영): S", "note [REDACTED] **Password**: S", "[REDACTED] password: S",
+      "`password`: S", "`DB_PASSWORD` = S", "- `api_key`: S", "INFO: Password (prod): S", "2027-01-02 10:11:12 Password (prod): S",
+      "env=prod Password (prod): S", "(role=admin) Password (prod): S", "[env=prod] 비밀번호(운영): S"];
+    for (const f of forms) { const v = "Deploy notes.\n" + f.split(/(?<![A-Za-z])S(?![A-Za-z])/).join(S), o = redactText(v).text, r = send(v);
+      if (o.includes(S) || residualSecrets(o).length || !residualSecrets(v).length || !passed(r) || r.ok && JSON.stringify(r.input).includes(S)) bad.push(JSON.stringify(v) + " → " + JSON.stringify(o)); }
+    ok(`label text path: ${forms.length} keys behind a mask, in backticks or after an operator masked, flagged raw`, bad.length === 0, bad.slice(0, 4).join(" | "));
+    const keep = [["`note`: see docs", "see docs"], ["[REDACTED] Status: ok", "ok"], ["(see=docs) Note (x): fine value", "fine value"],
+      ["time: 10:11:12 ok", "10:11:12 ok"], ["INFO: retry in 3s", "retry in 3s"]];
+    const kb = keep.filter(([v, k]) => !redactText(v).text.includes(k)).map(([v]) => JSON.stringify(v) + " → " + JSON.stringify(redactText(v).text));
+    ok("label text path: a mask, backticks or an operator before no key masks nothing", kb.length === 0, kb.join(" | "));
+    const rows = (l, k = "label") => ({ rows: [{ [k]: l, value: S }, { [k]: "region", value: "us-east-1" }] });
+    const sb = [];
+    for (const l of ["{{password}}", "${DB_PASSWORD}", "%{api_key}", "{token}"]) { const o = JSON.stringify(redactDeep(rows(l)).value);
+      if (o.includes(S) || l[0] !== "%" && !o.includes(JSON.stringify(l)) || !o.includes("us-east-1")) sb.push(l + " → " + o); }
+    ok("label rule: a template placeholder label ({{x}}, ${x}, %{x}, {x}) masks its value ({{x}}, ${x}, {x} stay; %{x} is masked too, as before)", sb.length === 0, sb.join(" | "));
+    for (const l of [S + " / password", S + " (password)"]) { const o = JSON.stringify(redactDeep({ rows: [{ name: l }, { name: "region us-east-1 deploy" }] }).value);
+      ok(`label rule: a name holding a secret beside its key (${JSON.stringify(l.replace(S, "<s>"))}) is masked`, !o.includes(S) && o.includes("us-east-1"), o); } }
   // a punctuated label is judged by its words, but a path, a sentence's comma or a text rule's bracketed mask is no
   // separator or aside: these rows stay as they are
   for (const [name, v] of [

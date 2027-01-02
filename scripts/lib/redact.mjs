@@ -455,9 +455,12 @@ const GENERIC_KEY = /^(?:keys?|키)$/i, KO_PARTICLE_END = new RegExp(`[가-힣](
 // key makes the cell one: a wrong call only over-masks.
 const LABEL_ASIDE = /[(（]([^()（）]*)[)）]|\[(?!REDACTED)([^\[\]]*)\]/gu, LABEL_SEP = /\s[/|>·•–—-]\s|(?<=[\p{L}\p{N}])[:：](?=[\p{L}\p{N}])/u, LABEL_TRIM = /^(?:(?![()\[\]{}"'`/])[\s\p{P}\p{S}])+|(?:(?![()\[\]{}"'`/])[\s\p{P}\p{S}])+$/gu;
 export const LABEL_MAX = 120;
+// a template placeholder's name: "{{password}}", "${DB_PASSWORD}", "%{api_key}", "{token}"
+const unTemplate = (x) => /^(?:\{\{|[$%#]?\{)\s*([^{}]+?)\s*\}\}?$/u.exec(x)?.[1];
 function labelForms(c) {
   const x = cellText(String(c)), out = [x];
   if (x.length > LABEL_MAX || /REDACTED/.test(x) && !/[(（]/.test(x) || /^[\p{L}\p{N}_.\- ]*$/u.test(x) && !/\s-\s/.test(x)) return out; // nothing to normalize
+  const tw = unTemplate(x); if (tw) out.push(tw);
   const asides = [], y = x.replace(LABEL_ASIDE, (_, a, b) => { asides.push(a ?? b); return " "; });
   for (const z of [y, ...asides]) for (const p of z.split(LABEL_SEP)) { const w = cellText(p.replace(LABEL_TRIM, "")); if (w && w !== x) out.push(w); }
   return out;
@@ -600,9 +603,15 @@ const tableResidual = (t) => tableCells(t).some((x) => !x[2]);
 // credential-shaped token its value. The masker and the residual check both use labelLineSpans.
 // Linear per-line scans (no regex whose optional blanks and lazy key overlap: a 12 KB blank line must stay cheap).
 const LINE_PREFIX = /^[ \t]*(?:[-*+•>][ \t]+|\d{1,3}[.)][ \t]+)?/, ALONE_PREFIX = /^[ \t]*(?:[-*+•>#][ \t]*|\d{1,3}[.)][ \t]+)?/;
-const MASK_COLON = /\[REDACTED:([a-z_]+)\]/g, MASK_HELD = /\[REDACTED\u241F[a-z_]+\]/g;
-const punctKey = (k) => { const x = k.replace(MASK_HELD, " ").trim().replace(/^(\\*["'`])(.*)\1$/, "$2"); // a plain or quoted key: the rules below
-  return /[^\p{L}\p{N}_.\- \t]|\s-\s/u.test(x) && keyLabel(x); };
+const MASK_COLON = /\[REDACTED:([a-z_]+)\]/g, MASK_HELD = /\[REDACTED(?:\u241F[a-z_]+)?\]/g; // a kind-less "[REDACTED]" too
+const punctKey = (k) => {
+  // a plain or quoted key is the rules' business; one behind a mask ("[REDACTED] password: v") or in backticks
+  // ("`password`: v", "`DB_PASSWORD` = v") is judged here, since no rule reads it
+  const k0 = k.trim(), x0 = k0.replace(MASK_HELD, " ").trim(), x = x0.replace(/^(\\*["'`])(.*)\1$/, "$2");
+  if (x0 !== k0) { const tail = k0.split(MASK_HELD).pop().trim(); return keyLabel(x) || tail !== "" && keyLabel(tail); } // "note [REDACTED] **Password**"
+  if (/^\\*`/.test(x0) && x !== x0) return keyLabel(x);
+  const u = /^[^(（\[]*[)）\]](.+)$/u.exec(x); // an aside closed from before an operator: "(role=admin) Password (prod)"
+  return /[^\p{L}\p{N}_.\- \t]|\s-\s/u.test(x) && (keyLabel(x) || !!u && punctKey(u[1])); };
 const isBlank = (c) => c === " " || c === "\t" || c === "\r";
 function trimSpan(t, a, e) { while (a < e && isBlank(t[a])) a++; while (e > a && isBlank(t[e - 1])) e--; return [a, e]; }
 function labelLineSpans(t0) { // [start, end] of every value to mask
@@ -612,12 +621,16 @@ function labelLineSpans(t0) { // [start, end] of every value to mask
   for (let i = 0; i <= t.length; ) { let e = t.indexOf("\n", i); if (e < 0) e = t.length; lines.push([i, e]); i = e + 1; }
   lines.forEach(([ls, le], n) => {
     // "key: value" / "key = value" (":=", "=>", "==" too): the key runs to the line's first ":" or "=", at most 120
-    const p = ls + LINE_PREFIX.exec(t.slice(ls, Math.min(le, ls + 200)))[0].length;
-    let k = p; while (k < le && k - p <= LABEL_MAX && t[k] !== ":" && t[k] !== "=") k++;
-    if (k < le && k > p && k - p <= LABEL_MAX) {
+    // the key is also the text after an earlier operator ("INFO: Password (prod): v", "env=prod Password (prod): v"),
+    // judged for the line's first 4 operators
+    let p = ls + LINE_PREFIX.exec(t.slice(ls, Math.min(le, ls + 200)))[0].length;
+    for (let n = 0; n < 4 && p < le; n++) {
+      let k = p; while (k < le && k - p <= LABEL_MAX && t[k] !== ":" && t[k] !== "=") k++;
+      if (k >= le || k - p > LABEL_MAX) break;
       let q = k + (t.startsWith(":=", k) || t.startsWith("=>", k) ? 2 : 1); while (t[q] === "=" && q - k < 3) q++;
       const [va, ve] = trimSpan(t0, q, le), key = t.slice(p, k);
-      if (va < ve && key.trim() !== "" && !cellOk(t0.slice(va, ve)) && punctKey(key)) out.push([va, ve]);
+      if (va < ve && key.trim() !== "" && !cellOk(t0.slice(va, ve)) && punctKey(key)) { out.push([va, ve]); break; }
+      p = q;
     }
     // a key alone on its line ("Password (prod)", "Password:") and one credential-shaped token on the next; neither
     // holds a cell delimiter (a CSV or table row is the table rules' business)
@@ -726,7 +739,10 @@ function labelHot(v) { // the containers whose primitives must all be cellOk
 // in a hot container only a label under a name-like property stays ({name:"password"}); a key-like string in a list
 // is masked like any other cell, since a column list and a row of values look the same (["user","password"] vs
 // ["alice","hunter2_password"])
-const cellBad = (x, k, y) => prim(y) && !primOk(y) && !(!Array.isArray(x) && LABEL_KEY.test(k) && keyPrim(y));
+// a label is exempt only when it is a key and nothing else: each normalized piece a key or harmless
+// ("Password (prod)", "{{password}}"; not "<secret> / password" or "<secret> (password)")
+const labelWhole = (y) => { const f = labelForms(y).slice(1); return keyCell(y) || f.some(keyCell) && f.every((w) => keyCell(w) || cellOk(w)); };
+const cellBad = (x, k, y) => prim(y) && !primOk(y) && !(!Array.isArray(x) && LABEL_KEY.test(k) && typeof y === "string" && labelWhole(y));
 function maskLabeled(v, hit) {
   const hot = labelHot(v);
   if (!hot.size) return v;

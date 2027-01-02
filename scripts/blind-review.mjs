@@ -128,7 +128,7 @@ if (cmd === "prepare") {
   if (String(task.id ?? "") !== id) out({ ok: false, reason: "실패", detail: "claim is for another task", swept: swept.length });
   const r = prepareReview(task);
   if (!r.ok) out({ ok: false, reason: r.reason, redacted_total: r.redacted_total, redactions: r.redactions, swept: swept.length,
-    ...Object.fromEntries(["input_bytes", "sent_bytes", "limit", "input_depth", "depth_limit"].filter((k) => r[k] != null).map((k) => [k, r[k]])) });
+    ...Object.fromEntries(["input_bytes", "sent_bytes", "limit", "input_depth", "depth_limit", "masked_share"].filter((k) => r[k] != null).map((k) => [k, r[k]])) });
   const dir = mkdtempSync(join(realpathSync(tmpdir()), "acp-blind-"));
   chmodSync(dir, 0o700);
   writeFileSync(join(dir, MARK), id, { mode: 0o600 });
