@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 cargo test --locked
 node scripts/ui-logic-test.mjs
 node scripts/blind-review-test.mjs
+node scripts/redact-test.mjs
 node --experimental-strip-types --no-warnings scripts/sha256-test.mjs
 ./target/debug/agentd serve --port 8788 > logs/agentd-local.log 2>&1 & P=$!; trap 'kill $P' EXIT; sleep 1
 node scripts/contract-test.mjs http://127.0.0.1:8788

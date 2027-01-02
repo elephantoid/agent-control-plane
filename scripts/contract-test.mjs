@@ -149,5 +149,68 @@ if (mode === "hybrid") {
 } else {
   skipT("browser session/CSRF tests", "cookie sessions are cloud-only; local mode is Bearer-only on 127.0.0.1");
 }
+
+// --- cloud-only (agent MCP + handoff live only in the DO): handoff_source for blind review, and duplicate claims.
+// Loopback only: it registers throwaway agent tokens for sentinel/newton and revokes them at the end.
+if (mode === "hybrid" && LOOPBACK) {
+  const { createHash, randomBytes } = await import("node:crypto");
+  const { reviewerInput } = await import("./lib/blind-review.mjs");
+  const reg = async (a) => { const t = "agt_" + randomBytes(32).toString("hex");
+    await call("POST", "/api/v1/agents/token", { tok: O, body: { agent_id: a, token_sha256: createHash("sha256").update(t).digest("hex") } }); return t; };
+  const SN = await reg("sentinel"), NW = await reg("newton");
+  await call("POST", "/api/v1/control", { tok: O, body: { paused: false } });
+  const tool = async (tok, name, args = {}) => { const r = (await call("POST", "/api/v1/mcp", { tok, body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } } })).j?.result;
+    return r?.isError ? { err: r.content[0].text } : { v: JSON.parse(r.content[0].text) }; };
+  const L = (c) => ({ task_id: c.id, lease_token: c.lease_token, attempt_id: c.attempt_id });
+  for (const tk of [SN, NW]) for (let i = 0; i < 30; i++) { // drain leftovers so assertions are deterministic
+    const c = (await tool(tk, "claim_task")).v?.task; if (!c) break;
+    await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: c.id, kind: "cancel" } });
+  }
+  const CAN = "CANARY-PROPOSAL-7f3";
+  const W = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "OWNER-TOPIC-7f3 접속 로그 분석", action: "agent.work", args: { brief: "지난주 접속 로그 분석", risk: "read_only" }, assignee: "sentinel" } })).j.task;
+  const w = (await tool(SN, "claim_task")).v.task;
+  ok("non-handoff claim: handoff_source null", w?.id === W.id && w.handoff_source === null);
+  await tool(SN, "update_task_status", { ...L(w), status: "started" });
+  const h1 = (await tool(SN, "propose_task_handoff", { ...L(w), capability: "data", title: `${CAN} 원인은 캐시 만료, 롤백 추천`, purpose: `${CAN} 결론 검증`, done_when: `${CAN}` })).v;
+  await tool(SN, "submit_result", { ...L(w), status: "succeeded", text: "RAW-W-7f3 원자료: 503 x120 (sentinel 이 읽고 정리)" });
+  const c1 = (await tool(NW, "claim_task")).v?.task;
+  ok("depth-1 handoff: handoff_source names the proposer task and origin title", c1?.id === h1?.task_id && c1.handoff_source?.task_id === W.id
+    && c1.handoff_source.origin_title === "OWNER-TOPIC-7f3 접속 로그 분석", JSON.stringify(c1?.handoff_source));
+  ok("depth-1 handoff: proposer task had no deps → empty source inputs", Array.isArray(c1?.handoff_source?.inputs) && c1.handoff_source.inputs.length === 0);
+  ok("depth-1 handoff: no proposer text in handoff_source", !JSON.stringify(c1?.handoff_source ?? {}).includes(CAN));
+  await tool(NW, "update_task_status", { ...L(c1), status: "started" });
+  const h2 = (await tool(NW, "propose_task_handoff", { ...L(c1), capability: "data", title: `${CAN} 2차 제안`, purpose: `${CAN} 추천` })).v;
+  await tool(NW, "submit_result", { ...L(c1), status: "succeeded", text: `${CAN} 결론: 캐시 만료, 롤백 추천. 요약: ${CAN}` });
+  if (h2?.assignee !== "sentinel") await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: h2?.task_id, kind: "assign", assignee: "sentinel" } });
+  const c2 = (await tool(SN, "claim_task")).v?.task;
+  const hs = c2?.handoff_source;
+  ok("depth-2 handoff: source = the proposer task's own upstream inputs", c2?.id === h2?.task_id && hs?.task_id === c1?.id
+    && hs.inputs.length === 1 && hs.inputs[0].from === "sentinel" && JSON.stringify(hs.inputs).includes("RAW-W-7f3"), JSON.stringify(hs));
+  ok("depth-2 handoff: origin title stays owner-side", hs?.origin_title === "OWNER-TOPIC-7f3 접속 로그 분석");
+  ok("depth-2 handoff CANARY: proposer result/title/brief absent from handoff_source", !JSON.stringify(hs ?? {}).includes(CAN));
+  ok("depth-2 handoff: proposer result still arrives in task.inputs (client drops it)", JSON.stringify(c2?.inputs ?? []).includes(CAN));
+  const ri = reviewerInput(c2);
+  ok("reviewerInput on a real handoff claim: raw source kept, no CANARY", JSON.stringify(ri).includes("RAW-W-7f3") && !JSON.stringify(ri).includes(CAN)
+    && ri.topic === "OWNER-TOPIC-7f3 접속 로그 분석", JSON.stringify(ri));
+  ok("get_task_context carries the same handoff_source", JSON.stringify((await tool(SN, "get_task_context", L(c2))).v?.task?.handoff_source) === JSON.stringify(hs));
+  await tool(SN, "submit_result", { ...L(c2), status: "succeeded", text: "OK" });
+
+  // Two routines with the same agent identity (e.g. cloud + Mac) claiming at once: one task, one holder.
+  const D = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "dup-claim probe", action: "agent.work", args: { brief: "x", risk: "read_only" }, assignee: "newton" } })).j.task;
+  const [ra, rb] = await Promise.all([tool(NW, "claim_task"), tool(NW, "claim_task")]);
+  const got = [ra.v?.task, rb.v?.task].filter((x) => x?.id === D.id);
+  ok("concurrent claim_task: exactly one caller gets the task", got.length === 1, JSON.stringify([ra, rb].map((r) => r.v?.task?.id ?? r.err)));
+  const held = got[0];
+  const forged = await tool(NW, "submit_result", { task_id: D.id, lease_token: "lse_guess", attempt_id: held?.attempt_id, status: "succeeded", text: "x" });
+  ok("the other holder cannot act without the lease (stale_lease) and the task is untouched", forged.err === "stale_lease"
+    && (await call("GET", `/api/v1/tasks?id=${D.id}`, { tok: O })).j.task.state === "leased", JSON.stringify(forged));
+  ok("lease holder submits", (await tool(NW, "submit_result", { ...L(held), status: "succeeded", text: "ok" })).v?.task?.state === "succeeded");
+  const again = await tool(NW, "submit_result", { ...L(held), status: "failed", text: "again" });
+  const fin = (await call("GET", `/api/v1/tasks?id=${D.id}`, { tok: O })).j.task;
+  ok("a later submit from the same lease cannot overwrite the result", !!again.err && fin.state === "succeeded" && JSON.stringify(fin.result).includes("ok"), JSON.stringify(again));
+  for (const a of ["sentinel", "newton"]) await call("POST", "/api/v1/agents/token", { tok: O, body: { agent_id: a, revoke: true } });
+} else {
+  skipT("handoff_source + duplicate claim tests", mode === "hybrid" ? "non-loopback target" : "agent MCP and handoff are cloud-only");
+}
 console.log(`\n# ${pass} passed, ${fail} failed, ${skip} skipped`);
 process.exit(fail ? 1 : 0);

@@ -745,7 +745,10 @@ export class Ledger extends DurableObject<Env> {
   depInputs(taskId: string): string[] {
     return (this.sql.exec("SELECT p.result_json FROM task_deps d JOIN tasks p ON p.id=d.depends_on WHERE d.task_id=? ORDER BY p.rowid", taskId).toArray() as any[])
       .flatMap((x) => { try { return decodeStrings(JSON.parse(x.result_json ?? "null")); } catch { return [String(x.result_json ?? "")]; } })
-      .concat(this.handoffText(taskId));
+      .concat(this.handoffText(taskId))
+      // a handoff also carries the proposer's upstream inputs (handoff_source): gate them like any dependency output
+      .concat((() => { const hs = this.handoffSource(JSON.parse(this.one<any>("SELECT args_json FROM tasks WHERE id=?", taskId)?.args_json ?? "{}"));
+        return hs ? decodeStrings(hs.inputs) : []; })());
   }
   /** A handoff task's title/brief/deliverable were written by an agent: treat them like upstream output. */
   handoffText(taskId: string): string[] {
@@ -754,11 +757,25 @@ export class Ledger extends DurableObject<Env> {
     return a.handoff_from ? decodeStrings([r.title, a.brief ?? "", a.deliverable ?? ""]) : [];
   }
   /** Exactly what agentClaim hands the agent (title, args, inputs), canonically serialised. */
+  depRows(taskId: string) {
+    return this.sql.exec(`SELECT p.step, p.assignee, p.result_json FROM task_deps d JOIN tasks p ON p.id=d.depends_on WHERE d.task_id=? ORDER BY p.rowid`, taskId).toArray()
+      .map((x: any) => ({ step: x.step, from: x.assignee, result: x.result_json ? JSON.parse(x.result_json) : null }));
+  }
+  /** Handoff only: what the proposer itself read (its own task's dependency outputs, never its result) and the origin
+   *  task's title, so a blind second reviewer gets material and an owner-side topic. null for other tasks. */
+  handoffSource(args: any) {
+    if (!args?.handoff_from) return null;
+    const from = String(args.handoff_from), origin = String(args.origin_task ?? from);
+    return { task_id: from, inputs: this.depRows(from), origin_task: origin,
+      origin_title: this.one<any>("SELECT title FROM tasks WHERE id=?", origin)?.title ?? null };
+  }
   approvalPayload(taskId: string) {
     const r = this.one<any>("SELECT title, args_json FROM tasks WHERE id=?", taskId);
-    const inputs = this.sql.exec(`SELECT p.step, p.assignee, p.result_json FROM task_deps d JOIN tasks p ON p.id=d.depends_on WHERE d.task_id=? ORDER BY p.rowid`, taskId).toArray()
-      .map((x: any) => ({ step: x.step, from: x.assignee, result: x.result_json ? JSON.parse(x.result_json) : null }));
-    const payload = { title: r?.title ?? "", args: JSON.parse(r?.args_json ?? "{}"), inputs };
+    const inputs = this.depRows(taskId);
+    const args = JSON.parse(r?.args_json ?? "{}");
+    const hs = this.handoffSource(args);
+    // handoff_source is part of what the agent receives, so an approval binds it too (key absent for other tasks).
+    const payload = hs ? { title: r?.title ?? "", args, inputs, handoff_source: hs } : { title: r?.title ?? "", args, inputs };
     const text = canon(payload);
     return { payload, text, digest: sha256Sync(text), strings: decodeStrings(payload) };
   }
@@ -877,9 +894,9 @@ export class Ledger extends DurableObject<Env> {
       if (ap) this.sql.exec("UPDATE effect_approvals SET used_attempt=? WHERE task_id=?", att, row.id); // single use
       const task = this.get(row.id)!;
       // Results of finished dependencies are handed over so the agent does not need the owner to relay them.
-      const inputs = this.approvalPayload(row.id).payload.inputs; // same serialisation the owner approved
+      const pl = this.approvalPayload(row.id).payload, inputs = pl.inputs; // same serialisation the owner approved
       const origin = briefOrigin(JSON.parse(this.one<any>("SELECT args_json FROM tasks WHERE id=?", row.id)?.args_json ?? "{}"));
-      return { ...task, lease_token: lease, inputs, brief_origin: origin,
+      return { ...task, lease_token: lease, inputs, brief_origin: origin, handoff_source: pl.handoff_source ?? null,
         approved_effect: ap ? { effect: ap.effect, approved_at: ap.approved_at, by: "owner" } : null,
         rules: rulesFor(!!ap, origin) };
     });
@@ -913,7 +930,7 @@ export class Ledger extends DurableObject<Env> {
     const tools = [
       { name: "agent_checkin", description: "Check in: records that you are alive and returns how many tasks are ready for you, whether the ledger is paused, and your registered capabilities.", inputSchema: { type: "object", properties: {} }, annotations: { title: "Check in", ...RW, idempotentHint: true } },
       { name: "get_assigned_tasks", description: "List queued tasks assigned to you whose dependencies are done (alias: list_my_tasks).", inputSchema: { type: "object", properties: {} }, annotations: { title: "My tasks", ...RO } },
-      { name: "claim_task", description: "Only when your user or scheduled-task prompt asked you to run the ACP routine: atomically claim your oldest ready task. Returns brief, inputs from earlier steps, rules, any approved_effect and a lease.", inputSchema: { type: "object", properties: {} }, annotations: { title: "Claim task", ...RW } },
+      { name: "claim_task", description: "Only when your user or scheduled-task prompt asked you to run the ACP routine: atomically claim your oldest ready task. Returns brief, inputs from earlier steps, rules, any approved_effect, handoff_source (handoff tasks: the proposer's own upstream inputs and the origin title) and a lease.", inputSchema: { type: "object", properties: {} }, annotations: { title: "Claim task", ...RW } },
       { name: "get_task_context", description: "Re-read a task you hold (brief, inputs, rules, approved_effect) without claiming again.", inputSchema: { type: "object", required: leaseReq, properties: lease }, annotations: { title: "Task context", ...RO } },
       { name: "update_task_status", description: "Report that you started working on a claimed task.", inputSchema: { type: "object", required: [...leaseReq, "status"], properties: { ...lease, status: { type: "string", enum: ["started"] } } }, annotations: { title: "Update status", ...RW, idempotentHint: true } },
       { name: "submit_result", description: "Report the outcome of a claimed task.", inputSchema: { type: "object", required: [...leaseReq, "status"],
@@ -1084,7 +1101,8 @@ export class Ledger extends DurableObject<Env> {
     const r = this.assertLease(agent, a, t);
     const ap = this.one<any>("SELECT effect, approved_at FROM effect_approvals WHERE task_id=? AND used_attempt=?", r.id, r.attempt_id);
     const origin = briefOrigin(JSON.parse(r.args_json ?? "{}"));
-    return { ...this.taskOut(r), inputs: this.approvalPayload(r.id).payload.inputs, brief_origin: origin,
+    const ap2 = this.approvalPayload(r.id).payload;
+    return { ...this.taskOut(r), inputs: ap2.inputs, brief_origin: origin, handoff_source: ap2.handoff_source ?? null,
       approved_effect: ap ? { effect: ap.effect, approved_at: ap.approved_at, by: "owner" } : null, rules: rulesFor(!!ap, origin) };
   }
 

@@ -2,7 +2,7 @@
 // Canary check for the blind reviewer input: fake claim_task payloads (shape of agentClaim in cloud/src/index.ts)
 // carry a marker in every proposal/conclusion field; none of it may reach the reviewer. Offline, no ACP server.
 // Usage: node scripts/blind-review-test.mjs
-import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted } from "./lib/blind-review.mjs";
+import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted, prepareReview } from "./lib/blind-review.mjs";
 const CANARY = "CANARY-PROPOSAL-7f3", FIRST = "CANARY-FIRST-PASS-7f3", LEASE = "lse_CANARY_LEASE";
 let pass = 0, fail = 0;
 const ok = (name, cond) => { cond ? pass++ : fail++; if (!cond) console.log("FAIL ", name); };
@@ -83,5 +83,51 @@ ok("quote: blank", !quoteFound("   \n", material));
 ok("quote: non-string", !quoteFound(null, material) && !quoteFound(42, material));
 const kept = keepQuoted([{ claim: "a", quote: "RAW-OK" }, { claim: "b", quote: "" }, { claim: "c" }, { claim: "d", quote: "지어낸 인용" }], material);
 ok("keepQuoted: only quoted-and-present findings", kept.length === 1 && kept[0].claim === "a");
+
+// B2: a handoff's raw material comes from task.handoff_source (the proposer's own upstream inputs, set by the server).
+const withSource = { ...handoff, handoff_source: { task_id: "tsk_prev", origin_task: "tsk_root", origin_title: "OWNER-TOPIC 접속 로그 분석",
+  inputs: [{ step: "collect", from: "scout", result: { text: "RAW-SRC 503 x120 로그 발췌" } }, { step: "s0", from: "forge", result: { text: `${CANARY} 제안자 이전 결론` } }] } };
+const ws = reviewerInput(withSource);
+ok("B2: handoff_source raw inputs reach the reviewer", has(ws, "RAW-SRC") && ws.inputs.length === 1);
+ok("B2: proposer-authored entries in handoff_source still dropped", !has(ws, CANARY));
+ok("B2: topic from handoff_source.origin_title", ws.topic === "OWNER-TOPIC 접속 로그 분석");
+ok("B2: ownerTopic overrides origin_title", reviewerInput(withSource, { ownerTopic: "X" }).topic === "X");
+ok("B2: handoff_source ignored on non-handoff tasks", !has(reviewerInput({ ...planner, handoff_source: withSource.handoff_source }), "RAW-SRC"));
+
+// prepareReview: 원자료 없음 / 비밀 제거 실패 / masking counts.
+ok("prepare: handoff with no source inputs → 원자료 없음", prepareReview(handoff).reason === "원자료 없음");
+const pr = prepareReview({ ...planner, inputs: [{ step: "collect", from: "scout", result: { text: "RAW-OK 담당 kim@example.com, 010-1234-5678" } }] });
+ok("prepare: masks and counts", pr.ok && pr.redacted_total === 2 && pr.redactions.email === 1 && pr.redactions.phone === 1
+  && !has(pr.input, "kim@example.com") && has(pr.input, "[REDACTED:email]"), JSON.stringify(pr));
+const leak = prepareReview({ ...planner, inputs: [{ step: "c", from: "scout", result: "-----BEGIN " + "PRIVATE KEY-----\nMIIE" + "x".repeat(24) }] });
+ok("prepare: residual secret → 비밀 제거 실패, nothing to send", !leak.ok && leak.reason === "비밀 제거 실패" && leak.input === null);
+
+// Quotes are checked against the masked material; a first-pass quote of PII matches once masked.
+ok("quote: masked quote matches masked material", quoteFound("담당 [REDACTED:email]", pr.input));
+ok("quote: raw PII quote matches masked material", quoteFound("담당 kim@example.com", pr.input));
+ok("quote: raw PII absent from masked material", !JSON.stringify(pr.input).includes("kim@example.com"));
+
+// CLI smoke (no network): prepare writes only the masked reviewer input; verdict maps an empty ai result.
+{
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync } = await import("node:fs");
+  const { execFileSync } = await import("node:child_process");
+  const dir = mkdtempSync((await import("node:os")).tmpdir() + "/br-");
+  writeFileSync(`${dir}/claim.json`, JSON.stringify({ task: { ...withSource, inputs: [...withSource.inputs ?? []] } }));
+  const cli = (...a) => JSON.parse(execFileSync(process.execPath, [new URL("./blind-review.mjs", import.meta.url).pathname, ...a], { encoding: "utf8" }));
+  const p1 = cli("prepare", `${dir}/claim.json`, `${dir}/in.json`);
+  const sent = existsSync(`${dir}/in.json`) ? readFileSync(`${dir}/in.json`, "utf8") : "";
+  ok("CLI prepare: ok and written", p1.ok === true && sent.includes("RAW-SRC"));
+  ok("CLI prepare: no canary, lease or first pass in the file", !sent.includes(CANARY) && !sent.includes(LEASE) && !sent.includes(FIRST));
+  writeFileSync(`${dir}/claim2.json`, JSON.stringify({ task: handoff }));
+  const p2 = cli("prepare", `${dir}/claim2.json`, `${dir}/in2.json`);
+  ok("CLI prepare: 원자료 없음, no file", p2.ok === false && p2.reason === "원자료 없음" && !existsSync(`${dir}/in2.json`));
+  writeFileSync(`${dir}/ai.json`, JSON.stringify({ backend: "antigravity", model: "gemini-4-carbon", text: "   " }));
+  ok("CLI verdict: 빈 출력", cli("verdict", `${dir}/ai.json`).reason === "빈 출력");
+  ok("CLI verdict: missing file → 실패", cli("verdict", `${dir}/none.json`).reason === "실패");
+  writeFileSync(`${dir}/f.json`, JSON.stringify([{ claim: "a", quote: "RAW-SRC 503" }, { claim: "b", quote: "없는 문장" }]));
+  const q = cli("quotes", `${dir}/f.json`, `${dir}/in.json`);
+  ok("CLI quotes: keeps quoted, drops the rest", q.kept.length === 1 && q.dropped === 1);
+  (await import("node:fs")).rmSync(dir, { recursive: true, force: true });
+}
 
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

@@ -56,7 +56,8 @@ pbcopy < ~/.agentd/agents/duet.token   # 클립보드로만 옮긴다. 채팅·�
    - 허용: 읽기, 분석, 초안 작성. 금지: 전송, 게시, 삭제, 결제, push, merge, 제출, 계정·권한 변경, ACP 외 커넥터의 모든 쓰기 도구.
    - 발견마다 근거가 된 원자료 구절을 그대로 인용한다. 인용할 수 없는 발견은 적지 않는다.
 4b. 2차 blind 리뷰. brief_origin 이 agent_handoff 이거나, 결론이 결과의 핵심인 분석 작업에만 붙인다. 단순 확인·연결 점검에는 붙이지 않는다.
-   - 리뷰어 입력은 이 필드만 담는다: task.rules, 주제, handoff 가 아닐 때만 task.args.brief, task.inputs 중 from 이 task.args.handoff_by 와 다른 항목의 step·from·result(항목의 다른 키는 넣지 않는다). 주제는 handoff 가 아니면 task.title 이고, handoff 면 오너 쪽 글(원 task 나 request 의 제목)인데 claim 응답에 없으므로 비운다.
+   - 리뷰어 입력은 이 필드만 담는다: task.rules, 주제, handoff 가 아닐 때만 task.args.brief, task.inputs 중 from 이 task.args.handoff_by 와 다른 항목의 step·from·result(항목의 다른 키는 넣지 않는다). 주제는 handoff 가 아니면 task.title 이고, handoff 면 task.handoff_source.origin_title(원 task 의 제목)이다. handoff 의 원자료는 task.handoff_source.inputs(제안자가 읽은 상류 입력) 중 from 이 task.args.handoff_by 와 다른 항목이다. 원자료가 하나도 없으면 리뷰어를 부르지 않고 "2차 리뷰 없음: 원자료 없음"을 적는다.
+   - 보내기 전에 이메일, 전화, 주소, 주민·계좌·카드 번호, API 키·토큰·비밀번호·개인키를 [REDACTED:<종류>]로 가리고, 가린 건수를 결과에 적는다. 가린 뒤에도 비밀이 남아 있으면 보내지 않고 "2차 리뷰 없음: 비밀 제거 실패"를 적는다. 인용 확인은 가린 원자료를 기준으로 한다.
    - handoff 판정: brief_origin 이 agent_handoff 이거나, task.args.handoff_by 나 task.args.handoff_from 이 있으면 handoff 로 본다. handoff 인데 handoff_by 가 비어 있으면 task.inputs 는 하나도 넣지 않는다.
    - 빼는 필드: handoff 면 task.title, task.args.brief, task.args.deliverable, task.args.acceptance(제안 에이전트가 쓴 목적·완료 기준), task.inputs 중 from 이 task.args.handoff_by 인 항목(제안 에이전트의 결과). 언제나 task.result, task.approval_view, task.approved_effect, task.lease_token, task.attempt_id, 그리고 4단계의 내 결과·초안·메모.
    - 4단계 결과를 먼저 확정한 뒤 리뷰어를 부른다. 리뷰어 결과를 본 뒤 내 결과를 고치지 않는다.
@@ -82,9 +83,9 @@ pbcopy < ~/.agentd/agents/duet.token   # 클립보드로만 옮긴다. 채팅·�
 
 4b·4c의 규칙은 `scripts/lib/blind-review.mjs`에 코드로 같은 내용이 있다: 입력 필드는 `reviewerInput`, handoff 판정은 `isHandoff`, 리뷰어 결과 판정(빈 출력, Claude 폴백)은 `reviewVerdict`, 인용 확인은 `quoteFound`·`keepQuoted`. 루틴은 LLM이 이 산문을 따르는 방식이라, 코드는 참조 구현과 테스트다. `scripts/blind-review-test.mjs`는 제안 필드에 표식(`CANARY-PROPOSAL-7f3`)을 넣은 가짜 task로 리뷰어 입력에 표식이 없는지 확인한다. 필드 이름은 `cloud/src/index.ts`의 `agentClaim`·`taskContext` 응답을 따른다.
 
-- `ai`(ai-harness)는 오너 Mac에만 있다. Claude 클라우드 예약 작업의 실행 환경에는 없으므로, 거기서는 4b가 언제나 "2차 리뷰 없음: ai-harness 없음"으로 끝난다. 실제로 2차 리뷰를 받으려면 Mac에서 도는 실행(Orca 봇)에서 이 절차를 써야 한다.
-- `review-blind` role은 ai-harness 브랜치 `feat/review-blind-role`에 있고 아직 정책에 적용되지 않았다. 적용 전에는 `ai review-blind`가 "알 수 없는 role"로 exit 1을 내므로 4b는 "2차 리뷰 없음: role 없음"으로 끝난다.
-- handoff에서 리뷰어가 받을 원자료(현재는 제안자 결과만 의존 입력이라 비어 있다), 루틴을 돌릴 곳, 외부 벤더로 보내는 task 내용의 범위는 오너 결정을 기다린다.
+- `ai`(ai-harness)는 오너 Mac에만 있다. Claude 클라우드 예약 작업의 실행 환경에는 없으므로, 거기서는 4b가 언제나 "2차 리뷰 없음: ai-harness 없음"으로 끝난다. 실제로 2차 리뷰를 받으려면 Mac에서 도는 실행(Orca 봇)에서 이 절차를 써야 한다. Mac용 루틴과 봇 추천, 동시 실행 분석은 `docs/acp-mailbox-mac-routine.md`에 있다.
+- `review-blind` role은 ai-harness 정책에 들어가 있다(2027-01-02, 체인 Gemini → Codex). 정책에서 빠지면 `ai review-blind`가 "알 수 없는 role"로 exit 1을 내고 4b는 "2차 리뷰 없음: role 없음"으로 끝난다.
+- handoff의 원자료는 서버가 claim·get_task_context 응답의 `handoff_source`로 준다: 제안자 task의 상류 입력(`inputs`)과 원 task 제목(`origin_title`). 제안자의 결과는 들어가지 않는다. writer에게 가는 handoff 에서는 이 입력도 입력 관문(`depInputs`)을 거치고, 승인 digest(`approvalPayload`)에 묶인다. 에이전트 MCP 와 handoff 는 DO 에만 있으므로 `src/ledger.rs` 에는 해당 코드가 없다.
 
 ### 4. 첫 검증 → 자동 배정 켜기
 1. registry의 duet은 `enabled:false` 다(2027-01-01 오너 확인: ACP 예약 작업이 없었다, `schedule.configured:false`). 그래서, duet에게 간 작업은 `manual_required`로 대기한다.
