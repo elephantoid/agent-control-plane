@@ -290,59 +290,94 @@ const PAIR_NAME = ["name", "key", "Name", "Key"], PAIR_VALUE = ["value", "Value"
 // The same pair in text (JSON, escaped JSON, YAML, flow; either order, other fields between). No quote or bracket
 // parsing (every such parser here had a differential that desynced masker and residual check). The text is cut into
 // segments only at YAML list items that start with a name field ("- name:" / "- key:", so each env entry is its own
-// segment); a segment with a secret-named name field covers every "value" field in it. Each covered value is masked
-// from its start to the end of its line plus every following more-indented line (and the next line when nothing
-// follows the operator), as the key=value rule does. It is left only when the rest of its line is exactly one state
-// word or mask with only structure after it, no deeper line under it, and the next line starts a key, a close bracket
-// or an item. The masker's "leave" and the residual check's "accept" are the same predicate (pairOk), so they cannot
+// segment); an item runs to the next item whose dash is no deeper (a nested list stays in its parent), and text before
+// the first item runs to the end. A name belongs to the nearest item whose dash is left of it. A segment with a
+// secret-named name field covers every "value" field in it. Each covered value is masked from its start to the end of
+// its line plus every following more-indented line (and the next line when nothing follows the operator), as the
+// key=value rule does; when that first line leaves a quote or bracket open (or holds a backslash or single quote),
+// to the end of the segment. It is left only when the rest of its line is exactly one state word or whole mask with
+// only structure after it, no deeper line under it, and the next line starts a key, a close bracket or an item. The masker's "leave" and the residual check's "accept" are the same predicate (pairOk), so they cannot
 // disagree. Cost: every other value in such a segment is masked too (a one-line JSON env array, a values file that
 // also names a password): over-masking, never a leak.
 const NAME_FIELD = /(?<![A-Za-z0-9_])\\*["']?(?:name|key|Name|Key)\\*["']?[ \t]*[:=][ \t]*\\*["']?([^"'\\\r\n,{}\[\]]{1,200})/g;
 const VALUE_FIELD = /(?<![A-Za-z0-9_])\\*["']?(?:value|Value)\\*["']?[ \t]*[:=][ \t]*/g;
-const ITEM_START = /\n[ \t]*-[ \t]+\\*["']?(?:name|key|Name|Key)\\*["']?[ \t]*[:=]/g;
+const ITEM_START = /(?:^|\n)([ \t]*)-[ \t]+\\*["']?(?:name|key|Name|Key)\\*["']?[ \t]*[:=]/g;
 const lineStart = (t, i) => t.lastIndexOf("\n", i - 1) + 1;
 const lineEnd = (t, i) => { const j = t.indexOf("\n", i); return j < 0 ? t.length : j; };
 const indentOf = (line) => /^[ \t]*/.exec(line)[0].length;
-const keyCol = (t, i) => i - lineStart(t, i); // a "- " before the key on its line counts as indentation
-// end of the value at s: its line, the next non-blank line when the line is empty after the operator, and every
-// following line indented deeper than col (blank lines inside count)
-function valueEnd(t, s, col) {
-  let e = lineEnd(t, s), p = e;
-  if (t.slice(s, e).trim() === "") { while (p < t.length) { const ne = lineEnd(t, p + 1); if (t.slice(p + 1, ne).trim() !== "") { e = ne; p = ne; break; } p = ne; } }
+// the column a deeper line must pass: the key's own column when the key starts its line (a "- " before it counts as
+// indentation), else the line's indentation ({"name":"x","value":{ ... puts the key mid-line)
+function keyCol(t, i) {
+  const ls = lineStart(t, i), pre = t.slice(ls, i);
+  return /^[ \t]*(?:-[ \t]+)?$/.test(pre) ? i - ls : indentOf(pre);
+}
+// a value line is closed when no double quote is left open and every bracket it opens is closed on it; a backslash or
+// a single quote anywhere counts as not closed (no escape or YAML '' parser here: unsure means unclosed)
+function lineClosed(v) {
+  if (/[\\']/.test(v)) return false;
+  let q = false, d = 0, min = 0;
+  for (const c of v) {
+    if (c === '"') q = !q;
+    else if (!q && (c === "{" || c === "[")) d++;
+    else if (!q && (c === "}" || c === "]")) { d--; if (d < min) min = d; }
+  }
+  return !q && d === min;
+}
+// end of the value at s: its line (the next non-blank line when the line is empty after the operator) and every
+// following line indented deeper than col (blank lines inside count); a first line that is not closed runs to segEnd
+function valueEnd(t, s, col, segEnd) {
+  let e = lineEnd(t, s), p = e, first = t.slice(s, e);
+  if (first.trim() === "") { while (p < t.length) { const ne = lineEnd(t, p + 1); if (t.slice(p + 1, ne).trim() !== "") { first = t.slice(p + 1, ne); e = ne; p = ne; break; } p = ne; } }
+  if (!lineClosed(first.trim())) return Math.max(segEnd, e);
   while (p < t.length) { const ne = lineEnd(t, p + 1), line = t.slice(p + 1, ne);
     if (line.trim() !== "" && indentOf(line) <= col) break; if (line.trim() !== "") e = ne; p = ne; }
   return e;
 }
 const PAIR_TOK = /^(?:\\*["']?\[REDACTED(?::[a-z_]+)?\]\\*["']?|\\*""\\*|''|[^\s,}\]"'`]+)/;
+const PAIR_DONE = /^(?:\\*["']?\[REDACTED(?::[a-z_]+)?\]\\*["']?|\\*""\\*|'')$/; // the whole token is a mask or empty
 const PAIR_AFTER = /^[ \t]*(?:[,}\]][ \t,}\]]*(?:\\*["']?[A-Za-z_][\w-]*\\*["']?[ \t]*[:=]|\r?$)|\r?$)/;
 const NEXT_OK = /^[ \t]*(?:$|[}\]]|-[ \t]|\\*["']?[A-Za-z_][\w.-]*\\*["']?[ \t]*[:=])/;
-function pairOk(t, s, col) {
+function pairOk(t, s, col, segEnd) {
   const eol = lineEnd(t, s); if (eol - s > 300) return false;
   const rest = t.slice(s, eol).replace(/\r$/, ""), tok = PAIR_TOK.exec(rest)?.[0] ?? "";
-  if (tok === "" || !(/\[REDACTED|""|''/.test(tok) || assignOk(tok))) return false;
+  if (tok === "" || !(PAIR_DONE.test(tok) || assignOk(tok))) return false;
   if (!PAIR_AFTER.test(rest.slice(tok.length))) return false;
-  if (valueEnd(t, s, col) !== eol) return false;
+  if (valueEnd(t, s, col, segEnd) !== eol) return false;
   return eol >= t.length || NEXT_OK.test(t.slice(eol + 1, lineEnd(t, eol + 1)));
 }
+// segments: text before the first "- name:" item is the root and runs to the end of the text; an item runs to the next
+// item indented no deeper than its own dash, so a nested item list stays inside its parent. Segments nest, so the hot
+// ones merge into disjoint spans.
 function pairValues(t) { // [start, end, ok] of every value field in a segment that holds a secret-named name field
-  const cuts = [0]; for (const m of t.matchAll(ITEM_START)) cuts.push(m.index + 1); cuts.push(t.length);
-  const hot = new Set();
+  const items = []; for (const m of t.matchAll(ITEM_START)) items.push([m.index + (m[0][0] === "\n" ? 1 : 0), m[1].length]);
+  const spans = [];
   for (const m of t.matchAll(NAME_FIELD)) if (sensitiveName(m[1].trim())) {
-    let lo = 0, hi = cuts.length - 1; while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (cuts[mid] <= m.index) lo = mid; else hi = mid; }
-    hot.add(lo);
+    let lo = -1, hi = items.length; while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (items[mid][0] <= m.index) lo = mid; else hi = mid; }
+    // the owning item is the nearest one whose dash sits left of the name (or on the name's line): a name after a
+    // nested list belongs to the parent item, not to the last nested one
+    const ls = lineStart(t, m.index), col = keyCol(t, m.index);
+    while (lo >= 0 && items[lo][0] !== ls && items[lo][1] >= col) lo--;
+    if (lo < 0) { spans.push([0, t.length]); continue; }
+    let end = t.length; for (let j = lo + 1; j < items.length; j++) if (items[j][1] <= items[lo][1]) { end = items[j][0]; break; }
+    spans.push([items[lo][0], end]);
   }
+  spans.sort((x, y) => x[0] - y[0]);
+  const merged = []; for (const sp of spans) { const l = merged[merged.length - 1]; if (l && sp[0] <= l[1]) l[1] = Math.max(l[1], sp[1]); else merged.push([...sp]); }
   const out = [];
-  for (const k of hot) {
-    VALUE_FIELD.lastIndex = cuts[k];
-    for (let v; (v = VALUE_FIELD.exec(t)) && v.index < cuts[k + 1]; ) {
-      const s = v.index + v[0].length, col = keyCol(t, v.index); out.push([s, valueEnd(t, s, col), pairOk(t, s, col)]); }
+  for (const [a, b] of merged) {
+    VALUE_FIELD.lastIndex = a;
+    for (let v; (v = VALUE_FIELD.exec(t)) && v.index < b; ) {
+      const s = v.index + v[0].length, col = keyCol(t, v.index); out.push([s, valueEnd(t, s, col, b), pairOk(t, s, col, b)]); }
   }
   return out;
 }
 function maskPairs(text, counts) {
   const spans = pairValues(text).filter((x) => !x[2]).sort((x, y) => x[0] - y[0]);
   let out = "", last = 0;
-  for (const [s, e] of spans) { if (s < last) continue; out += text.slice(last, s) + MASK; last = Math.max(e, s); counts.secret = (counts.secret ?? 0) + 1; }
+  for (const [s, e] of spans) {
+    if (s < last) { last = Math.max(last, e); continue; } // overlapping span: widen the mask, never drop its tail
+    out += text.slice(last, s) + MASK; last = Math.max(e, s); counts.secret = (counts.secret ?? 0) + 1;
+  }
   return out + text.slice(last);
 }
 const pairResidual = (t) => pairValues(t).some((x) => !x[2]);

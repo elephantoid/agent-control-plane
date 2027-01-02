@@ -854,4 +854,23 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   ok("review 064dd82: YAML env entries are separate segments", kx.includes("value: 10.0.5.2") && kx.includes("value: debug") && !kx.includes("hunter2") && residualSecrets(kx).length === 0, kx);
 }
 
+// security review of 0e72f6e: a nested "- name:" list does not end its parent item (either order), a value whose
+// first line leaves a bracket or quote open runs to the segment end, overlapping spans widen the mask, and only a
+// token that is entirely a mask counts as masked
+{
+  for (const t of ["- name: DB_PASSWORD\n  items:\n    - name: x\n  value: hunter2", "- value: hunter2\n  items:\n    - key: y\n  name: DB_PASSWORD",
+    "name: DB_PASSWORD\nitems:\n  - name: x\nvalue: hunter2", '{"name":"api_key","value":{\n"a":"hunter2"\n}}', '{"name":"api_key","value":[\n"hunter2"]}',
+    '{"name":"api_key","value":\n{\n"a":"hunter2"\n}}', '- name: api_key\n  value: "abc\nhunter2"', '{"name":"api_key","value":"x"} {"name":"password","value":\n"hunter2"}',
+    "password_list:\n- name: api_key\n  value: hunter2[REDACTED]", "- name: DB_PASSWORD\n  value: hunter2[REDACTED:email]", '{"name":"api_key","value":"[REDACTEDhunter2]"}']) {
+    const x = redactText(t).text;
+    ok(`review 0e72f6e: ${JSON.stringify(t)} raw value gone, not blocked`, !x.includes("hunter2") && residualSecrets(x).length === 0, x);
+    ok(`review 0e72f6e: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
+  }
+  for (const t of ["- name: DB_PASSWORD\n  value: [REDACTED]", '{"name":"api_key","value":""}', "- name: DB_PASSWORD\n  value: ok"])
+    ok(`review 0e72f6e: a whole mask or state word is still accepted: ${JSON.stringify(t)}`, residualSecrets(t).length === 0);
+  const n = "env:\n- name: DB_PASSWORD\n  value: hunter2\n  sub:\n    - name: inner\n      value: 1\n- name: LOG_LEVEL\n  value: debug\n";
+  const nx = redactText(n).text;
+  ok("review 0e72f6e: a sibling after a nested list is still its own segment", nx.includes("value: debug") && !nx.includes("hunter2") && residualSecrets(nx).length === 0, nx);
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
