@@ -627,4 +627,26 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   }
 }
 
+// security review of ca9a695: a key=value value is exempt only as a whole (every token ordinary, unquoted); the residual
+// check is stricter than the masker; the id or header of a credential is a secret.
+{
+  const V = "hunter2hunter2";
+  for (const s of ["password: reset hunter2", "password: ok hunter2x", "token: expired but x9k2", 'password: "ok"', "password = 'none'", "비번: 가나다라",
+    "secret: login zq81", "api_key: must be a1b2c3"]) {
+    const x = redactText(s); ok(`whole value: ${s} masked`, x.text !== s && residualSecrets(x.text).length === 0, JSON.stringify(x));
+  }
+  for (const s of ["auth: login ok", "password: must be rotated", "auth: login ok user_id=8812 session_count=3", "token: expired", "password: reset sent"]) {
+    const x = redactText(s); ok(`whole value: ${s} kept, not blocked`, x.text === s && residualSecrets(x.text).length === 0, JSON.stringify(x));
+  }
+  // stricter second layer: values the masker keeps by the Hangul or unit rule still block when left raw
+  ok("residual stricter: raw Hangul sentence value blocks", residualSecrets({ s: "비번: 바꿨다 어제" }).length > 0);
+  ok("residual stricter: raw number-with-unit value blocks", residualSecrets({ s: "pin: 1234개" }).length > 0);
+  ok("residual: a raw multi-word value with a secret in it blocks", residualSecrets({ s: "password: reset hunter2" }).length > 0);
+  for (const k of ["secret_id", "VAULT_SECRET_ID", "secretId", "auth_header", "token_id", "cookie_header", "AuthorizationHeader"]) {
+    ok(`credential id/header: ${k} masked and flagged raw`, redactDeep({ [k]: V }).value[k] !== V && !redactText(`${k}: ${V}`).text.includes(V)
+      && residualSecrets({ [k]: V }).length > 0);
+  }
+  for (const k of ["user_id", "request_id", "content_header", "trace_id"]) ok(`plain id/header: ${k} kept`, redactDeep({ [k]: V }).value[k] === V);
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

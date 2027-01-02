@@ -71,6 +71,7 @@ const LONG_RE = new RegExp(LONG, "i"), HEAD_SET = new Set(HEAD_WORDS);
 const BENIGN = /tokeni[sz](?:e|es|ed|er|ers|ing|ation|ations)(?![a-z])|secretar(?:y|ies|iat|iats)(?![a-z])|passwordless|암호화/g;
 // set/mode are not descriptors here: password_set / password_mode may hold the password (a boolean value is never masked)
 const META_LAST = /^(?:counts?|at|on|policy|policies|length|len|min|max|type|types|kind|name|names|ref|refs|consent|banner|valid|validity|version|per|sec|secs|ms|ttl|expiry|expires|expired|enabled|required|url|uri|endpoint|method|provider|scheme|hint|format|strength|rule|rules|label|path|file|status|changed|updated|created|rotated|present|configured|rate|ratio|pct|percent|host|port|id|ids|size|limit|interval|timeout|duration|age|header|field|fields|prefix|suffix|pattern|regex|flag|flags|count_total)$/;
+const ID_IS_SECRET = /(?:session|key|secret|token|cookie|credential|password)_ids?$|(?:auth|authorization|token|cookie|secret|api_key)_headers?$/;
 const TOKEN_COUNT = /^(?:max|min|prompt|completion|total|input|output|cached|reasoning|num|used|remaining|context|generated)$/;
 const META_FIRST = /^(?:has|is|use|uses|enable|enabled|require|requires|allow|show|num|no)$/;
 export function sensitiveName(name) {
@@ -78,8 +79,10 @@ export function sensitiveName(name) {
     .toLowerCase().split(/[^a-z0-9가-힣@]+/).filter(Boolean);
   if (!seg.length) return false;
   const last = seg[seg.length - 1].replace(/\d+$/, "");
-  // session_id, access_key_id are secrets even though id is a descriptor
-  if (seg.length > 1 && (META_LAST.test(last) || META_FIRST.test(seg[0])) && !/(?:session|key)_ids?$/.test(seg.join("_"))) return false;
+  // the id or header of a credential is a secret even though id/header are descriptors (session_id, access_key_id,
+  // secret_id, VAULT_SECRET_ID, auth_header)
+  if (ID_IS_SECRET.test(seg.join("_"))) return true;
+  if (seg.length > 1 && (META_LAST.test(last) || META_FIRST.test(seg[0]))) return false;
   // "tokens" as an LLM count (max_tokens, prompt_tokens, tokens_per_sec), not a list of tokens (refresh_tokens stays)
   const body = seg.filter((x, i) => !(x === "tokens" && (TOKEN_COUNT.test(seg[i - 1] ?? "") || seg[i + 1] === "per"))).join("_").replace(BENIGN, " ");
   // also with the inserted separators removed: the camelCase split cuts acronym-style names apart (APIkey → ap_ikey)
@@ -130,10 +133,26 @@ export function plainValue(tok) {
   if (UNIT.test(t) && !/^\d+$/.test(t)) return true;
   return STATUS_WORDS.has(t.toLowerCase());
 }
-// first token of a key=value value (after the operator, quotes and a line break)
+// A key=value value is exempt only as a whole: it is not quoted, and every token up to the end of its line (or up to the
+// next key=value token, as in a log line) is an ordinary word. One Hangul word alone after an operator is not exempt
+// (비번: 가나다라). strict (the residual check) also drops the Hangul and number-with-unit exemptions, so the second layer
+// is stricter than the masker: a value the masker wrongly keeps blocks the send instead of leaving.
 const OP_RE = /^\\*["']?[ \t]*(?::=|={1,3}>?|=>|:)[ \t]*/;
-const firstValue = (m) => { const rest = String(m).slice(leadName(m).length).replace(OP_RE, "").replace(/^\r?\n[ \t]*/, "").replace(/^\\*["'`]+/, "");
-  return (rest.match(/^[^\s"'`]*/) ?? [""])[0]; };
+function plainAssigned(m, strict = false) {
+  const rest = String(m).slice(leadName(m).length).replace(OP_RE, "");
+  if (/^[\r\n]|^\\*["'`]/.test(rest)) return false; // next-line or quoted value: never exempt
+  const toks = [];
+  for (const t of rest.split(/\r?\n/)[0].split(/[ \t]+/).filter(Boolean)) { if (/^[A-Za-z_][\w.-]*[=:]/.test(t)) break; toks.push(t); }
+  if (!toks.length) return false;
+  if (toks.length === 1 && /^[가-힣]+[.,!?]*$/.test(toks[0])) return false;
+  const many = toks.length > 1;
+  return toks.every((t) => {
+    const w = t.replace(/[.,;:!?)\]}"'`]+$/, "");
+    if (many && FUNCTION_WORDS.has(w.toLowerCase())) return true;
+    if (strict) return STATUS_WORDS.has(w.toLowerCase()) || /^(?:true|false|null|none)$/i.test(w);
+    return plainValue(t);
+  });
+}
 // the key part of a key=value match: everything before the operator
 const leadName = (m) => String(m).match(/^[^:=\n"'\\]*/)[0].trimEnd();
 const SENSITIVE_KEY = { test: (k) => sensitiveName(k) }; // object keys
@@ -228,7 +247,7 @@ export const RULES = [
   // URL parameters that carry credentials: ?key= ?token= &sig= X-Amz-Signature= … (the name stays, the value goes)
   ["url_param", /(?<=[?&;](?:[A-Za-z0-9_.-]*(?:key|token|sig|signature|secret|password|passwd|pwd|auth|credential|session|code)[A-Za-z0-9_.-]*|X-Amz-[A-Za-z-]+|X-Goog-[A-Za-z-]+|AWSAccessKeyId)=)[^&\s#"'<>]+/gi],
   // key=value / "key": "value" / KEY_NAME=value, with prefixed or suffixed key names (DB_PASSWORD, "apiKey", client_secret).
-  ["secret", new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}${VALUE}`, "gi"), (m) => sensitiveName(leadName(m)) && !plainValue(firstValue(m))],
+  ["secret", new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}${VALUE}`, "gi"), (m) => sensitiveName(leadName(m)) && !plainAssigned(m)],
   // Prose: a secret keyword from the same set, then a particle or a separator, then the value (비번은 hunter2, DB password는
   // hunter2, password is hunter2, API 키: x, 토큰 값은 x, OTP 482913, 비번(hunter2)). The value is the first token; it is
   // masked unless plainValue() says it is an ordinary word. A trailing particle, period, comma, quote or bracket stays
@@ -296,7 +315,7 @@ const RESIDUAL = [
 // mask (names checked with sensitiveName)
 const RESIDUAL_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "gi");
 const keyResidual = (s) => { const t = String(s);
-  for (const m of t.matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0])) && !plainValue(firstValue(t.slice(m.index, m.index + m[0].length + 400)))) return true;
+  for (const m of t.matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0])) && !plainAssigned(t.slice(m.index, m.index + m[0].length + 400), true)) return true;
   return false; };
 // … and, independent of every rule above, anything that still looks random. Scored locally: every 20-character window
 // of a base64/hex/base64url run of 24+ (so a random token behind a long word path or prefix is not diluted). A window
