@@ -296,8 +296,8 @@ const PAIR_NAME = ["name", "key", "Name", "Key"], PAIR_VALUE = ["value", "Value"
 // its line plus every following more-indented line (and the next line when nothing follows the operator), as the
 // key=value rule does; when that first line leaves a quote or bracket open (or holds a backslash or single quote),
 // to the end of the segment. It is left only when the rest of its line is exactly one state word or whole mask with
-// only structure after it, no deeper line under it, and the next line starts a key, a close bracket or a "- key:"
-// item left of the value's key (see nextOk). A block scalar header or a sequence as the value also runs to the
+// only structure after it, no deeper line under it, and the next non-blank line starts a key, a close bracket or
+// a "- key:" item whose dash is left of the value's key and whose key is not right of it (see nextOk). A block scalar header or a sequence as the value also runs to the
 // segment end. The masker's "leave" and the residual check's "accept" are the same predicate (pairOk), so they cannot
 // disagree. Cost: every other value in such a segment is masked too (a one-line JSON env array, a values file that
 // also names a password): over-masking, never a leak.
@@ -306,18 +306,15 @@ const VALUE_FIELD = /(?<![A-Za-z0-9_])\\*["']?(?:value|Value)\\*["']?[ \t]*[:=][
 const ITEM_START = /(?:^|\n)([ \t]*)-[ \t]+\\*["']?(?:name|key|Name|Key)\\*["']?[ \t]*[:=]/g;
 const lineStart = (t, i) => t.lastIndexOf("\n", i - 1) + 1;
 const lineEnd = (t, i) => { const j = t.indexOf("\n", i); return j < 0 ? t.length : j; };
-// indentation of a line; a leading diff marker ("-", "+") followed by whitespace counts as indentation unless what
-// follows it starts a key (a YAML "- name:" item), so a removed/added line keeps its own depth
-const KEY_START = /^\\*["']?[A-Za-z_][\w.-]*\\*["']?[ \t]*[:=]/;
-function indentOf(line) {
-  const m = /^([ \t]*)(?:[-+]([ \t]+))?/.exec(line);
-  return m[2] !== undefined && !KEY_START.test(line.slice(m[0].length)) ? m[0].length : m[1].length;
-}
+// indentation of a line: its content column. A leading "-" or "+" followed by whitespace or the line end (a YAML item
+// dash, a diff marker) counts as indentation, so "-    x: hunter2" is deeper than "-  value:" and a bare "-" is too.
+// A real sibling item ("- name:" under "  value:") still lands at or left of the value key's column.
+const indentOf = (line) => /^[ \t]*(?:[-+](?:[ \t]+|\r?$))?/.exec(line)[0].length;
 // the column a deeper line must pass: the key's own column when the key starts its line (a "- " before it counts as
 // indentation), else the line's indentation ({"name":"x","value":{ ... puts the key mid-line)
 function keyCol(t, i) {
   const ls = lineStart(t, i), pre = t.slice(ls, i);
-  return /^[ \t]*(?:-[ \t]+)?$/.test(pre) ? i - ls : indentOf(pre);
+  return /^[ \t]*(?:-[ \t]+)?$/.test(pre) ? i - ls : /^[ \t]*/.exec(pre)[0].length;
 }
 // a value line is closed when no double quote is left open and every bracket it opens is closed on it; a backslash or
 // a single quote anywhere counts as not closed (no escape or YAML '' parser here: unsure means unclosed)
@@ -348,12 +345,13 @@ const PAIR_TOK = /^(?:\\*["']?\[REDACTED(?::[a-z_]+)?\]\\*["']?|\\*""\\*|''|[^\s
 const PAIR_DONE = /^(?:\\*["']?\[REDACTED(?::[a-z_]+)?\]\\*["']?|\\*""\\*|'')$/; // the whole token is a mask or empty
 const PAIR_AFTER = /^[ \t]*(?:[,}\]][ \t,}\]]*(?:\\*["']?[A-Za-z_][\w-]*\\*["']?[ \t]*[:=]|\r?$)|\r?$)/;
 const NEXT_OK = /^[ \t]*(?:\r?$|[}\]]|\\*["']?[A-Za-z_][\w.-]*\\*["']?[ \t]*[:=])/;
-const NEXT_ITEM = /^([ \t]*[-+]?[ \t]*)-[ \t]+\\*["']?[A-Za-z_][\w.-]*\\*["']?[ \t]*[:=]/; // "- key:" item
-// the line after an accepted value: empty, a close bracket, a key, or a "- key:" item whose dash is left of the value's
-// key; any other "-" line (a sequence entry, a removed diff line) may still be the value, so it is not accepted
+const NEXT_ITEM = /^([ \t]*[-+]?[ \t]*)-([ \t]+)\\*["']?[A-Za-z_][\w.-]*\\*["']?[ \t]*[:=]/; // "- key:" item
+// the first non-blank line after an accepted value: a close bracket, a key, or a "- key:" item whose dash is left of
+// the value's key and whose key is not right of it; any other "-" line (a sequence entry, a removed diff line, a
+// deeper "-    x:") may still be the value, so it is not accepted. No such line (end of text) is accepted.
 function nextOk(line, col) {
   const it = NEXT_ITEM.exec(line);
-  if (it) return it[1].length < col;
+  if (it) return it[1].length < col && it[1].length + 1 + it[2].length <= col;
   return !/^[ \t]*[-+]/.test(line) && NEXT_OK.test(line);
 }
 function pairOk(t, s, col, segEnd) {
@@ -362,7 +360,9 @@ function pairOk(t, s, col, segEnd) {
   if (tok === "" || !(PAIR_DONE.test(tok) || assignOk(tok))) return false;
   if (!PAIR_AFTER.test(rest.slice(tok.length))) return false;
   if (valueEnd(t, s, col, segEnd) !== eol) return false;
-  return eol >= t.length || nextOk(t.slice(eol + 1, lineEnd(t, eol + 1)), col);
+  for (let p = eol; p < t.length; ) { const ne = lineEnd(t, p + 1), line = t.slice(p + 1, ne);
+    if (line.trim() !== "") return nextOk(line, col); p = ne; }
+  return true;
 }
 // segments: text before the first "- name:" item is the root and runs to the end of the text; an item runs to the next
 // item indented no deeper than its own dash, so a nested item list stays inside its parent. Segments nest, so the hot

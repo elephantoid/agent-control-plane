@@ -890,4 +890,22 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ok(`review e66a085: a real next item is still accepted: ${JSON.stringify(t)}`, residualSecrets(t).length === 0);
 }
 
+// security review of c31a6c9: a diff marker always counts as indentation (so "-    x: hunter2" is deeper than
+// "-  value:"), a "- key:" item is accepted only when its key is not right of the value's key, blank lines do not end
+// the check (the first non-blank line is judged), and a mid-line key uses the line's leading whitespace as its column
+{
+  const base = ["-- name: DB_PASSWORD\n-  value:\n-    user: admin\n-    foo: hunter2", "-- name: DB_PASSWORD\n-  value: abc\n-    x: hunter2",
+    "- name: DB_PASSWORD\n  value: ok\n\n  - hunter2", "- name: DB_PASSWORD\n  value: [REDACTED]\n\n    hunter2", "- name: DB_PASSWORD\n  value: ok\n  -\n    hunter2",
+    '- {"name": "DB_PASSWORD", "value": "x",\n  "v2": "hunter2"}', "-- name: DB_PASSWORD\n-  value: ok\n\n-    x: hunter2"];
+  for (const t of [...base, ...base.map((u) => u.replace(/\n/g, "\r\n"))]) {
+    const x = redactText(t).text;
+    ok(`review c31a6c9: ${JSON.stringify(t)} raw value gone, not blocked`, !x.includes("hunter2") && residualSecrets(x).length === 0, x);
+    ok(`review c31a6c9: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
+  }
+  for (const t of ["- name: DB_PASSWORD\n  value: [REDACTED]\n\n  - hunter2", "-- name: DB_PASSWORD\n-  value: ok\n-    x: hunter2", "- name: DB_PASSWORD\n  value: ok\n\n\n    hunter2"])
+    ok(`review c31a6c9: accepted-looking value then a deeper or non-item line blocks: ${JSON.stringify(t)}`, residualSecrets(t).length > 0);
+  for (const t of ["- name: DB_PASSWORD\n  value: ok\n\n- name: HOST\n  value: x", "-- name: DB_PASSWORD\n-  value: ok\n-- name: HOST", "- name: DB_PASSWORD\n  value: ok\n\n"])
+    ok(`review c31a6c9: a real next item or the end is still accepted: ${JSON.stringify(t)}`, residualSecrets(t).length === 0);
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
