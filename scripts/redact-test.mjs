@@ -873,4 +873,21 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   ok("review 0e72f6e: a sibling after a nested list is still its own segment", nx.includes("value: debug") && !nx.includes("hunter2") && residualSecrets(nx).length === 0, nx);
 }
 
+// security review of e66a085: a "-" line after a value is accepted only as a "- key:" item left of the value's key
+// (a sequence entry or a removed diff line may still be the value); a diff marker counts as indentation; a block
+// scalar header or a sequence as the value runs to the segment end
+{
+  for (const t of ["- name: DB_PASSWORD\n  value:\n  - a\n  - hunter2", "name: DB_PASSWORD\nvalue:\n- a\n- hunter2", "-- name: DB_PASSWORD\n-  value: |\n-    hunter2",
+    "-- name: DB_PASSWORD\n-  value: >-\n-    hunter2", "- name: DB_PASSWORD\n  value: |\n  hunter2", "- name: DB_PASSWORD\n  value: &a !!str |2\n    hunter2",
+    "-- name: DB_PASSWORD\n-  value: abc\n-    hunter2", "+- name: DB_PASSWORD\n+  value: abc\n+    hunter2", "- name: DB_PASSWORD\n  value: x\n  - hunter2"]) {
+    const x = redactText(t).text;
+    ok(`review e66a085: ${JSON.stringify(t)} raw value gone, not blocked`, !x.includes("hunter2") && residualSecrets(x).length === 0, x);
+    ok(`review e66a085: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
+  }
+  for (const t of ["- name: DB_PASSWORD\n  value: [REDACTED]\n  - hunter2", "- name: DB_PASSWORD\n  value: ok\n  - hunter2", "-- name: DB_PASSWORD\n-  value: ok\n-    hunter2"])
+    ok(`review e66a085: an accepted-looking value followed by a non-item "-" line blocks: ${JSON.stringify(t)}`, residualSecrets(t).length > 0);
+  for (const t of ["- name: DB_PASSWORD\n  value: ok\n- name: HOST\n  value: x", "-- name: DB_PASSWORD\n-  value: ok\n-- name: HOST"])
+    ok(`review e66a085: a real next item is still accepted: ${JSON.stringify(t)}`, residualSecrets(t).length === 0);
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
