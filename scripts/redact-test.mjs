@@ -117,7 +117,8 @@ for (const s of [`password: "ghp_${alnum(36)} and-the-rest"`, `api_key=sk-ant-${
   const x = r(s); ok(`r3-3: token plus extra masked whole: ${s.slice(0, 14)}`, !/and-the-rest|extra words/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
 }
 ok("r3-3: residual flags text after a mask inside a value", residualSecrets(`password: "[REDACTED:github_token] leftover"`).length > 0);
-ok("r3-3: residual accepts an exact mask", residualSecrets(`password: "[REDACTED:secret]"`).length === 0 && residualSecrets(`password=[REDACTED:secret], next`).length === 0);
+ok("r3-3: residual accepts an exact mask", residualSecrets(`password: "[REDACTED:secret]"`).length === 0 && residualSecrets(`password=[REDACTED:secret], next=1`).length === 0
+  && residualSecrets(`password=[REDACTED:secret], hunter2 more`).length > 0 && residualSecrets(`"password": "[REDACTED:secret]", free text`).length > 0);
 // Round 3, finding 4: triple-quoted values.
 for (const s of [`password = """multi\nline secret value"""`, `secret = '''abc def\nghi'''`]) {
   const x = r(s); ok(`r3-4: triple-quoted value masked: ${JSON.stringify(s.slice(0, 14))}`, !/multi|line secret|abc def|ghi/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
@@ -315,5 +316,22 @@ ok("residual: header line with text after a mask is flagged", residualSecrets({ 
   for (const w of ["handoffSourceInputsDigestValue", "getTaskContextForReviewerInput", "ApprovalPayloadDigestBinding", "REQUIRED_EXTERNAL_EFFECT_APPROVAL",
     "useEffectCleanupForWebSocket", "getElementsByTagNameForDocument", "scripts/blind-review-test.mjs"])
     ok(`entropy: identifier stays clean: ${w}`, residualSecrets({ s: w }).length === 0);
+}
+// Security review: bracket scan keeps its state after trailing text; quoted keys accept only structure or a next key;
+// mostly-letter random tokens with a few digits.
+for (const [s, raw] of [['tokens: [a], credentials: {\n pass: "hunter2"\n}', /hunter2/], ['{ password: [a], token: [\n "hunter2"\n] }', /hunter2/],
+  ['{"password": [1], free text hunter2}', /hunter2/], ['{"password": [1], "ok": 1}', null], ["{'password': ['a'],\n 'hunter2'}", /hunter2/],
+  ['"password": ["a"], next: "fine"', null]]) {
+  const x = redactText(s).text;
+  ok(`bracket state kept: ${JSON.stringify(s.slice(0, 26))}`, raw ? !raw.test(x) : /ok|fine/.test(x), x);
+}
+{
+  let seed = 11; const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  const L = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  const tokd = (n, d) => { const a = Array.from({ length: n }, () => L[Math.floor(rnd() * 52)]); for (let k = 0; k < d; k++) a[Math.floor(rnd() * n)] = String(Math.floor(rnd() * 10)); return a.join(""); };
+  let miss = 0; for (let k = 0; k < 2000; k++) if (!residualSecrets({ s: `tok ${tokd(24 + (k % 17), 1 + (k % 3))}` }).length) miss++;
+  ok("entropy: random tokens with 1-3 digits are flagged (≤1% missed)", miss <= 20, `missed ${miss}/2000`);
+  for (const w of ["handoffSourceInputsDigestValue2", "useEffectCleanupForWebSocketV3", "tmp/sentinel-acp21-probes/probe-e2e-b"])
+    ok(`entropy: identifier with digits stays clean: ${w}`, residualSecrets({ s: w }).length === 0);
 }
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

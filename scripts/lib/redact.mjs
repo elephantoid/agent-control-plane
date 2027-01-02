@@ -19,7 +19,12 @@ const SEP = String.raw`\\*["']?[ \t]*${OP}[ \t]*`;
 //   nothing on this line, so the next line; otherwise the rest of the line.
 const VALUE = String.raw`(?:"""[\s\S]*?"""|'''[\s\S]*?'''|(?<e>\\*)(?<q>["'])[\s\S]*?(?<!\\)\k<e>\k<q>|\\*["'][\s\S]*|\r?\n[ \t]*[^\r\n]+|[^\r\n]+)`;
 // Skip only a value that is exactly one mask: quoted with a matching close, or bare with nothing but a delimiter after it.
-const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>|\[REDACTED:[a-z_]+\][ \t]*(?=[,;}\]]|\r?\n|$))`;
+// After a mask, only structure may follow: close brackets, end of line, or a comma before a real next key
+// ("next": / next=). "mask, free text" or "mask; more" does not count as done, so it is masked on (fail closed).
+const NEXT_KEY = String.raw`(?:\\*["'][^"'\n]*["']\\*[ \t]*(?::|=)|[A-Za-z_][A-Za-z0-9_.-]*[ \t]*(?::|=))`;
+// a comma at the end of a line also needs the next line to start with a key or a close bracket
+const AFTER = String.raw`(?=[ \t}\]]*(?:\r?\n|$)|[ \t}\]]*,[ \t]*(?:$|${NEXT_KEY}|\r?\n[ \t]*(?:[}\]]|${NEXT_KEY})))`;
+const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>${AFTER}|\[REDACTED:[a-z_]+\][ \t]*${AFTER})`;
 const NOT_DONE = String.raw`(?![ \t]*${MASKED})`; // [ \t]* so SEP cannot backtrack a space to dodge it
 const SENSITIVE_KEY = new RegExp(WORDS, "i"); // object keys: unanchored (userPassword, tokenValue, 비밀번호_확인)
 const MASK = "[REDACTED:secret]";
@@ -109,7 +114,9 @@ const score = (a) => { let n = 0; for (let i = 1; i < a.length; i++) { const p =
 const up = (c) => c >= "A" && c <= "Z", lo = (c) => c >= "a" && c <= "z";
 const badUpper = (a) => { let n = 0; for (let i = 0; i < a.length; i++) if (up(a[i]) && !lo(a[i + 1] ?? "") && !(up(a[i + 1] ?? "") && lo(a[i + 2] ?? ""))) n++; return n / a.length; };
 const vowels = (a) => (a.match(/[aeiou]/gi) ?? []).length / a.length;
-const random = (w) => score(w) >= 0.3 || (/^[A-Za-z]+$/.test(w) && ((/[a-z]/.test(w) && /[A-Z]/.test(w) && badUpper(w) >= 0.1) || vowels(w) < 0.2));
+// Applied to the window's letters when digits are at most a fifth of it (random tokens with a few digits).
+const lettersRandom = (l) => (/[a-z]/.test(l) && /[A-Z]/.test(l) && badUpper(l) >= 0.1) || vowels(l) < 0.2;
+const random = (w) => { if (score(w) >= 0.3) return true; const l = w.replace(/[^A-Za-z]/g, ""); return l.length >= w.length * 0.8 && l.length >= 12 && lettersRandom(l); };
 export function looksRandom(run) {
   const a = String(run).replace(/[^A-Za-z0-9]/g, "");
   if (a.length < 16) return false;
@@ -144,6 +151,8 @@ function maskBlockScalars(text, counts) {
 // over several lines): mask through the matching close bracket, counting nested brackets outside quotes; if it never
 // closes, to the end of the string. Scanned by hand, because a regex cannot balance brackets.
 const BRACKET_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY}|(?:proxy-)?authorization|(?:set-)?cookie)${SEP}(?=[\[{])`, "gi");
+const REST_OK = new RegExp(String.raw`^${AFTER}`);
+const LINE_START_OK = new RegExp(String.raw`^[ \t]*(?:[}\]]|$|${NEXT_KEY})`);
 function maskBracketValues(text, counts) {
   let out = "", last = 0;
   BRACKET_KEY.lastIndex = 0;
@@ -151,21 +160,25 @@ function maskBracketValues(text, counts) {
     const start = m.index + m[0].length;
     if (start < last) continue;
     const stack = [], pair = { "]": "[", "}": "{" };
-    let q = null, i = start;
+    let q = null, i = start, closed = false;
+    // One state machine for the value and for anything after it: the value ends at its matching close when only
+    // structure or a real next key follows; otherwise masking goes on, and may stop only at a newline with no open
+    // bracket or quote (an opener later on the line is masked through its own close). Unclosed: to the end.
     for (; i < text.length; i++) {
       const c = text[i];
       if (q) { if (c === "\\") i++; else if (c === q) q = null; continue; }
+      if (closed && !stack.length && c === "\n" && LINE_START_OK.test(text.slice(i + 1))) break; // next line is a key/close
       if (c === '"' || c === "'") q = c;
       else if (c === "[" || c === "{") stack.push(c);
-      else if ((c === "]" || c === "}") && stack[stack.length - 1] === pair[c]) { stack.pop(); if (!stack.length) { i++; break; } }
+      else if ((c === "]" || c === "}") && stack[stack.length - 1] === pair[c]) {
+        stack.pop();
+        if (!stack.length && !closed) {
+          if (REST_OK.test(text.slice(i + 1))) { i++; break; }
+          closed = true; // trailing text: keep masking
+        }
+      }
       // a close bracket of the wrong type is value text, not the end (keeps masking)
     }
-    // After the close, the rest of the line must be structure only; otherwise the value goes on (password: [Ab],hunter2).
-    // A quoted (JSON-style) key may be followed by ", next": a comma or close bracket ends it; an unquoted key may not.
-    const eol = text.indexOf("\n", i) < 0 ? text.length : text.indexOf("\n", i);
-    const rest = text.slice(i, eol).replace(/\r$/, "");
-    const quoted = /["']\\*[ \t]*(?::=|={1,3}>?|=>|:)[ \t]*$/.test(m[0]);
-    if (quoted ? !/^[ \t]*(?:[,}\]]|$)/.test(rest) : !/^[ \t\]},]*$/.test(rest)) i = eol;
     out += text.slice(last, start) + MASK; last = i; counts.secret = (counts.secret ?? 0) + 1;
     BRACKET_KEY.lastIndex = i;
   }
