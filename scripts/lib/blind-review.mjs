@@ -77,12 +77,31 @@ export function keepQuoted(findings, input) {
   return { kept, dropped: all.length - kept.length };
 }
 
-// Step 4b end to end, before anything is sent: whitelist → "원자료 없음" check → mask → residual-secret check.
-// Returns { ok, reason, input, redactions, redacted_total }; reason is the "2차 리뷰 없음" text when ok is false.
+// Input limit (Atlas decision 2027-01-02), checked before masking, in UTF-8 bytes (not characters): every string the
+// reviewer input holds before masking (topic, work order, rules, the owner brief and each input result, including keys
+// and numbers inside results), summed. Masking is quadratic on its worst input (a keyword repeated with no separator),
+// so a larger input is not masked at all and nothing is sent ("입력 과대", fail closed). The value is the size at which
+// that worst input still masks in under half a second per pass (redactText, residualSecrets); measurements are in
+// docs/acp-mailbox-mac-routine.md ("입력 상한").
+export const MAX_INPUT_BYTES = 12 * 1024;
+export function inputBytes(v) {
+  if (typeof v === "string") return Buffer.byteLength(v, "utf8");
+  if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return Buffer.byteLength(String(v), "utf8");
+  if (Array.isArray(v)) return v.reduce((n, x) => n + inputBytes(x), 0);
+  if (v && typeof v === "object") return Object.entries(v).reduce((n, [k, x]) => n + Buffer.byteLength(k, "utf8") + inputBytes(x), 0);
+  return 0;
+}
+// the reviewer input's own field names (topic, work_order, rules, inputs, step, from, result) are structure, not input
+const rawBytes = (raw) => inputBytes([raw.topic, raw.work_order, raw.rules, ...raw.inputs.map((x) => [x.step, x.from, x.result])]);
+
+// Step 4b end to end, before anything is sent: whitelist → "원자료 없음" check → input limit → mask → residual-secret check.
+// Returns { ok, reason, input, redactions, redacted_total, input_bytes }; reason is the "2차 리뷰 없음" text when ok is false.
 export function prepareReview(task, opts = {}) {
   const raw = reviewerInput(task, opts);
   if (isHandoff(task) && raw.inputs.length === 0) return { ok: false, reason: "원자료 없음", input: null, redactions: {}, redacted_total: 0 };
+  const bytes = rawBytes(raw), limit = MAX_INPUT_BYTES; // fixed: no caller can raise it
+  if (bytes > limit) return { ok: false, reason: "입력 과대", input: null, redactions: {}, redacted_total: 0, input_bytes: bytes, limit };
   const { value, counts, total } = redactDeep(raw);
-  if (residualSecrets(value).length) return { ok: false, reason: "비밀 제거 실패", input: null, redactions: counts, redacted_total: total };
-  return { ok: true, reason: null, input: value, redactions: counts, redacted_total: total };
+  if (residualSecrets(value).length) return { ok: false, reason: "비밀 제거 실패", input: null, redactions: counts, redacted_total: total, input_bytes: bytes };
+  return { ok: true, reason: null, input: value, redactions: counts, redacted_total: total, input_bytes: bytes };
 }

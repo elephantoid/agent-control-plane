@@ -51,7 +51,7 @@ R=/Users/elefunt/code/agent-control-plane/scripts/blind-review.mjs, I=/Users/ele
    - 발견마다 근거가 된 원자료 구절을 12자 이상 그대로 인용한다. 인용할 수 없는 발견은 적지 않는다.
 4b. 2차 blind 리뷰. brief_origin 이 agent_handoff 이거나, 결론이 결과의 핵심인 분석 작업에만 붙인다. 단순 확인·연결 점검에는 붙이지 않는다.
    - claim_task 결과 JSON 을 Write 도구로 I/claim-<task_id>.json 에 그대로 쓴다(<task_id> 는 2단계의 task_id). 셸(heredoc, echo, 명령 인자)로는 절대 넘기지 않는다: 제안 에이전트가 쓴 글 안의 $(…) 가 실행될 수 있다.
-   - node R prepare <task_id> 를 실행한다. R 이 inbox 가 0700 인지 확인하고(아니면 "inbox 권한"으로 멈춘다), claim-<task_id>.json 을 읽자마자 지우고, 리뷰어 입력을 만든다(허용 목록, 에이전트 결과 제외, 개인정보·비밀 가리기, 남은 비밀 검사). 결과 JSON 의 ok 가 false 면 리뷰어를 부르지 않고 "2차 리뷰 없음: <reason>"(예: 원자료 없음, 비밀 제거 실패)을 적고 4c 를 건너뛴다. ok 면 redacted_total 을 "가린 항목: <n>건"으로 적고 dir 을 기억한다.
+   - node R prepare <task_id> 를 실행한다. R 이 inbox 가 0700 인지 확인하고(아니면 "inbox 권한"으로 멈춘다), claim-<task_id>.json 을 읽자마자 지우고, 리뷰어 입력을 만든다(허용 목록, 에이전트 결과 제외, 개인정보·비밀 가리기, 남은 비밀 검사). 결과 JSON 의 ok 가 false 면 리뷰어를 부르지 않고 "2차 리뷰 없음: <reason>"(예: 원자료 없음, 입력 과대, 비밀 제거 실패)을 적고 4c 를 건너뛴다. ok 면 redacted_total 을 "가린 항목: <n>건"으로 적고 dir 을 기억한다.
    - 내 1차 결과를 확정하고, 발견 목록을 [{"claim":..., "quote":...}] 형태로 Write 도구로 I/first-<task_id>.json 에 쓴다. 이 뒤로 1차 결과를 고치지 않는다.
    - node R review <task_id> <dir> 를 실행한다(작업당 1회, 재시도 없음). R 이 first-<task_id>.json 을 먼저 읽고 지운 뒤 리뷰어를 부르고, 양쪽 인용을 리뷰어가 받은 원자료와 맞춰 본다. 리뷰어 입력 파일은 내가 고치거나 덧붙이지 않는다. 내 결과, 초안, 메모는 리뷰어에게 주지 않는다.
      ok 가 false 면 "2차 리뷰 없음: <reason>"(실패, role 없음, 한도, 빈 출력, Claude 폴백, 형식 오류, 1차 결과 없음)을 적는다. 이때도 first.kept 는 1차 결과로 쓴다.
@@ -91,6 +91,24 @@ R=/Users/elefunt/code/agent-control-plane/scripts/blind-review.mjs, I=/Users/ele
 `scripts/blind-review.mjs`(`scripts/lib/blind-review.mjs`, `scripts/lib/redact.mjs`):
 
 - **리뷰어 입력**은 위 표의 허용 목록으로 만든다(`reviewerInput`). 원자료가 한 줄도 없으면 보내지 않는다("원자료 없음").
+- **입력 상한(Atlas 결정 2027-01-02): 12 KiB = 12,288 바이트.** 가리기 전 리뷰어 입력의 모든 글(주제, 작업 지시, rules, 오너 brief, 각 입력 결과; 결과 안의 키와 숫자 포함)을 UTF-8 바이트로 더한 값이다(`MAX_INPUT_BYTES`, `inputBytes`). 문자 수가 아니다. 한글 한 글자는 3바이트라 한글만이면 4,096자가 상한이다. 넘으면 가리기를 돌리지 않고 아무것도 보내지 않는다("2차 리뷰 없음: 입력 과대", fail closed). prepare 결과에 `input_bytes`와 `limit`이 찍힌다. 값은 호출자가 바꿀 수 없다.
+  - 근거: 가리기(`redactText`)와 잔존 검사(`residualSecrets`)는 최악 입력에서 크기의 제곱으로 느려진다. 최악 입력은 구분자 없이 키워드를 반복한 글이다(`pwdpwd…`가 가장 느리다. `password…`, `apikey…`, `<password…`, `secret_key…`, `token…`도 쟀다). 제곱 시간 자체는 고치지 않았다. 기준은 "상한 크기의 최악 입력이 각 단계 0.5초 안"이다. 느린 머신에서도 테스트의 1초 기준을 넘지 않도록 두 배 여유를 둔 것이다. 64 KiB는 약 7초라 쓸 수 없다.
+  - 실측(이 Mac, 패턴별 최댓값, 2회 중 빠른 값; 48·64 KiB는 1회):
+
+    | 크기 | redactText | residualSecrets |
+    |---|---|---|
+    | 4 KiB | 28 ms | 21 ms |
+    | 8 KiB | 114 ms | 86 ms |
+    | **12 KiB (상한)** | **246 ms** | **182 ms** |
+    | 16 KiB | 468 ms | 325 ms |
+    | 20 KiB | 695 ms | 520 ms |
+    | 24 KiB | 1,026 ms | 714 ms |
+    | 32 KiB | 1,685 ms | 1,361 ms |
+    | 48 KiB | 4,016 ms | 2,774 ms |
+    | 64 KiB | 6,679 ms | 4,952 ms |
+
+    16 KiB도 0.5초 안이지만 여유가 거의 없어(468 ms) 12 KiB로 정했다. `prepareReview` 전체(가리기 + 잔존 검사)는 상한 크기의 최악 입력에서 약 0.46초다. 테스트(`scripts/blind-review-test.mjs`)는 상한보다 1바이트 작은 최악 입력 네 종에서 두 단계가 각각 1초 안인지 본다. 상한과 같은 입력은 통과하고 1바이트 큰 입력은 막힌다. 한글 입력도 바이트로 센다.
+  - 영향: 긴 로그나 도구 출력이 붙은 task는 2차 리뷰 없이 끝난다. 제곱 시간을 고치면 상한을 올릴 수 있다.
 - **가리기:** 비밀은 개인키, webhook URL(Slack·Discord·Teams), `Authorization`·`Cookie`·`Set-Cookie` 헤더, AWS 키와 secret, GitHub·GitLab·Slack·Google·OpenAI·Anthropic·Stripe·npm·HuggingFace·SendGrid 토큰, JWT, ACP `agt_`·`own_`·`run_`·`lse_` 토큰, Bearer, 자격증명 URL, URL의 `key=`·`token=`·`sig=`·`X-Amz-*` 값, `password=`·`"client_secret": "…"`·YAML 블록 값(공백이 든 값은 값 전체), 24자 이상 hex와 UUID다. 개인정보는 이메일(`[at]` 표기 포함), 전화(대표번호 1588-…, 전각 하이픈·공백 변형 포함), 주소(시·도 생략, 동·호수 포함), 주민번호(공백 변형 포함), 계좌·카드 번호, 여권번호다. 모두 `[REDACTED:<종류>]`로 바꾼다.
 - **정규화와 이름:** 가리기 전에 NFKC로 정규화한다(전각 숫자·`＠`·전각 하이픈 → ASCII). 라틴 글자와 섞인 키릴·그리스 닮은꼴도 라틴으로 바꾼다(`раssword` → `password`, 한 낱말 안에 두 문자가 섞였을 때만). 민감 키 이름은 "민감 낱말 목록 + 무해 예외"로 판정한다(모든 키를 민감으로 보는 것은 아니다. 목록 밖 낱말만 있는 키는 통과한다). 값의 엔트로피와 상관없이 가린다.
   - **하나의 비밀 키워드 집합**(`redact.mjs`의 `LONG_WORDS`·`HEAD_WORDS`)을 key=value 글, JSON·YAML, 객체 키, 잔존 검사, 문장형 규칙이 모두 같이 쓴다. 띄어쓰기·`_`·`.`·`-`, 대소문자, 한영 혼합을 허용한다(`비밀 번호`, `pass_word`, `API 키`, `DB password`).

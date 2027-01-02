@@ -127,7 +127,8 @@ if (cmd === "prepare") {
   if (!task || typeof task !== "object") out({ ok: false, reason: "실패", detail: "claim JSON missing or unreadable", swept: swept.length });
   if (String(task.id ?? "") !== id) out({ ok: false, reason: "실패", detail: "claim is for another task", swept: swept.length });
   const r = prepareReview(task);
-  if (!r.ok) out({ ok: false, reason: r.reason, redacted_total: r.redacted_total, redactions: r.redactions, swept: swept.length });
+  if (!r.ok) out({ ok: false, reason: r.reason, redacted_total: r.redacted_total, redactions: r.redactions, swept: swept.length,
+    ...(r.input_bytes != null ? { input_bytes: r.input_bytes } : {}), ...(r.limit != null ? { limit: r.limit } : {}) });
   const dir = mkdtempSync(join(realpathSync(tmpdir()), "acp-blind-"));
   chmodSync(dir, 0o700);
   writeFileSync(join(dir, MARK), id, { mode: 0o600 });

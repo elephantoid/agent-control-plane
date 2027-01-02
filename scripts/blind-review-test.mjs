@@ -2,7 +2,8 @@
 // Canary check for the blind reviewer input: fake claim_task payloads (shape of agentClaim in cloud/src/index.ts)
 // carry a marker in every proposal/conclusion field; none of it may reach the reviewer. Offline, no ACP server.
 // Usage: node scripts/blind-review-test.mjs
-import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted, prepareReview } from "./lib/blind-review.mjs";
+import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted, prepareReview, MAX_INPUT_BYTES, inputBytes } from "./lib/blind-review.mjs";
+import { redactText, residualSecrets } from "./lib/redact.mjs";
 const CANARY = "CANARY-PROPOSAL-7f3", FIRST = "CANARY-FIRST-PASS-7f3", LEASE = "lse_CANARY_LEASE";
 let pass = 0, fail = 0;
 const ok = (name, cond) => { cond ? pass++ : fail++; if (!cond) console.log("FAIL ", name); };
@@ -115,6 +116,39 @@ ok("prepare: residual secret → 비밀 제거 실패, nothing to send", !leak.o
 const opaque = prepareReview({ ...planner, inputs: [{ step: "c", from: "scout", result: "blob " + Buffer.from("x-secret: hunter2hunter2hunter2").toString("base64") }] });
 ok("prepare: unknown high-entropy blob → 비밀 제거 실패 (fail closed)", !opaque.ok && opaque.reason === "비밀 제거 실패");
 
+// Input limit (Atlas 2027-01-02): UTF-8 bytes of the raw reviewer input, checked before masking; over it nothing is
+// masked or sent ("입력 과대"). title "t" is 1 byte, so a brief of LIMIT-1 bytes is exactly at the limit.
+{
+  const L = MAX_INPUT_BYTES, task = (brief, inputs = []) => ({ id: "tsk_lim", title: "t", args: { brief }, rules: "", inputs });
+  ok("limit: a fixed 12 KiB", L === 12 * 1024);
+  const at = prepareReview(task("a".repeat(L - 1))), over = prepareReview(task("a".repeat(L)));
+  ok("limit: input equal to the limit passes", at.ok === true && at.input_bytes === L, JSON.stringify({ ok: at.ok, b: at.input_bytes }));
+  ok("limit: one byte over → 입력 과대, nothing masked or sent", over.ok === false && over.reason === "입력 과대" && over.input === null
+    && over.redacted_total === 0 && over.input_bytes === L + 1 && over.limit === L);
+  // multibyte: 가 is 3 bytes, so 4095×가 + "ab" + title = L bytes in 4098 characters (a third of the limit in characters)
+  const ko = "가".repeat(4095) + "ab";
+  ok("limit: Korean counted in bytes, equal passes", Buffer.byteLength(ko) + 1 === L && ko.length === 4097 && prepareReview(task(ko)).ok === true);
+  const ko1 = "가".repeat(4096); // 12288 bytes + title = L + 1
+  ok("limit: Korean one byte over is 입력 과대 (by bytes, not characters)", Buffer.byteLength(ko1) + 1 === L + 1 && ko1.length < L
+    && prepareReview(task(ko1)).reason === "입력 과대");
+  ok("limit: 4097×가 (4097 characters, 12291 bytes) is over", prepareReview(task("가".repeat(4097))).reason === "입력 과대");
+  // every raw string counts: input results (with keys and numbers), step/from, topic, rules; a secret over the limit is
+  // never masked and never returned
+  const big = prepareReview(task("", [{ step: "s", from: "f", result: { text: "x".repeat(L), password: "hunter2hunter2" } }]));
+  ok("limit: input results count; over-limit output holds no raw material", big.reason === "입력 과대" && !JSON.stringify(big).includes("hunter2"));
+  ok("limit: inputBytes counts keys, numbers and multibyte text", inputBytes({ ab: "가", n: 12 }) === 2 + 3 + 1 + 2);
+  const split = task("a".repeat(L - 10), [{ step: "s", from: "f", result: { k: "12345" } }]); // 1 + L-10 + 1 + 1 + 1 + 5 = L - 1
+  ok("limit: a split input just under the limit passes", prepareReview(split).ok === true && prepareReview(split).input_bytes === L - 1);
+  // the worst masking input (a keyword repeated with no separator) just under the limit: each pass well under 1 s
+  // (the limit was chosen so it measures under 0.5 s; docs "입력 상한"), so a slow machine still passes
+  for (const [name, w] of [["pwd", "pwd"], ["password", "password"], ["apikey", "apikey"], ["<password", "<password"]]) {
+    const v = w.repeat(L).slice(0, L - 1);
+    let t0 = performance.now(); redactText(v); const tr = performance.now() - t0;
+    t0 = performance.now(); residualSecrets(v); const ts = performance.now() - t0;
+    ok(`limit: worst input ${name}×, ${L - 1} bytes: redactText ${tr.toFixed(0)} ms and residualSecrets ${ts.toFixed(0)} ms each < 1000 ms`, tr < 1000 && ts < 1000);
+  }
+}
+
 // Quotes are checked against the masked material; a first-pass quote of PII matches once masked, a mask alone does not.
 ok("quote: masked quote matches masked material", quoteFound("RAW-OK 로그 담당자 연락처 [REDACTED:email]", pr.input));
 ok("quote: raw PII quote matches masked material", quoteFound("RAW-OK 로그 담당자 연락처 kim@example.com", pr.input));
@@ -198,6 +232,12 @@ process.stdout.write(JSON.stringify(process.env.STUB_OUT ? JSON.parse(process.en
   const p2 = cli(["prepare", T]);
   ok("CLI prepare: residual secret → 비밀 제거 실패, no folder, claim consumed", p2.ok === false && p2.reason === "비밀 제거 실패" && !p2.dir
     && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpBefore && !fs.existsSync(`${inbox}/claim-${T}.json`));
+  const callsBig = calls().length, tmpBig = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length;
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, handoff_source: { ...secretSource, inputs: [{ kind: "tool", result: "가".repeat(MAX_INPUT_BYTES / 3) + " password: hunter2hunter2" }] } } }));
+  const pBig = cli(["prepare", T]);
+  ok("CLI prepare: over the input limit → 입력 과대, no folder, no reviewer call, claim consumed", pBig.ok === false && pBig.reason === "입력 과대" && !pBig.dir
+    && pBig.input_bytes > MAX_INPUT_BYTES && pBig.limit === MAX_INPUT_BYTES && calls().length === callsBig && !JSON.stringify(pBig).includes("hunter2")
+    && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpBig && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(pBig));
   fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, id: "tsk_zzz" } }));
   ok("CLI prepare: claim for another task id → 실패, consumed", cli(["prepare", T]).detail === "claim is for another task" && !fs.existsSync(`${inbox}/claim-${T}.json`));
   fs.writeFileSync(`${inbox}/claim-tsk_fake1.json`, JSON.stringify({ task: { ...handoff, id: "tsk_fake1" } }));
