@@ -1021,8 +1021,15 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ["unclosed fence", "```json\n{\"meta\":{\"columns\":[\"password\"]},\"data\":[[\"hunter2zq\"]]}\n"],
     ["fenced NDJSON", "```\n{\"meta\":{\"columns\":[\"password\"]}}\n{\"data\":[[\"hunter2zq\"]]}\n```"],
     ["JSON mid-sentence", "결과는 {\"meta\":{\"columns\":[\"password\"]},\"data\":[[\"hunter2zq\"]]} 입니다"],
+    // third review: no failure cap that stops the scan, all spans of a string one group whatever separates them
+    ["70 [INFO] lines before JSON", "[INFO] started\n".repeat(70) + '{"meta":{"columns":["password"]},"data":[["hunter2zq"]]}'],
+    ["70 markdown links before JSON", "see [docs](http://x) and [more] ".repeat(70) + '\n{"meta":{"columns":["password"]},"data":[["hunter2zq"]]}'],
+    ["truncated result", '{"columns":["user","password"],"rows":[["alice","hunter2zq"]'],
+    ["columns:/rows: lines", 'columns: ["user","password"]\nrows: ["alice","hunter2zq"]'],
+    ["timestamp-prefixed NDJSON", '2027-01-02T00:00:00Z {"columns":["user","password"]}\n2027-01-02T00:00:01Z ["alice","hunter2zq"]'],
     ["indented JSON in text", "응답:\n{\n \"meta\": {\"columns\": [\"password\"]},\n \"data\": [[\"hunter2zq\"]]\n}\n끝"],
   ]) for (const [mode, x] of modes(v)) { const r = send(x); ok(`label rule review: ${name}/${mode} masked, not blocked`, r.ok && !JSON.stringify(r.input).includes("hunter2zq"), JSON.stringify(r.reason ?? r.input?.inputs[0].result).slice(0, 200)); }
+  { const r = send("[".repeat(6000)); ok("JSON scan over its work budget → 입력 과대, nothing sent (not a silent stop)", r.ok === false && r.reason === "입력 과대" && r.input === null, JSON.stringify(r.reason)); }
   ok("pair: a name field that is a mask names nothing", residualSecrets({ Key: "[REDACTED:secret]", Value: "prod" }).length === 0);
 }
 

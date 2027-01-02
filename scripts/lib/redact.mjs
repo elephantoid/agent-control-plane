@@ -689,35 +689,38 @@ function jsonOf(s) { // a JSON object or array, or undefined
     for (const z of Object.values(y)) if (z && typeof z === "object") stack.push([z, d + 1]); }
   return x;
 }
-// JSON inside a longer text (a fenced block, NDJSON lines, a value mid-sentence, an indented reply): one linear scan
-// for balanced {…}/[…] spans outside JSON strings; a span that does not parse is retried one character later, at most
-// JSON_RETRIES times (the scan stays linear-bounded on "[[[[…" or prose brackets). Spans with only whitespace or
-// commas between them are one group, masked as one array, so a header line makes the rows after it hot
-// (["user","password"]\n["alice","x"]). Returns [[start, end], …] spans and the group's value (one span: its value).
-const JSON_RETRIES = 64;
+// JSON inside a longer text (a fenced block, NDJSON lines, a value mid-sentence, an indented reply, a truncated
+// result): one scan for balanced {…}/[…] spans outside JSON strings. An opener counts only if what follows can start
+// JSON ("[INFO]", "[docs](…)" cost nothing); a candidate that does not close or parse is retried one character later.
+// No failure cap (a cap would silently stop the scan and let later JSON through): the budget is total characters
+// scanned, JSON_WORK × the text length, and running out throws INPUT_DEPTH-coded (prepareReview: "입력 과대",
+// nothing sent) instead of skipping the rest. All spans of one string are one group, masked and checked as one array
+// whatever text separates them (NDJSON, "columns: […]\nrows: […]", timestamp prefixes, the inner arrays of a
+// truncated result), so a header in one span makes the rows in another hot.
+const JSON_WORK = 64;
+const JSON_START = /^\s*(?:["{}\[\]\-0-9]|true\b|false\b|null\b)/;
 function jsonSpans(s) {
-  const spans = []; let fails = 0;
+  const spans = []; let work = 0; const budget = JSON_WORK * s.length + 4096;
   for (let i = 0; i < s.length; i++) {
-    if (s[i] !== "{" && s[i] !== "[") continue;
-    let d = 0, str = false, end = -1;
-    for (let k = i; k < s.length; k++) {
+    if ((s[i] !== "{" && s[i] !== "[") || !JSON_START.test(s.slice(i + 1, i + 8)) || (s[i] === "{" && !/^\s*["}]/.test(s.slice(i + 1, i + 8)))) continue;
+    let d = 0, str = false, end = -1, k = i;
+    for (; k < s.length; k++) {
       const c = s[k];
       if (str) { if (c === "\\") k++; else if (c === '"') str = false; else if (c === "\n") break; continue; }
       if (c === '"') str = true; else if (c === "{" || c === "[") d++; else if (c === "}" || c === "]") { if (--d === 0) { end = k + 1; break; } }
     }
+    work += k - i + 1;
+    if (work > budget) throw Object.assign(new RangeError("JSON scan over budget"), { code: "INPUT_DEPTH" });
     const v = end > 0 ? jsonOf(s.slice(i, end)) : undefined;
-    if (v === undefined) { if (++fails > JSON_RETRIES) break; continue; }
+    if (v === undefined) continue;
     spans.push([i, end, v]); i = end - 1;
   }
   return spans;
 }
 function jsonRegions(s) {
-  const spans = jsonSpans(s), groups = [];
-  for (const sp of spans) {
-    const g = groups[groups.length - 1];
-    if (g && /^[\s,]*$/.test(s.slice(g.spans[g.spans.length - 1][1], sp[0]))) g.spans.push(sp); else groups.push({ spans: [sp] });
-  }
-  return groups.map((g) => ({ spans: g.spans.map(([a, e]) => [a, e]), value: g.spans.length === 1 ? g.spans[0][2] : g.spans.map((x) => x[2]) }));
+  const spans = jsonSpans(s);
+  if (!spans.length) return [];
+  return [{ spans: spans.map(([a, e]) => [a, e]), value: spans.length === 1 ? spans[0][2] : spans.map((x) => x[2]) }];
 }
 const indentOfJson = (s) => { const m = /\n([ \t]+)["\[{\]}]/.exec(s); return m ? m[1] : /\n/.test(s) ? 0 : undefined; };
 export const RULES = [
