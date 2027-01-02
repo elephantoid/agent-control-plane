@@ -725,26 +725,52 @@ function jsonSpans(s) {
     work += k - i + 1;
     if (work > budget) throw Object.assign(new RangeError("JSON scan over budget"), { code: "INPUT_DEPTH" });
     let v = end > 0 ? jsonOf(s.slice(i, end)) : undefined;
-    if (v === undefined && end < 0 && !cut && k >= s.length) { v = repairTail(s.slice(i), str, open); if (v !== undefined) end = s.length; }
+    let fixed = false;
+    if (v === undefined && end < 0 && cut) { // a newline inside a string: a truncation marker after a cut value
+      const w = repairTail(s.slice(i, k), true, open); if (w !== undefined) { spans.push([i, k, w, true]); i = k - 1; continue; }
+    }
+    if (v === undefined && end < 0 && !cut && k >= s.length) {
+      v = repairTail(s.slice(i), str, open);
+      if (v === undefined) { spans.tail = i; break; } // unrepairable to the end of the text: masked whole
+      end = s.length; fixed = true;
+    }
     if (v === undefined) continue;
-    spans.push([i, end, v]); i = end - 1;
+    spans.push([i, end, v, fixed]); i = end - 1;
   }
   return spans;
 }
-// a result cut off mid-value ({"columns":[…],"rows":[["alice","hunt): close the open string and brackets (dropping a
-// dangling comma, colon or partial key) and parse that, so the cut row is masked with the rest
-function repairTail(t, inStr, open) {
-  const close = open.slice().reverse().map((c) => (c === "{" ? "}" : "]")).join("");
-  const body = inStr ? t + '"' : t;
-  for (const x of [body, body.replace(/[\s,]+$/, ""), body.replace(/[\s,]+$/, "") + ":null", body.replace(/,?\s*"[^"]*"\s*:?\s*$/, "")]) {
-    const v = jsonOf(x + close); if (v !== undefined) return v;
-  }
+// a result cut off mid-value ({"columns":[…],"rows":[["alice","hunt): close the open string (after dropping an
+// incomplete escape: \\, \\u00) and brackets, dropping a dangling comma or, inside an object, a partial key, and parse
+// that. A repaired span is always rewritten from the parsed value, so text a repair discarded is never sent; a tail
+// that no repair parses is masked whole, from its opener to the end of the original text
+function repairTail(t, inStr, open) { // linear scans only (no $-anchored regex over a long tail); tried once per string
+  const close = open.slice().reverse().map((c) => (c === "{" ? "}" : "]")).join(""), inObj = open[open.length - 1] === "{";
+  const WS = " \t\r\n";
+  const back = (x, e, set) => { while (e > 0 && set.includes(x[e - 1])) e--; return e; };
+  const stripEsc = (x) => { let n = 0; while (n < x.length && x[x.length - 1 - n] === "\\") n++; if (n % 2) return x.slice(0, -1);
+    const m = /\\u[0-9a-fA-F]{0,3}$/.exec(x.slice(-6)); return m ? x.slice(0, x.length - m[0].length) : x; };
+  const bodies = inStr ? [t + '"', stripEsc(t) + '"'] : [t];
+  const cands = function* (body) {
+    yield body;
+    const e = back(body, body.length, WS + ","); const trim = body.slice(0, e); yield trim; yield trim + ":null";
+    // a cut literal or number (tru, fals, nul, 12., -): drop the partial token
+    let k = e; while (k > 0 && /[A-Za-z0-9.+\-]/.test(body[k - 1])) k--;
+    if (k < e) { const p = back(body, k, WS), c = body[p - 1]; if (c === ":" ) yield body.slice(0, p) + "null"; else if (c === "," || c === "[") yield body.slice(0, c === "," ? p - 1 : p); }
+    // inside an object, a partial key: drop it (and the comma before it)
+    if (inObj) { let q = back(body, back(body, e, ":"), WS);
+      if (body[q - 1] === '"') { q--; while (q > 0 && !(body[q - 1] === '"' && body[q - 2] !== "\\")) q--; q--; const p = back(body, q, WS);
+        if (body[p - 1] === ",") yield body.slice(0, p - 1); else if (body[p - 1] === "{") yield body.slice(0, p); } }
+  };
+  // a mask the text rules left bare where a JSON value was ("value":[REDACTED:secret]) is read as that string
+  const quoted = (x) => x.replace(/(?<!["\w])\[REDACTED(?::[a-z_]+)?\](?!["\w])/g, '"$&"');
+  for (const body of bodies) for (const x of cands(body)) { const v = jsonOf(x + close) ?? jsonOf(quoted(x) + close); if (v !== undefined) return v; }
   return undefined;
 }
 function jsonRegions(s) {
-  const spans = jsonSpans(s);
-  if (!spans.length) return [];
-  return [{ spans: spans.map(([a, e]) => [a, e]), value: spans.length === 1 ? spans[0][2] : spans.map((x) => x[2]) }];
+  const spans = jsonSpans(s), out = [];
+  if (spans.length) out.push({ spans: spans.map(([a, e]) => [a, e]), value: spans.length === 1 ? spans[0][2] : spans.map((x) => x[2]), fixed: spans.some((x) => x[3]) });
+  if (spans.tail !== undefined) out.tail = spans.tail;
+  return out;
 }
 const indentOfJson = (s) => { const m = /\n([ \t]+)["\[{\]}]/.exec(s); return m ? m[1] : /\n/.test(s) ? 0 : undefined; };
 export const RULES = [
@@ -978,8 +1004,9 @@ export function redactDeep(v, roots = [[]]) {
   const add = (c) => { for (const [k, n] of Object.entries(c)) counts[k] = (counts[k] ?? 0) + n; };
   const text = (x) => {
     const regions = jsonRegions(x), edits = [];
+    if (regions.tail !== undefined) edits.push([regions.tail, x.length, hit()]);
     for (const g of regions) {
-      const r = redactDeep(g.value); if (!r.total) continue;
+      const r = redactDeep(g.value); if (!r.total && !g.fixed) continue;
       add(r.counts); const vals = g.spans.length === 1 ? [r.value] : r.value;
       g.spans.forEach(([a, e], i) => edits.push([a, e, JSON.stringify(vals[i], null, indentOfJson(x.slice(a, e)) || undefined)]));
     }
@@ -987,9 +1014,9 @@ export function redactDeep(v, roots = [[]]) {
     const r = redactText(x); add(r.counts); x = r.text;
     // the text rules can mask a name field inside JSON text ("Key":"Environment"); run the structural rules once more
     // on the result, so the pair safety net masks its value instead of the residual check blocking it
-    const again = [];
-    for (const g of jsonRegions(x)) {
-      const q = redactDeep(g.value); if (!q.total) continue;
+    const again = [], rg = jsonRegions(x); // no tail masking here: the text rules' own masks can unbalance quotes
+    for (const g of rg) {
+      const q = redactDeep(g.value); if (!q.total && !g.fixed) continue;
       add(q.counts); const vals = g.spans.length === 1 ? [q.value] : q.value;
       g.spans.forEach(([a, e], i) => again.push([a, e, JSON.stringify(vals[i], null, indentOfJson(x.slice(a, e)) || undefined)]));
     }
@@ -1039,7 +1066,10 @@ export function residualSecrets(v, roots = [[]]) {
     for (const re of RESIDUAL) if (re.test(s)) found.add(String(re));
     if (keyResidual(s)) found.add("sensitive_key_value");
     for (const h of entropyHits(s)) found.add(h);
-    for (const g of jsonRegions(s0)) for (const f of residualSecrets(g.value)) found.add("json:" + f); };
+    // an unparsable tail is not flagged: the masker masks one in the original text (first pass), and in masked text
+    // the text rules' own masks can leave quotes unbalanced
+    const rg = jsonRegions(s0);
+    for (const g of rg) for (const f of residualSecrets(g.value)) found.add("json:" + f); }; // a repaired span: checked as parsed
   const walk = (x, cols = null, hdrs = null) => {
     if (typeof x === "string") { test(x); return; }
     if (!x || typeof x !== "object") return;
