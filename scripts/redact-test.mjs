@@ -745,4 +745,25 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   }
 }
 
+// security review of a907924: bare pass/key with a space/bracket/cell still mask a credential-shaped value; a keyword
+// is skipped as the value only before a real keyword/value construct; "token <number>" is a count only with count
+// context; name/value pairs in JSON, escaped JSON and YAML text; XML CDATA and comments (masker and residual)
+{
+  for (const [t, v] of [["pass hunter2", "hunter2"], ["pass (hunter2)", "hunter2"], ["| pass | hunter2 |", "hunter2"], ["key abc123xyz", "abc123xyz"],
+    ["비번 password 입니다", "password"], ["비번 password", "password"], ["secret token abc123", "abc123"], ["security token 482913", "482913"],
+    ["token 482913", "482913"], ['{"name":"DB_PASSWORD","value":"test"}', "test"], ['{\\"name\\":\\"DB_PASSWORD\\",\\"value\\":\\"test\\"}', "test"],
+    ['{"value":"hunter2","name":"api_key"}', "hunter2"], ["- name: DB_PASSWORD\n  value: hunter2", "hunter2"], ["env:\n- name: DB_PASSWORD\n  value: 'temp'", "temp"],
+    ["<password><![CDATA[hunter2]]></password>", "hunter2"], ["<password><!-- x -->hunter2</password>", "hunter2"]]) {
+    const x = redactText(t).text;
+    ok(`review a907924: ${JSON.stringify(t)} raw value gone, not blocked`, !new RegExp(`(?<![A-Za-z0-9])${v}(?![A-Za-z0-9])`).test(x) && residualSecrets(x).length === 0, x);
+  }
+  for (const t of ['{"name":"DB_PASSWORD","value":"test"}', "- name: DB_PASSWORD\n  value: hunter2", '{"value":"hunter2","name":"api_key"}',
+    "<password><![CDATA[hunter2]]></password>", "<password><!-- x -->hunter2</password>", "<password>hunter2"]) ok(`review a907924: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
+  for (const t of ["pass 3 of 5 succeeded", "# pass 46", "the key point is latency", "key takeaway: ship it", "token 512 used", "tokens 4096 max",
+    "secret key is in the vault", "- name: LOG_LEVEL\n  value: debug", '{"name":"DB_PASSWORD","value":null}', '{"name":"DB_PASSWORD","valueFrom":{"secretKeyRef":{"name":"db"}}}',
+    "<password>[REDACTED:secret]</password>", "<password></password>", "- name: DB_HOST\n  value: 10.0.5.2\n- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: db"]) {
+    ok(`review a907924 kept: ${JSON.stringify(t)}`, redactText(t).text === t && residualSecrets(t).length === 0, redactText(t).text);
+  }
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

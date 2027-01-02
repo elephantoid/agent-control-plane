@@ -248,28 +248,58 @@ const P_SEP = String.raw`(?:(?<=[가-힣])(?=[A-Za-z0-9])|[ \t]*(?:[:=：]|(?:${
 const P_VAL = String.raw`(?![=:：]|\[?REDACTED:)(?![|│¦→⇒➜➔>~*#\-–—]+(?:\s|$))[^\s()\[\]<>"'\x60]+?(?=(?:(?:${PARTICLE_TAIL})?[.,…'"\x60)\]>]*|[)\]>]+[가-힣]{1,3}[.,]?)(?:\s|$))`;
 // After an explicit operator the value is masked unless it is one of plainAssigned's few state words (비밀번호: test is
 // masked); in a sentence, unless plainValue() or a function word says it is ordinary. "token 512" is a count.
+const CRED_SHAPE = /^(?=.*[A-Za-z])(?=.*(?:\d|[^A-Za-z0-9가-힣])).{4,}$/;
 const OP_BEFORE = /[:=：][ \t]*["'\x60<\[(]?$/;
-const TOKEN_NUM = /(?<![A-Za-z0-9_])tokens?[ \t]+$/i;
+const TOKEN_NUM = /(?<![A-Za-z0-9_])tokens?[ \t]+$/i, COUNT_AFTER = /^[ \t]+(?:used|total|exceeded|remaining|left|limit|max|of|per|consumed|tokens?)(?![A-Za-z])/i;
+// the next token after a keyword-as-value: skip the keyword only when what follows is a keyword/value construct whose value
+// will itself be masked (secret key is x, secret token abc123); otherwise the keyword is the value (비번 password 입니다)
+const KW_VALUE_AFTER = new RegExp(String.raw`^(?:[ \t]*[:=：]|(?:${KO_SEP})(?![가-힣])|[ \t]+(?:is|was)[ \t]+\S)`, "i");
 // A keyword as the "value" (secret key is x, api key: x) is kept when more follows on its line: the keyword is then
 // matched itself, with the real value after it.
 const KEYWORD_ONLY = new RegExp(String.raw`^(?:${LONG}|${HEAD_WORDS.join("|")})$`, "i");
 const proseKeep = (m, text, at) => {
   const before = text.slice(Math.max(0, at - 40), at), after = text.slice(at + m.length);
-  if (KEYWORD_ONLY.test(m.replace(/[:=：]+$/, "")) && /^[ \t]*[^\s]/.test(after)) return false;
+  if (KEYWORD_ONLY.test(m.replace(/[:=：]+$/, ""))) {
+    const next = /^[ \t]+([^\s]+)/.exec(after);
+    if (KW_VALUE_AFTER.test(after) || /[:=：]$/.test(m) || (next && !plainValue(next[1]) && !FUNCTION_WORDS.has(next[1].toLowerCase()))) return false;
+  }
   // on the next line, a label (expected: 401) is the next key, not the value
   if (/\n[ \t]+["'\x60<\[(]?$/.test(before) && /^[ \t]*[:=：]/.test(m.slice(-1) + after)) return false;
   // a placeholder may be split by the value's bracket stripping: <your-password>, [REDACTED]
   if (OP_BEFORE.test(before)) return !(assignOk(m) || assignOk(before.slice(-1) + m + after.slice(0, 1)));
-  if (/^\d+$/.test(m) && TOKEN_NUM.test(before)) return false;
+  if (/^\d+$/.test(m) && TOKEN_NUM.test(before) && COUNT_AFTER.test(after)) return false; // token 512 used; not token 482913
   return !plainValue(m) && !FUNCTION_WORDS.has(m.toLowerCase());
 };
 // <name …>value</name> with a secret-like name and a value that is not one of plainAssigned's state words
 // (tag name bounded, judged by sensitiveName in xmlSecret, so a long run of letters after "<" is not rescanned per start)
-const XML_EL = /<([A-Za-z_][\w.:-]{0,80})(?=[\s>])(?:\s[^<>]*)?>([^<]*)<\/\1\s*>/g;
-const xmlSecret = (m) => { const x = /^<((?:[A-Za-z_][\w.-]*:)?[^\s>]+)[^>]*>([^<]*)</.exec(m);
-  return !!x && sensitiveName(x[1].replace(/^[A-Za-z_][\w.-]*:/, "")) && x[2].trim() !== "" && !assignOk(x[2].trim()); };
+const XML_BODY = String.raw`((?:<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|[^<])*)`;
+const XML_EL = new RegExp(String.raw`<([A-Za-z_][\w.:-]{0,80})(?=[\s>])(?:\s[^<>]*)?>${XML_BODY}<\/\1\s*>`, "g");
+const xmlText = (body) => body.replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
+const xmlSecret = (m) => { const x = new RegExp(`^${XML_EL.source}$`).exec(m);
+  if (!x) return false; const v = xmlText(x[2]);
+  return sensitiveName(x[1].replace(/^[A-Za-z_][\w.-]*:/, "")) && v !== "" && !assignOk(v); };
+// residual: any sensitive-named opening tag followed by content that is not exactly a mask or a state word (unclosed too)
+const XML_OPEN = /<([A-Za-z_][\w.:-]{0,80})(?=[\s>])(?:\s[^<>]*)?>((?:<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|[^<])*)/g;
+const xmlResidual = (t) => { for (const x of t.matchAll(XML_OPEN)) {
+  if (!sensitiveName(x[1].replace(/^[A-Za-z_][\w.-]*:/, ""))) continue;
+  const v = x[2].replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[|\]\]>/g, "").trim();
+  if (v !== "" && !assignOk(v)) return true; } return false; };
 // a name/value pair object (Kubernetes env, AWS tags, form fields): {name: "DB_PASSWORD", value: "x"} masks value
 const PAIR_NAME = ["name", "key", "Name", "Key"], PAIR_VALUE = ["value", "Value"];
+// the same pair in text (JSON, escaped JSON, YAML list item), either order: mask the value
+const PQ = String.raw`\\*["']?`, PV = String.raw`(?:\[REDACTED:[a-z_]+\]|\\*"(?:[^"\\\n]|\\.)*?\\*"|'[^'\n]*'|[^\s,}\]]+)`;
+// within one object or one YAML list item: a "- " on the next line starts a new item, so it never joins a pair
+const PSEP = String.raw`[ \t]*,?[ \t]*(?:\r?\n[ \t]*)?`;
+const PAIR_NV = new RegExp(String.raw`(${PQ}(?:name|key|Name|Key)${PQ}[ \t]*:[ \t]*${PQ}([A-Za-z0-9_.\-]{1,120})${PQ}${PSEP}${PQ}(?:value|Value)${PQ}[ \t]*:[ \t]*)(${PV})`, "g");
+const PAIR_VN = new RegExp(String.raw`(${PQ}(?:value|Value)${PQ}[ \t]*:[ \t]*)(${PV})(${PSEP}${PQ}(?:name|key|Name|Key)${PQ}[ \t]*:[ \t]*${PQ}([A-Za-z0-9_.\-]{1,120})${PQ})`, "g");
+const pvOpen = (v) => { const u = v.replace(/^\\*["']|\\*["']$/g, "").trim(); return u !== "" && u !== MASK && !/^\[REDACTED:[a-z_]+\]$/.test(u) && !assignOk(u); };
+function maskPairs(text, counts) {
+  const hit = () => { counts.secret = (counts.secret ?? 0) + 1; return MASK; };
+  return text.replace(PAIR_NV, (all, pre, n, v) => sensitiveName(n) && pvOpen(v) ? pre + hit() : all)
+    .replace(PAIR_VN, (all, pre, v, post, n) => sensitiveName(n) && pvOpen(v) ? pre + hit() + post : all);
+}
+const pairResidual = (t) => [...t.matchAll(PAIR_NV)].some((x) => sensitiveName(x[2]) && pvOpen(x[3]))
+  || [...t.matchAll(PAIR_VN)].some((x) => sensitiveName(x[4]) && pvOpen(x[2]));
 const pairSecret = (o) => PAIR_NAME.some((n) => typeof o[n] === "string" && sensitiveName(o[n]));
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
@@ -306,6 +336,10 @@ export const RULES = [
   // "키" alone needs a word boundary on both sides (키보드, 키워드, 키우다, 단축키 are not keys).
   ["secret", new RegExp(String.raw`(?<=(?:(?<![A-Za-z0-9_.\-])(?:${LONG_EN})(?![A-Za-z0-9_\-])|(?:${LONG_KO})|(?<![가-힣A-Za-z0-9])키)(?:[ \t]*값)?${P_SEP}["'\x60<\[(]?)${P_VAL}`, "gi"), proseKeep],
   ["secret", new RegExp(String.raw`(?<=(?<![A-Za-z0-9_.\-])(?:pass|key)(?:[ \t]*[:=：][ \t]*|(?:${KO_SEP})(?![가-힣])[ \t]*|[ \t]+(?:is|was)[ \t]+)["'\x60<\[(]?)${P_VAL}`, "gi"), proseKeep],
+  // bare pass/key with any other separator (space, bracket, table cell, arrow, next line): only a credential-shaped value
+  // (letters and digits, or a symbol inside), so pass 3 of 5, # pass 46 and the key point stay
+  ["secret", new RegExp(String.raw`(?<=(?<![A-Za-z0-9_.\-])(?:pass|key)${P_SEP}["'\x60<\[(]?)${P_VAL}`, "gi"),
+    (m, text, at) => CRED_SHAPE.test(m.replace(/[:=：.,;!?]+$/, "")) && proseKeep(m, text, at)],
   // an account with a slash pair after a separator: 계정: admin / hunter2, login is admin / hunter2 — the part after
   // the slash (a bare space is not enough: "login HTTP/1.1")
   ["secret", new RegExp(String.raw`(?<=(?<![A-Za-z0-9가-힣])(?:계정|아이디|로그인|접속\s?정보|account|login|user(?:name)?|id)(?:[ \t]*(?:[:=：]|(?:${KO_SEP})(?![가-힣]))[ \t]*|[ \t]+(?:is|was)[ \t]+)[^\s/]+[ \t]*\/[ \t]*)[^\s/]+`, "gi"),
@@ -366,7 +400,7 @@ const RESIDUAL = [
 // mask (names checked with sensitiveName)
 const RESIDUAL_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "gi");
 const keyResidual = (s) => { const t = String(s);
-  for (const m of t.matchAll(XML_EL)) if (xmlSecret(m[0])) return true;
+  if (xmlResidual(t) || pairResidual(t)) return true;
   for (const m of t.matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0])) && !plainAssigned(t.slice(m.index, m.index + m[0].length + 400))) return true;
   return false; };
 // … and, independent of every rule above, anything that still looks random. Scored locally: every 20-character window
@@ -476,7 +510,7 @@ function maskBracketValues(text, counts) {
 export function redactText(s) {
   const counts = {};
   // normalize first: NFKC (full-width digits and ＠, compatibility dashes and spaces become ASCII) and mixed-script lookalikes.
-  let text = maskBracketValues(maskBlockScalars(normalize(s), counts), counts);
+  let text = maskPairs(maskBracketValues(maskBlockScalars(normalize(s), counts), counts), counts);
   for (const [kind, re, keep] of RULES) {
     if (!keep) { text = text.replace(re, () => { counts[kind] = (counts[kind] ?? 0) + 1; return `[REDACTED:${kind}]`; }); continue; }
     // a skipped match must not swallow what follows it (tokenizer: x, password=y): resume one character later
