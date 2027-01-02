@@ -788,4 +788,22 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   ok("review cbefdc6: XML comment runs stay linear", Date.now() - t0 < 500, Date.now() - t0);
 }
 
+// security review of 64dc2e4: block scalar indicators in either order, CRLF, tags/anchors; a value on the next line and
+// multi-line plain scalars; the pair's own object found through nested objects (depth- and quote-aware) and YAML indentation
+{
+  for (const t of ["- name: DB_PASSWORD\n  value: |2-\n    hunter2", "- name: DB_PASSWORD\r\n  value: |\r\n    hunter2\r\n", "- name: DB_PASSWORD\n  value: !!str |\n    hunter2",
+    "- name: DB_PASSWORD\n  value: &a >-\n    hunter2", "- name: DB_PASSWORD\n  value:\n    hunter2", "- name: DB_PASSWORD\n  value: abc\n    hunter2",
+    '{"name":"DB_PASSWORD","meta":{"a":1},"value":"hunter2"}', '{"value":"hunter2","meta":{"a":{"b":"}"}},"name":"DB_PASSWORD"}', '{"name":"DB_PASSWORD","value":\n  "hunter2"}',
+    "- value: hunter2\n  name: DB_PASSWORD", '[{"name":"LOG","value":"debug"},{"name":"DB_PASSWORD","value":"hunter2"}]']) {
+    const x = redactText(t).text;
+    ok(`review 64dc2e4: ${JSON.stringify(t)} raw value gone, not blocked`, !x.includes("hunter2") && residualSecrets(x).length === 0, x);
+    ok(`review 64dc2e4: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
+  }
+  for (const t of ["- name: DB_PASSWORD\n  value: [REDACTED:secret]\n    hunter2", "- name: DB_PASSWORD\n  value:\n    hunter2"]) ok(`review 64dc2e4: residual blocks ${JSON.stringify(t)}`, residualSecrets(t).length > 0);
+  const x = redactText("- name: DB_PASSWORD\n  value: x\n- name: LOG\n  value: debug").text;
+  ok("review 64dc2e4: the next list item is its own pair", x.endsWith("- name: LOG\n  value: debug") && residualSecrets(x).length === 0, x);
+  const y = redactText('[{"name":"LOG","value":"debug"},{"name":"DB_PASSWORD","value":"hunter2"}]').text;
+  ok("review 64dc2e4: a sibling object is not the pair's object", y.includes('"value":"debug"'), y);
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
