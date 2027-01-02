@@ -412,20 +412,23 @@ function maskPairs(text, counts) {
   return out + text.slice(last);
 }
 const pairResidual = (t) => pairValues(t, true).some((x) => !x[2]);
-const pairSecret = (o) => PAIR_NAME.some((n) => typeof o[n] === "string" && sensitiveName(o[n]));
+// a name field that is itself a mask ("Key":"[REDACTED:secret]" after the text rules) names nothing: "secret" is the mask's kind
+const pairSecret = (o) => PAIR_NAME.some((n) => typeof o[n] === "string" && !/^\[REDACTED(?::[a-z_]+)?\]$/.test(o[n].trim()) && sensitiveName(o[n]));
 // Tables: a value tied to a secret-named key by POSITION, not by an operator — a markdown table, CSV/TSV, aligned CLI
 // columns, a two-cell array or a flat object (| DB_PASSWORD | hunter2 |, user,password\nadmin,hunter2,
 // [["password","x"]], {k:"token",v:"x"}). No new key list: a cell is a key when sensitiveName() says so (the same
 // synonym set as everywhere), and a cell is left only when cellOk() accepts it — empty, one whole mask, or the
 // assignOk() state words and placeholders that pairOk() accepts. Rules, the same for the masker and the residual check
 // (tableCells is the one predicate both use, so they cannot disagree):
-//   row:    in any row, every cell after the first key cell;
+//   row:    in any row holding a key cell, every cell but the first key cell, before or after it (| value | name |,
+//           hunter2,DB_PASSWORD, ["hunter2","DB_PASSWORD"]: a pair is judged in both directions; a value that itself reads
+//           as a key, 비번1234zq after Password, is still masked);
 //   column: in a block of rows (consecutive lines of one kind, or JSON arrays one after another), the first row is the
 //           header; under each key cell of the header, that column's cell — and when a row's cell count differs from
 //           the header's (a quoted delimiter, a merged cell), every cell from the first key column on;
 //   object: in a flat {…} (no nested brackets), every value other than the key cell.
 // A header row is checked by the row rule too (| password | hunter2 |\n|---| must not leak). Cost: over-masking (a CSV header
-// after a key column, a whole row when the cell count is off, the other fields of a flat object naming a secret).
+// other than its first key cell, a whole row when the cell count is off, the other fields of a flat object naming a secret).
 const TABLE_MASK_RE = /\[REDACTED(?::[a-z_]+)?\]/g;
 function cellText(c) { // the cell's content without padding, emphasis, code ticks or quotes
   let x = c.trim();
@@ -488,7 +491,7 @@ function blockCells(t, rows, out) {
   const hdr = rows[0], H = hdr.map((c, i) => (keyCell(t.slice(c[0], c[1])) ? i : -1)).filter((i) => i >= 0);
   rows.forEach((row, r) => {
     const want = new Set();
-    { const i = row.findIndex((c) => keyCell(t.slice(c[0], c[1]))); if (i >= 0) for (let j = i + 1; j < row.length; j++) want.add(j); }
+    { const i = row.findIndex((c) => keyCell(t.slice(c[0], c[1]))); if (i >= 0) row.forEach((c, j) => { if (j !== i) want.add(j); }); }
     if (r > 0 && H.length) { if (row.length === hdr.length) H.forEach((j) => want.add(j)); else for (let j = Math.min(...H); j < row.length; j++) want.add(j); }
     for (const j of want) { const [s, e] = row[j], c = t.slice(s, e); if (c.trim() !== "") out.push([s, e, cellOk(c)]); }
   });
@@ -585,7 +588,7 @@ function colsFor(hdr, row) { // the columns of row under the header's key cells
 function structTargets(x) { // keys/indices of x (an array or object) whose primitive value must be a cellOk value
   const want = new Set();
   if (Array.isArray(x)) {
-    if (rowOf(x)) { const i = x.findIndex(keyPrim); if (i >= 0) for (let j = i + 1; j < x.length; j++) want.add(j); }
+    if (rowOf(x)) { const i = x.findIndex(keyPrim); if (i >= 0) x.forEach((y, j) => { if (j !== i) want.add(j); }); }
     return want;
   }
   const vals = Object.entries(x).filter(([, y]) => prim(y)), ki = vals.findIndex(([, y]) => keyPrim(y));
@@ -608,6 +611,81 @@ function tablePlan(x, cols = null, hdrs = null) {
   }
   return { own, kids };
 }
+// Coarse fail-closed rule for structured results whose header is not a sibling of the rows (node-pg {fields, rows},
+// BigQuery schema.fields + rows[].f[].v, {meta:{columns}} + data, Databricks manifest + data_array, Sheets values with
+// an empty first row, a cell wrapped in [] or {}): no parser per shape. A label is a string that reads as a key cell
+// (keyPrim) in a column-name position (LABEL_KEY below). Its container is the nearest ancestor of the label (the label's own object or array first)
+// whose subtree holds an array the label is not inside: the rows that a header elsewhere in that container
+// describes. With no such ancestor it is the list element the label sits in (a self-describing row such as a k8s env
+// entry {name, valueFrom:{…}}, or [{k, nested:{v}}]), and with no list on the path the rule's root (the tool result). Every primitive in a container must be a label, null, a boolean or a cellOk value.
+// The masker and the residual check both call labelHot(), and masking only replaces primitives with MASK (no array
+// or label is added or removed), so the check sees the containers the masker saw. Cost: over-masking (every field of
+// a result that names a secret anywhere and lists rows elsewhere).
+// a label is an array element (a column list, a row) or the value of a name-like property ({name:"password"},
+// {"k":"DB_PASSWORD"}, columnName, field_name); "token_type":"Bearer" is a value, not a label
+const LABEL_WORD = /(?:^|[_\-.\s])(?:name|key|field|column|col|header|label|title|k)$/i, LABEL_CAMEL = /[a-z0-9](?:Name|Key|Field|Column|Header|Label|Title)$/;
+const LABEL_KEY = { test: (k) => LABEL_WORD.test(k) || LABEL_CAMEL.test(k) };
+function labelHot(v) { // the containers whose primitives must all be cellOk
+  const hot = new Set(), arrays = new Map();
+  const count = (x) => { if (!x || typeof x !== "object") return 0; let n = Array.isArray(x) && x.length ? 1 : 0; // [] holds no rows
+    for (const y of Object.values(x)) n += count(y); arrays.set(x, n); return n; };
+  count(v);
+  const chain = [];
+  const walk = (x) => {
+    if (!x || typeof x !== "object") return;
+    chain.push(x);
+    for (const [k, y] of Object.entries(x)) {
+      if (!(keyPrim(y) && (Array.isArray(x) || LABEL_KEY.test(k)))) { walk(y); continue; }
+      let inside = 0, c = null, row = null; // inside: arrays on the path from this ancestor down to the label
+      for (let i = chain.length - 1; i >= 0; i--) {
+        if (Array.isArray(chain[i])) { inside++; if (!row) row = chain[i + 1] ?? null; }
+        if (arrays.get(chain[i]) > inside) { c = chain[i]; break; }
+      }
+      hot.add(c ?? row ?? chain[0]);
+    }
+    chain.pop();
+  };
+  walk(v);
+  return hot;
+}
+const cellBad = (y) => prim(y) && !keyPrim(y) && !primOk(y);
+function maskLabeled(v, hit) {
+  const hot = labelHot(v);
+  if (!hot.size) return v;
+  const go = (x, on) => {
+    if (cellBad(x)) return on ? hit() : x;
+    if (!x || typeof x !== "object") return x;
+    const o = on || hot.has(x);
+    return Array.isArray(x) ? x.map((y) => go(y, o)) : Object.fromEntries(Object.entries(x).map(([k, y]) => [k, go(y, o)]));
+  };
+  return go(v, false);
+}
+function labelResidual(v) {
+  const hot = labelHot(v);
+  let bad = false;
+  const go = (x, on) => { if (bad) return; if (cellBad(x)) { if (on) bad = true; return; }
+    if (!x || typeof x !== "object") return; const o = on || hot.has(x); for (const y of Object.values(x)) go(y, o); };
+  if (hot.size) go(v, false);
+  return bad;
+}
+// A string that is a JSON object or array (a tool result passed through as text, compact or indented) is masked as
+// the structure it encodes, with its own root for the label rule, then re-serialized in its own indentation when
+// anything changed; the text rules still run on the result. Nesting past JSON_DEPTH throws a RangeError with code
+// INPUT_DEPTH (prepareReview reports "입력 과대", as for a structured result nested that deep), since the walks recurse.
+// 61 = MAX_INPUT_DEPTH (64) less the reviewer-input wrapper (input → inputs → row): the same depth a tool result may
+// have as a value.
+export const JSON_DEPTH = 61;
+function jsonOf(s) {
+  const t = s.trim();
+  if (!/^[\[{]/.test(t) || !/[\]}]$/.test(t)) return undefined;
+  let x; try { x = JSON.parse(t); } catch { return undefined; }
+  if (!x || typeof x !== "object") return undefined;
+  let max = 0; const stack = [[x, 1]];
+  while (stack.length) { const [y, d] = stack.pop(); if (d > max) max = d; if (max > JSON_DEPTH) throw Object.assign(new RangeError("JSON string nested too deep"), { code: "INPUT_DEPTH" });
+    for (const z of Object.values(y)) if (z && typeof z === "object") stack.push([z, d + 1]); }
+  return x;
+}
+const indentOfJson = (s) => { const m = /\n([ \t]+)["\[{\]}]/.exec(s); return m ? m[1] : /\n/.test(s) ? 0 : undefined; };
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
@@ -831,11 +909,19 @@ export function redactText(s) {
   }
   return { text, counts };
 }
-export function redactDeep(v) {
+// roots: paths of the label rule's roots (default: the value itself); prepareReview passes each input row's result.
+const at = (v, p) => p.reduce((x, k) => (x && typeof x === "object" ? x[k] : undefined), v);
+export function redactDeep(v, roots = [[]]) {
   const counts = {};
   const hit = () => { counts.secret = (counts.secret ?? 0) + 1; return MASK; };
+  const add = (c) => { for (const [k, n] of Object.entries(c)) counts[k] = (counts[k] ?? 0) + n; };
+  const text = (x) => {
+    const j = jsonOf(x);
+    if (j !== undefined) { const r = redactDeep(j); if (r.total) { add(r.counts); const ind = indentOfJson(x); x = JSON.stringify(r.value, null, ind || undefined); } }
+    const r = redactText(x); add(r.counts); return r.text;
+  };
   const walk = (x, cols = null, hdrs = null) => {
-    if (typeof x === "string") { const r = redactText(x); for (const [k, n] of Object.entries(r.counts)) counts[k] = (counts[k] ?? 0) + n; return r.text; }
+    if (typeof x === "string") return text(x);
     if (!x || typeof x !== "object") return x;
     // a primitive tied to a secret-named key by position (a table row or column, a flat object naming a secret)
     const { own, kids } = tablePlan(x, cols, hdrs);
@@ -851,17 +937,23 @@ export function redactDeep(v) {
       return [k, child(k, y)];
     }));
   };
-  const value = walk(v);
+  let value = walk(v);
+  for (const p of roots) { // the label rule last, on the masked value: what the residual check will see
+    if (!p.length) { value = maskLabeled(value, hit); continue; }
+    const parent = at(value, p.slice(0, -1)), k = p[p.length - 1];
+    if (parent && typeof parent === "object" && k in parent) parent[k] = maskLabeled(parent[k], hit);
+  }
   return { value, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) };
 }
 // Runs on every decoded string and object key (not on JSON.stringify output, whose escapes like \n shift word
 // boundaries), plus any unmasked value under a sensitive key name.
-export function residualSecrets(v) {
+export function residualSecrets(v, roots = [[]]) {
   const found = new Set();
   const test = (s0) => { const s = normalize(s0);
     for (const re of RESIDUAL) if (re.test(s)) found.add(String(re));
     if (keyResidual(s)) found.add("sensitive_key_value");
-    for (const h of entropyHits(s)) found.add(h); };
+    for (const h of entropyHits(s)) found.add(h);
+    const j = jsonOf(s0); if (j !== undefined) for (const f of residualSecrets(j)) found.add("json:" + f); };
   const walk = (x, cols = null, hdrs = null) => {
     if (typeof x === "string") { test(x); return; }
     if (!x || typeof x !== "object") return;
@@ -879,5 +971,6 @@ export function residualSecrets(v) {
     }
   };
   walk(v);
+  for (const p of roots) if (labelResidual(at(v, p))) found.add("sensitive_label:" + p.join("."));
   return [...found];
 }

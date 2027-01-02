@@ -760,10 +760,14 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   for (const t of ['{"name":"DB_PASSWORD","value":"test"}', "- name: DB_PASSWORD\n  value: hunter2", '{"value":"hunter2","name":"api_key"}',
     "<password><![CDATA[hunter2]]></password>", "<password><!-- x -->hunter2</password>", "<password>hunter2"]) ok(`review a907924: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
   for (const t of ["pass 3 of 5 succeeded", "# pass 46", "the key point is latency", "key takeaway: ship it", "token 512 used", "tokens 4096 max",
-    "secret key is in the vault", "- name: LOG_LEVEL\n  value: debug", '{"name":"DB_PASSWORD","value":null}', '{"name":"DB_PASSWORD","valueFrom":{"secretKeyRef":{"name":"db"}}}',
+    "secret key is in the vault", "- name: LOG_LEVEL\n  value: debug", '{"name":"DB_PASSWORD","value":null}',
     "<password>[REDACTED:secret]</password>", "<password></password>", "- name: DB_HOST\n  value: 10.0.5.2\n- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: db"]) {
     ok(`review a907924 kept: ${JSON.stringify(t)}`, redactText(t).text === t && residualSecrets(t).length === 0, redactText(t).text);
   }
+  // a JSON string is also masked as the structure it encodes: the label rule over-masks the secretKeyRef pointer name
+  // (accepted), keeps the label, and the result is not blocked
+  const ref = redactDeep('{"name":"DB_PASSWORD","valueFrom":{"secretKeyRef":{"name":"db"}}}').value;
+  ok("label rule: secretKeyRef pointer over-masked, label kept, not blocked", ref === '{"name":"DB_PASSWORD","valueFrom":{"secretKeyRef":{"name":"[REDACTED:secret]"}}}' && residualSecrets(ref).length === 0, ref);
 }
 
 // security review of cbefdc6: pair values are masked whole (escape depth, YAML '' and block scalars, line ends, other
@@ -930,8 +934,13 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   // exact outputs: only the value cell goes; padding, header, other rows stay
   const ex = [
     ["| Key | Value |\n|---|---|\n| DB_HOST | db.local |\n| DB_PASSWORD | hunter2 |", "| Key | Value |\n|---|---|\n| DB_HOST | db.local |\n| DB_PASSWORD | [REDACTED:secret] |"],
-    ["user,password\nadmin,hunter2\nops,", "user,password\nadmin,[REDACTED:secret]\nops,"],
-    ["name\tpassword\tnote\nsvc\thunter2\tok", "name\tpassword\t[REDACTED:secret]\nsvc\t[REDACTED:secret]\tok"],
+    // the header's other cells are masked too (the row rule works both ways); accepted over-masking
+    ["user,password\nadmin,hunter2\nops,", "[REDACTED:secret],password\nadmin,[REDACTED:secret]\nops,"],
+    ["name\tpassword\tnote\nsvc\thunter2\tok", "[REDACTED:secret]\tpassword\t[REDACTED:secret]\nsvc\t[REDACTED:secret]\tok"],
+    // reversed column order: the value before the key
+    ["| value | name |\n|---|---|\n| hunter2 | DB_PASSWORD |\n| 587 | SMTP_PORT |", "| value | name |\n|---|---|\n| [REDACTED:secret] | DB_PASSWORD |\n| 587 | SMTP_PORT |"],
+    ["value,name\nhunter2,DB_PASSWORD\n6379,REDIS_PORT", "value,name\n[REDACTED:secret],DB_PASSWORD\n6379,REDIS_PORT"],
+    ['[["hunter2","DB_PASSWORD"]]', '[[[REDACTED:secret],"DB_PASSWORD"]]'],
     // the first array is also a header row, so the key column under it is masked too (over-masking, the safe side)
     ['[["DB_PASSWORD","hunter2"],["PORT","5432"]]', '[["DB_PASSWORD",[REDACTED:secret]],[[REDACTED:secret],"5432"]]'],
     ["<env><name>DB_PASSWORD</name><value>hunter2</value></env>", "<env><name>DB_PASSWORD</name><value>[REDACTED:secret]</value></env>"],
@@ -961,6 +970,42 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   ok("N3: a plain line under a masked item line still blocks (it may be a value's rest)", residualSecrets("- name: DB_PASSWORD\n  value: [REDACTED:secret]\n- [REDACTED:secret]\n  hunter2zq").length > 0);
   const cont = "- name: DB_PASSWORD\n  value: x\n- key: API\n  hunter2zq", cx = redactText(cont).text;
   ok("N3: the rest of a masked key's multi-line value is never sent (masked, or blocked)", !cx.includes("hunter2zq") || residualSecrets(cx).length > 0, cx);
+}
+
+// Header not a sibling of the rows (label rule) and value before its name (row rule both ways), through the real send
+// gate (prepareReview) as a value, compact JSON text and indented JSON text: every secret masked, none blocked;
+// secret-free controls never blocked. Cases: scripts/redact-struct-cases.mjs (over-masking figures in the docs).
+{
+  const { prepareReview } = await import("./lib/blind-review.mjs");
+  const { HEADER_APART, REVERSED, CONTROLS, SECRET } = await import("./redact-struct-cases.mjs");
+  const modes = (v) => (typeof v === "string" ? [["text", v]] : [["value", v], ["json", JSON.stringify(v)], ["json2", JSON.stringify(v, null, 2)]]);
+  const send = (v) => prepareReview({ id: "tsk_s", title: "t", args: { brief: "" }, inputs: [{ step: "tool", from: "tool", result: v }] });
+  ok("struct sets: at least 15 per form and 30 controls", HEADER_APART.length >= 15 && REVERSED.length >= 15 && CONTROLS.length >= 30);
+  for (const [set, cases] of [["header apart", HEADER_APART], ["reversed", REVERSED]]) {
+    const bad = [];
+    for (const [name, v] of cases) for (const [mode, x] of modes(v)) {
+      const r = send(x);
+      if (!r.ok) bad.push(`${name}/${mode} blocked ${r.reason}`); else if (JSON.stringify(r.input).includes(SECRET)) bad.push(`${name}/${mode} leaks`);
+    }
+    ok(`struct ${set}: ${cases.length} cases × modes, every secret masked, none blocked`, bad.length === 0, bad.join(" | "));
+  }
+  const blocked = []; for (const [name, v] of CONTROLS) for (const [mode, x] of modes(v)) { const r = send(x); if (!r.ok) blocked.push(`${name}/${mode} ${r.reason}`); }
+  ok(`struct controls: ${CONTROLS.length} secret-free results × modes, none blocked`, blocked.length === 0, blocked.join(" | "));
+  // exact shapes: the label rule masks the rows a header elsewhere describes, keeps the labels
+  const bq = redactDeep({ schema: { fields: [{ name: "user" }, { name: "password" }] }, rows: [{ f: [{ v: "alice" }, { v: "hunter2" }] }] }).value;
+  ok("label rule: BigQuery rows masked, field names kept", JSON.stringify(bq) === '{"schema":{"fields":[{"name":"[REDACTED:secret]"},{"name":"password"}]},"rows":[{"f":[{"v":"[REDACTED:secret]"},{"v":"[REDACTED:secret]"}]}]}', JSON.stringify(bq));
+  const sh = redactDeep({ values: [[], ["user", "password"], ["alice", "hunter2"]] }).value;
+  ok("label rule: Sheets values with an empty first row", !JSON.stringify(sh).includes("hunter2") && residualSecrets(sh).length === 0, JSON.stringify(sh));
+  ok("label rule: raw header-apart shapes block (the check sees them)", residualSecrets({ meta: { columns: ["password"] }, data: [["hunter2"]] }).length > 0
+    && residualSecrets('{"meta":{"columns":["password"]},"data":[["hunter2"]]}').length > 0);
+  // what is not a label: a value under a non-name property, and an empty list holds no rows
+  const tok = redactDeep({ token_type: "Bearer", items: [{ sku: "A-100" }] }).value;
+  ok("label rule: \"token_type\":\"Bearer\" is a value, not a label (items kept)", tok.items[0].sku === "A-100", JSON.stringify(tok));
+  const gh = redactDeep([{ title: "Session expiry", labels: [{ name: "auth" }] }, { title: "Typo", labels: [] }]).value;
+  ok("label rule: an empty list is no rows (issue titles kept)", gh[0].title === "Session expiry" && gh[1].title === "Typo", JSON.stringify(gh));
+  const env = redactDeep({ env: [{ name: "DB_PASSWORD", valueFrom: { secretKeyRef: { name: "db" } } }, { name: "LOG_LEVEL", value: "debug" }] }).value;
+  ok("label rule: no rows in sight → the list element the label is in (other env entries kept)", env.env[1].value === "debug" && env.env[0].valueFrom.secretKeyRef.name === "[REDACTED:secret]", JSON.stringify(env));
+  ok("pair: a name field that is a mask names nothing", residualSecrets({ Key: "[REDACTED:secret]", Value: "prod" }).length === 0);
 }
 
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

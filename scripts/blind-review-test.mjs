@@ -2,7 +2,7 @@
 // Canary check for the blind reviewer input: fake claim_task payloads (shape of agentClaim in cloud/src/index.ts)
 // carry a marker in every proposal/conclusion field; none of it may reach the reviewer. Offline, no ACP server.
 // Usage: node scripts/blind-review-test.mjs
-import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted, prepareReview, MAX_INPUT_BYTES, MAX_INPUT_DEPTH, inputBytes, inputDepth } from "./lib/blind-review.mjs";
+import { reviewerInput, isHandoff, reviewVerdict, quoteFound, keepQuoted, prepareReview, MAX_INPUT_BYTES, MAX_INPUT_DEPTH, inputBytes, inputDepth, serializeInput } from "./lib/blind-review.mjs";
 import { redactText, residualSecrets } from "./lib/redact.mjs";
 const CANARY = "CANARY-PROPOSAL-7f3", FIRST = "CANARY-FIRST-PASS-7f3", LEASE = "lse_CANARY_LEASE";
 let pass = 0, fail = 0;
@@ -146,6 +146,7 @@ ok("prepare: unknown high-entropy blob → 비밀 제거 실패 (fail closed)", 
   ok("limit: raw under the limit but the masked input over it → 입력 과대, nothing sent", inputBytes(reviewerInput(task(grow))) <= L && g.ok === false
     && g.reason === "입력 과대" && g.input === null && g.sent_bytes > L, JSON.stringify({ r: g.reason, b: g.input_bytes, s: g.sent_bytes }));
   ok("limit: an ok result reports the sent size", at.sent_bytes === inputBytes(at.input));
+  ok("limit: the limit check and the write share one serializer", inputBytes(at.input) === Buffer.byteLength(serializeInput(at.input)) && serializeInput(at.input) === JSON.stringify(at.input));
   // the worst masking input (a keyword repeated with no separator) at the limit: each pass well under 1 s
   // (the limit was chosen so it measures under 0.5 s; docs "입력 상한"), so a slow machine still passes
   for (const [name, w] of [["pwd", "pwd"], ["password", "password"], ["apikey", "apikey"], ["<password", "<password"]]) {
@@ -171,6 +172,13 @@ ok("prepare: unknown high-entropy blob → 비밀 제거 실패 (fail closed)", 
   const o = {}; let c = o; for (let i = 0; i < 5000; i++) { c.a = {}; c = c.a; }
   ok("depth: 5000 nested objects → 입력 과대", prepareReview(task(o)).reason === "입력 과대");
   ok("depth: inputDepth stops counting past the limit", inputDepth(nest(100000), D) === D + 1);
+  // the tool result itself: 61 levels (64 less the 3-level wrapper), as a value and as JSON text alike
+  const r61 = prepareReview(task(nest(61))), r62 = prepareReview(task(nest(62)));
+  const j61 = prepareReview(task(JSON.stringify(nest(61)))), j62 = prepareReview(task(JSON.stringify(nest(62))));
+  const j6k = prepareReview(task(JSON.stringify(nest(3000))));
+  ok("depth: a tool result may nest 61 levels; 62 → 입력 과대", r61.ok === true && r62.reason === "입력 과대", JSON.stringify([r61.reason, r62.reason]));
+  ok("depth: a JSON-text result the same: 61 ok, 62 and 3000 → 입력 과대, no raw material", j61.ok === true && j62.reason === "입력 과대" && j6k.reason === "입력 과대"
+    && j62.input === null && !JSON.stringify(j6k).includes("hunter2"), JSON.stringify([j61.reason, j62.reason, j6k.reason]));
 }
 
 // Quotes are checked against the masked material; a first-pass quote of PII matches once masked, a mask alone does not.
@@ -231,6 +239,8 @@ process.stdout.write(JSON.stringify(process.env.STUB_OUT ? JSON.parse(process.en
   ok("CLI prepare: ok, inbox claim consumed", p1.ok === true && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(p1));
   ok("CLI prepare: folder is 0700 and holds only input.json (+ marker)", !!p1.dir && (fs.statSync(p1.dir).mode & 0o777) === 0o700
     && fs.readdirSync(p1.dir).sort().join() === ".acp-blind-review,input.json");
+  ok("CLI prepare: input.json is exactly the measured send (file size = sent_bytes, compact, no indentation)",
+    p1.sent_bytes > 0 && fs.statSync(`${p1.dir}/input.json`).size === p1.sent_bytes && !sent.includes("\n"), JSON.stringify({ s: p1.sent_bytes, f: p1.dir && fs.statSync(`${p1.dir}/input.json`).size }));
   ok("CLI prepare: no canary, lease, first pass or raw secret in the file", sent.includes("RAW-SRC") && ![CANARY, LEASE, FIRST, own, hook, "hunter2"].some((x) => sent.includes(x)));
   ok("CLI review: without first file → 1차 결과 없음, reviewer not called", cli(["review", T, p1.dir]).reason === "1차 결과 없음" && calls().length === 0);
   fs.writeFileSync(`${inbox}/first-${T}.json`, JSON.stringify([{ claim: "f1", quote: "OWNER-BRIEF-RAW 지난주 접속 로그" }, { claim: "f2", quote: `${CANARY} 원인은 캐시 만료다` }]));

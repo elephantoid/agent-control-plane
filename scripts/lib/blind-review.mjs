@@ -1,6 +1,6 @@
 // Blind second-pass review helpers (routine steps 4b/4c in docs/connect-duet-muse.md).
 // Field names follow agentClaim/taskContext in cloud/src/index.ts.
-import { redactDeep, redactText, residualSecrets } from "./redact.mjs";
+import { redactDeep, redactText, residualSecrets, JSON_DEPTH } from "./redact.mjs";
 
 // Same rule as the server's briefOrigin(): handoff_by/handoff_from mark an agent-written task even if brief_origin
 // is missing or altered in transit. Checked here again so a bad brief_origin fails closed.
@@ -88,7 +88,10 @@ export const MAX_INPUT_BYTES = 12 * 1024;
 // Nesting limit: deeper input is not walked at all (the masker, the residual check and JSON.stringify recurse), so
 // depth 2000 cannot throw a RangeError half way; it is "입력 과대" like an oversized input.
 export const MAX_INPUT_DEPTH = 64;
-export const inputBytes = (v) => Buffer.byteLength(JSON.stringify(v) ?? "", "utf8");
+// The one serializer: the limit check measures it and the CLI writes exactly it to input.json, so "every byte that would
+// be sent" is the file's size (no indentation or newline added after the check).
+export const serializeInput = (v) => JSON.stringify(v) ?? "";
+export const inputBytes = (v) => Buffer.byteLength(serializeInput(v), "utf8");
 // depth of nested arrays/objects, iterative (a recursive walk is what overflows); stops counting past limit
 export function inputDepth(v, limit = MAX_INPUT_DEPTH) {
   let max = 0; const stack = [[v, 0]];
@@ -104,7 +107,10 @@ export function inputDepth(v, limit = MAX_INPUT_DEPTH) {
 // Step 4b end to end, before anything is sent: whitelist → "원자료 없음" check → input limit → mask → residual-secret check.
 // Returns { ok, reason, input, redactions, redacted_total, input_bytes }; reason is the "2차 리뷰 없음" text when ok is false.
 export function prepareReview(task, opts = {}) {
-  try { return prepare(task, opts); } catch { return { ok: false, reason: "실패", input: null, redactions: {}, redacted_total: 0 }; }
+  try { return prepare(task, opts); } catch (e) {
+    if (e?.code === "INPUT_DEPTH") return { ok: false, reason: "입력 과대", input: null, redactions: {}, redacted_total: 0, depth_limit: JSON_DEPTH };
+    return { ok: false, reason: "실패", input: null, redactions: {}, redacted_total: 0 };
+  }
 }
 function prepare(task, opts) {
   const raw = reviewerInput(task, opts);
@@ -114,8 +120,9 @@ function prepare(task, opts) {
   if (depth > depthLimit) return { ok: false, reason: "입력 과대", input: null, redactions: {}, redacted_total: 0, input_depth: depth, depth_limit: depthLimit };
   const bytes = inputBytes(raw);
   if (bytes > limit) return { ok: false, reason: "입력 과대", input: null, redactions: {}, redacted_total: 0, input_bytes: bytes, limit };
-  const { value, counts, total } = redactDeep(raw);
-  if (residualSecrets(value).length) return { ok: false, reason: "비밀 제거 실패", input: null, redactions: counts, redacted_total: total, input_bytes: bytes };
+  const roots = raw.inputs.map((_, i) => ["inputs", i, "result"]); // the label rule's roots: each tool result
+  const { value, counts, total } = redactDeep(raw, roots);
+  if (residualSecrets(value, roots).length) return { ok: false, reason: "비밀 제거 실패", input: null, redactions: counts, redacted_total: total, input_bytes: bytes };
   const sent = inputBytes(value);
   if (sent > limit) return { ok: false, reason: "입력 과대", input: null, redactions: counts, redacted_total: total, input_bytes: bytes, sent_bytes: sent, limit };
   return { ok: true, reason: null, input: value, redactions: counts, redacted_total: total, input_bytes: bytes, sent_bytes: sent };

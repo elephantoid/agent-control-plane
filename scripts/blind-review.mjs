@@ -20,7 +20,7 @@ import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync, unlinkSync
 import { tmpdir, homedir } from "node:os";
 import { join, dirname, basename } from "node:path";
 import { execFileSync } from "node:child_process";
-import { prepareReview, reviewVerdict, keepQuoted } from "./lib/blind-review.mjs";
+import { prepareReview, reviewVerdict, keepQuoted, serializeInput } from "./lib/blind-review.mjs";
 
 const INBOX = join(process.env.AGENTD_HOME || join(homedir(), ".agentd"), "blind-review");
 const MARK = ".acp-blind-review";
@@ -132,8 +132,8 @@ if (cmd === "prepare") {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), "acp-blind-"));
   chmodSync(dir, 0o700);
   writeFileSync(join(dir, MARK), id, { mode: 0o600 });
-  writeFileSync(join(dir, "input.json"), JSON.stringify(r.input, null, 1), { mode: 0o600 });
-  out({ ok: true, reason: null, dir, redacted_total: r.redacted_total, redactions: r.redactions, swept: swept.length });
+  writeFileSync(join(dir, "input.json"), serializeInput(r.input), { mode: 0o600 }); // the bytes prepareReview measured (sent_bytes)
+  out({ ok: true, reason: null, dir, sent_bytes: r.sent_bytes, redacted_total: r.redacted_total, redactions: r.redactions, swept: swept.length });
 }
 
 if (cmd === "review") {
