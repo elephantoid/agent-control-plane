@@ -35,8 +35,8 @@ const NOT_ACCOUNT = String.raw`(?:(?<=${BANK}[^\n]{0,20})|(?<!(?<![A-Za-z가-힣
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
-  ["auth_header", /(?<![A-Za-z0-9-])(?:proxy-)?authorization\\*["']?[ \t]*:(?![ \t]*\[REDACTED:[a-z_]+\])[ \t]*[^\r\n]+/gi],
-  ["cookie", /(?<![A-Za-z0-9-])(?:set-)?cookie\\*["']?[ \t]*:(?![ \t]*\[REDACTED:[a-z_]+\])[ \t]*[^\r\n]+/gi],
+  ["auth_header", /(?<![A-Za-z0-9-])(?:proxy-)?authorization\\*["']?[ \t]*:(?![ \t]*["'\\]*\[REDACTED:[a-z_]+\]["'\\]*[ \t]*[}\],]*[ \t]*(?:\r?\n|$))[ \t]*[^\r\n]+/gi],
+  ["cookie", /(?<![A-Za-z0-9-])(?:set-)?cookie\\*["']?[ \t]*:(?![ \t]*["'\\]*\[REDACTED:[a-z_]+\]["'\\]*[ \t]*[}\],]*[ \t]*(?:\r?\n|$))[ \t]*[^\r\n]+/gi],
   ["aws_key", /\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g],
   ["aws_secret", /(?<![A-Za-z0-9])aws_?secret_?(?:access_?)?key["' \t]*(?:[:=]>?|[ \t])[ \t"']*[A-Za-z0-9\/+=]{40}/gi],
   ["github_token", /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b/g],
@@ -91,7 +91,7 @@ const RESIDUAL = [
   /hooks\.slack\.com\/(?:services|workflows|triggers)\/|discord(?:app)?\.com\/api\/webhooks\/|\.webhook\.office\.com\//i,
   // an account-shaped number still next to a bank/account word (the masker should have caught it)
   new RegExp(String.raw`${BANK}[^\n]{0,20}?(?<![0-9])\d{2,6}-\d{2,6}-\d{2,7}(?![0-9])`, "i"),
-  /(?<![A-Za-z0-9-])(?:(?:proxy-)?authorization|(?:set-)?cookie)\\*["']?[ \t]*:[ \t]*["'\\]*(?!\[REDACTED:)\S/i,
+  /(?<![A-Za-z0-9-])(?:(?:proxy-)?authorization|(?:set-)?cookie)\\*["']?[ \t]*:(?![ \t]*["'\\]*\[REDACTED:[a-z_]+\]["'\\]*[ \t]*[}\],]*[ \t]*(?:\r?\n|$))[ \t]*\S/i, // anything but one whole mask
   // looser than the masker: after a sensitive key and separator, any quote run, then any non-space that is not exactly a mask
   new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "i"),
 ];
@@ -103,11 +103,18 @@ const RUN = /[A-Za-z0-9+/_-]{24,}={0,2}/g;
 const WIN = 20;
 const cls = (c) => (c >= "0" && c <= "9" ? 0 : c >= "a" && c <= "z" ? 1 : c >= "A" && c <= "Z" ? 2 : 3);
 const score = (a) => { let n = 0; for (let i = 1; i < a.length; i++) { const p = cls(a[i - 1]), c = cls(a[i]); if (p !== c && !(p === 2 && c === 1)) n++; } return n / a.length; };
+// Letter-only windows need their own test (random [A-Za-z] has few letter/digit changes). Calibrated on 2000 random
+// tokens (≈0.7% missed) and common camelCase identifiers: flag when, in mixed case, uppercase letters that do not start
+// a word (not followed by lowercase, not an acronym before a word) are ≥ 10%, or when vowels are < 20%.
+const up = (c) => c >= "A" && c <= "Z", lo = (c) => c >= "a" && c <= "z";
+const badUpper = (a) => { let n = 0; for (let i = 0; i < a.length; i++) if (up(a[i]) && !lo(a[i + 1] ?? "") && !(up(a[i + 1] ?? "") && lo(a[i + 2] ?? ""))) n++; return n / a.length; };
+const vowels = (a) => (a.match(/[aeiou]/gi) ?? []).length / a.length;
+const random = (w) => score(w) >= 0.3 || (/^[A-Za-z]+$/.test(w) && ((/[a-z]/.test(w) && /[A-Z]/.test(w) && badUpper(w) >= 0.1) || vowels(w) < 0.2));
 export function looksRandom(run) {
   const a = String(run).replace(/[^A-Za-z0-9]/g, "");
   if (a.length < 16) return false;
-  if (a.length <= WIN) return score(a) >= 0.3;
-  for (let i = 0; i + WIN <= a.length; i++) if (score(a.slice(i, i + WIN)) >= 0.3) return true;
+  if (a.length <= WIN) return random(a);
+  for (let i = 0; i + WIN <= a.length; i++) if (random(a.slice(i, i + WIN))) return true;
   return false;
 }
 const QUERY = /[?&;][^=\s&#"'<>]+=([^&\s#"'<>]{16,})/g;
@@ -143,14 +150,22 @@ function maskBracketValues(text, counts) {
   for (let m; (m = BRACKET_KEY.exec(text)); ) {
     const start = m.index + m[0].length;
     if (start < last) continue;
-    let depth = 0, q = null, i = start;
+    const stack = [], pair = { "]": "[", "}": "{" };
+    let q = null, i = start;
     for (; i < text.length; i++) {
       const c = text[i];
       if (q) { if (c === "\\") i++; else if (c === q) q = null; continue; }
       if (c === '"' || c === "'") q = c;
-      else if (c === "[" || c === "{") depth++;
-      else if ((c === "]" || c === "}") && --depth === 0) { i++; break; }
+      else if (c === "[" || c === "{") stack.push(c);
+      else if ((c === "]" || c === "}") && stack[stack.length - 1] === pair[c]) { stack.pop(); if (!stack.length) { i++; break; } }
+      // a close bracket of the wrong type is value text, not the end (keeps masking)
     }
+    // After the close, the rest of the line must be structure only; otherwise the value goes on (password: [Ab],hunter2).
+    // A quoted (JSON-style) key may be followed by ", next": a comma or close bracket ends it; an unquoted key may not.
+    const eol = text.indexOf("\n", i) < 0 ? text.length : text.indexOf("\n", i);
+    const rest = text.slice(i, eol).replace(/\r$/, "");
+    const quoted = /["']\\*[ \t]*(?::=|={1,3}>?|=>|:)[ \t]*$/.test(m[0]);
+    if (quoted ? !/^[ \t]*(?:[,}\]]|$)/.test(rest) : !/^[ \t\]},]*$/.test(rest)) i = eol;
     out += text.slice(last, start) + MASK; last = i; counts.secret = (counts.secret ?? 0) + 1;
     BRACKET_KEY.lastIndex = i;
   }

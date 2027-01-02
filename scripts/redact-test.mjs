@@ -291,11 +291,29 @@ for (const j of ['{"Authorization":"Basic YWRtaW46aHVudGVyMg=="}', '{"Cookie":"s
   ok("residual: account-shaped number next to a bank word blocks", residualSecrets({ s: "계좌 110-123-456789" }).length > 0 && residualSecrets({ s: "주문 2027-0102-123456" }).length === 0);
 }
 // Security review: bracketed values after a sensitive key / credential header, pretty-printed and nested.
-for (const [s, raw, tail] of [['{"Set-Cookie": [\n  "sid=abc123",\n  "csrf=zz9"\n], "ok": 1}', /abc123|zz9/, '"ok": 1}'],
+for (const [s, raw, tail] of [['{"Set-Cookie": [\n  "sid=abc123",\n  "csrf=zz9"\n], "ok": 1}', /abc123|zz9/, null],
+  ['{"password": [\n  "hunter2"\n], "ok": 1}', /hunter2/, '"ok": 1}'],
   ['{"Authorization": [\n "Basic YWRtaW46aHVudGVyMg=="\n]}', /YWRtaW46/, "}"],
   ['password: {\n  "a": ["x]y", {"b": "hunter2"}]\n}\nnext: fine', /hunter2|x\]y/, "next: fine"],
   ['cookie: [\n "sid=abc123"', /abc123/, null]]) {
   const x = redactText(s).text;
   ok(`bracket value masked whole: ${JSON.stringify(s.slice(0, 18))}`, !raw.test(x) && (tail === null || x.endsWith(tail)) && residualSecrets({ s: x }).length === 0, x);
+}
+// Security review: header skip only for a whole-mask value; trailing text after a bracket value; letter-only tokens.
+for (const s of ["Cookie: [REDACTED:x]; sid=abc123", "Cookie: [x]; sid=abc123", "Authorization: [REDACTED:secret] Basic YWRtaW46aHVudGVyMg==",
+  "password: [Ab],hunter2", "DB_PASSWORD={x};hunter2", "api_key=[a] hunter2", "secret: {x}\tr3st"]) {
+  const x = redactText(s).text;
+  ok(`no text survives after a mask/bracket: ${s}`, !/abc123|YWRtaW46|hunter2|r3st/.test(x), x);
+}
+ok("residual: header line with text after a mask is flagged", residualSecrets({ s: "Cookie: [REDACTED:cookie]; sid=abc123" }).length > 0
+  && residualSecrets({ s: "Cookie: [REDACTED:cookie]" }).length === 0 && residualSecrets({ s: '{"Cookie": "[REDACTED:cookie]"},' }).length === 0);
+{
+  let seed = 7; const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  const letters = (n) => Array.from({ length: n }, () => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[Math.floor(rnd() * 52)]).join("");
+  let miss = 0; for (let k = 0; k < 2000; k++) if (!residualSecrets({ s: `tok ${letters(24 + (k % 17))}` }).length) miss++;
+  ok("entropy: random letter-only tokens (24-40) are flagged (≤1% missed)", miss <= 20, `missed ${miss}/2000`);
+  for (const w of ["handoffSourceInputsDigestValue", "getTaskContextForReviewerInput", "ApprovalPayloadDigestBinding", "REQUIRED_EXTERNAL_EFFECT_APPROVAL",
+    "useEffectCleanupForWebSocket", "getElementsByTagNameForDocument", "scripts/blind-review-test.mjs"])
+    ok(`entropy: identifier stays clean: ${w}`, residualSecrets({ s: w }).length === 0);
 }
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
