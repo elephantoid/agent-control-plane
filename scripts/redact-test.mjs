@@ -55,4 +55,40 @@ ok("residual: short password value", residualSecrets(redactDeep({ s: "password=a
 ok("residual: short github token", residualSecrets(redactDeep({ s: "ghp_" + alnum(12) }).value).length > 0);
 ok("residual: negatives stay clean", residualSecrets(NEG.map(([, s]) => s)).length === 0);
 
+// Finding 1: prefixed/suffixed key names, quoted JSON keys, env style, and values stored under sensitive object keys.
+for (const s of ["DB_PASSWORD=CorrectHorse9", "export GITHUB_TOKEN=abcd1234efgh", `{"apiKey": "${alnum(12)}"}`, `"client_secret":"${alnum(10)}"`,
+  "aws_secret_access_key = " + alnum(20), "x-api-key: " + alnum(16)]) {
+  const x = r(s); ok(`key-name form: ${s.slice(0, 22)}`, (x.counts.secret ?? 0) >= 1 && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+const ok1 = redactDeep({ password: "hunter2", nested: { api_key: "short", refreshToken: "zz" }, note: "fine" });
+ok("object key: values under sensitive keys masked whole", ok1.value.password === "[REDACTED:secret]" && ok1.value.nested.api_key === "[REDACTED:secret]"
+  && ok1.value.nested.refreshToken === "[REDACTED:secret]" && ok1.value.note === "fine" && ok1.counts.secret === 3, JSON.stringify(ok1));
+ok("object key: residual flags an unmasked sensitive key", residualSecrets({ password: "hunter2" }).length > 0);
+ok("object key: residual clean after redactDeep", residualSecrets(ok1.value).length === 0);
+ok("key words without a value stay", r("max token budget, password policy, secret santa").text === "max token budget, password policy, secret santa");
+
+// Finding 2: residual runs on decoded strings, so a newline/tab before the secret cannot hide it.
+const SHORT = { "sk-": "sk-ant-" + alnum(12), gh: "ghp_" + alnum(12), pw: "password=abc", pk: "-----BEGIN " + "PRIVATE KEY-----", whsec: "whsec_" + alnum(10) };
+for (const [k, v] of Object.entries(SHORT)) for (const pre of ["\n", "\t", "\r\n", "x\n"]) {
+  ok(`residual after ${JSON.stringify(pre)}: ${k}`, residualSecrets({ s: pre + v }).length > 0 && residualSecrets([pre + v]).length > 0);
+}
+
+// Finding 3: every token family the server's input gate knows (cloud/src/planner.ts SECRET_RX) is masked here too.
+{
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../cloud/src/planner.ts", import.meta.url), "utf8");
+  const m = src.match(/const SECRET_RX = \/(.+)\/;\n/);
+  ok("parity: SECRET_RX found in planner.ts", !!m);
+  const GATE = new RegExp(m?.[1] ?? "$^");
+  const hex = (n) => "0123456789abcdef".repeat(8).slice(0, n);
+  const samples = ["agt_" + hex(32), "own_" + hex(16), "run_" + hex(16), "sk-" + alnum(24), "ghp_" + alnum(36), "AKIA" + rep(16, "Z"),
+    "whsec_" + alnum(20), "-----BEGIN " + "PRIVATE KEY-----\nMIIE" + alnum(20) + "\n-----END " + "PRIVATE KEY-----"];
+  const alts = (m?.[1] ?? "").replace(/^\(|\)$/g, "").split("|").length;
+  ok(`parity: one sample per SECRET_RX alternative (${alts})`, samples.length === alts);
+  for (const s of samples) {
+    const x = r(s);
+    ok(`parity: ${s.slice(0, 8)} gate-matches, masked, residual clean`, GATE.test(s) && !GATE.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
+  }
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

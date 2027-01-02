@@ -5,6 +5,9 @@
 const B = "(?<![0-9A-Za-z])", E = "(?![0-9A-Za-z])";
 const luhn = (d) => { let s = 0; for (let i = 0; i < d.length; i++) { let n = +d[d.length - 1 - i]; if (i % 2) { n *= 2; if (n > 9) n -= 9; } s += n; } return s % 10 === 0; };
 const digits = (m) => m.replace(/\D/g, "");
+// Sensitive key names, also inside longer names. Shared by the key=value rule, the residual check and object keys.
+const KEY = "[A-Za-z0-9_-]*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token|credential)[A-Za-z0-9_-]*|비밀번호|패스워드";
+const SENSITIVE_KEY = new RegExp(`^(?:${KEY})$`, "i");
 
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
@@ -15,10 +18,12 @@ export const RULES = [
   ["api_key", /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/g],
   ["api_key", /\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}/g],
   ["jwt", /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g],
-  ["token", /\b(?:agt|lse)_[A-Za-z0-9]{16,}/g],
+  ["token", /\b(?:agt|own|run|lse)_[A-Za-z0-9]{16,}/g],
+  ["token", /\bwhsec_[A-Za-z0-9+/=]{16,}/g],
   ["token", /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/g],
   ["credential_url", /\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:[^\s@/]+@/gi],
-  ["secret", /(?<![A-Za-z0-9_])(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token|비밀번호|패스워드)\s*[:=]\s*["']?(?!\[REDACTED)[^\s"',;]{4,}/gi],
+  // key=value / "key": "value" / KEY_NAME=value, with prefixed or suffixed key names (DB_PASSWORD, "apiKey", client_secret).
+  ["secret", new RegExp(`(?<![A-Za-z0-9_-])(?:${KEY})["']?\\s*[:=]\\s*["']?(?!\\[REDACTED)[^\\s"',;]{4,}`, "gi")],
   ["email", /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g],
   ["rrn", new RegExp(`${B}\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01])-?[1-8]\\d{6}${E}`, "g")],
   ["card", new RegExp(`${B}\\d(?:[ -]?\\d){12,18}${E}`, "g"), (m) => luhn(digits(m))],
@@ -35,8 +40,8 @@ export const RULES = [
 const RESIDUAL = [
   /-----BEGIN[ A-Z0-9]*PRIVATE KEY/, /\b(?:AKIA|ASIA)[0-9A-Z]{8,}/, /\bgh[pousr]_[A-Za-z0-9]{8,}|github_pat_/, /\bxox[abposr]-/,
   /\bAIza[0-9A-Za-z_-]{10,}/, /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{10,}/, /\b[sr]k_live_/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./,
-  /\b(?:agt|lse)_[A-Za-z0-9]{8,}/,
-  /(?<![A-Za-z0-9_])(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|비밀번호|패스워드)\s*[:=]\s*["']?(?!\[REDACTED)[^\s"',;]+/i,
+  /\b(?:agt|own|run|lse)_[A-Za-z0-9]{8,}/, /\bwhsec_[A-Za-z0-9+/=]{8,}/,
+  new RegExp(`(?<![A-Za-z0-9_-])(?:${KEY})["']?\\s*[:=]\\s*["']?(?!\\[REDACTED)[^\\s"',;]+`, "i"),
 ];
 
 export function redactText(s) {
@@ -51,13 +56,30 @@ export function redactDeep(v) {
   const walk = (x) => {
     if (typeof x === "string") { const r = redactText(x); for (const [k, n] of Object.entries(r.counts)) counts[k] = (counts[k] ?? 0) + n; return r.text; }
     if (Array.isArray(x)) return x.map(walk);
-    if (x && typeof x === "object") return Object.fromEntries(Object.entries(x).map(([k, y]) => [k, walk(y)]));
+    if (x && typeof x === "object") return Object.fromEntries(Object.entries(x).map(([k, y]) => {
+      // a value stored under a sensitive key name is masked whole, whatever it looks like
+      if (SENSITIVE_KEY.test(k) && (typeof y === "string" || typeof y === "number") && String(y).length > 0) { counts.secret = (counts.secret ?? 0) + 1; return [k, "[REDACTED:secret]"]; }
+      return [k, walk(y)];
+    }));
     return x;
   };
   const value = walk(v);
   return { value, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) };
 }
+// Runs on every decoded string and object key (not on JSON.stringify output, whose escapes like \n shift word
+// boundaries), plus any unmasked value under a sensitive key name.
 export function residualSecrets(v) {
-  const s = JSON.stringify(v ?? null);
-  return RESIDUAL.filter((re) => re.test(s)).map(String);
+  const found = new Set();
+  const test = (s) => { for (const re of RESIDUAL) if (re.test(s)) found.add(String(re)); };
+  const walk = (x) => {
+    if (typeof x === "string") test(x);
+    else if (Array.isArray(x)) x.forEach(walk);
+    else if (x && typeof x === "object") for (const [k, y] of Object.entries(x)) {
+      test(k);
+      if (SENSITIVE_KEY.test(k) && (typeof y === "string" || typeof y === "number") && String(y) !== "" && y !== "[REDACTED:secret]") found.add("sensitive_key:" + k);
+      walk(y);
+    }
+  };
+  walk(v);
+  return [...found];
 }
