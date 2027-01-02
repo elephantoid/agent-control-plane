@@ -341,4 +341,75 @@ for (const s of ["credentials: [admin], pass=hunter2", "password: [Ab],hunter2=x
 }
 ok("residual: unquoted key, mask, then word=value is flagged", residualSecrets({ s: "password: [REDACTED:secret], word=value" }).length > 0);
 ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"], "user": "kim"}').text.includes('"user": "kim"'));
+// Sentinel re-check 3 (7f773eb), /tmp/sentinel-acp21-probes/probe-c2.mjs, ported: split, full-width and structured
+// variants. Cases the masker now handles must not go out as is; the rest is a documented limit (docs, "한계").
+{
+  const { prepareReview } = await import("./lib/blind-review.mjs");
+  const rnd = (n, set = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") => { let s = ""; for (let i = 0; i < n; i++) s += set[(i * 7919 + 13 * i * i + 5) % set.length]; return s; };
+  const hex = (n) => rnd(n, "0123456789abcdef");
+  const key40 = "Xq7Lm2Pz9Rt4Vb8Nc1Kd6Hs3Jf5Gw0YaEe1Ui2Oo";  // 40-char random-looking base64
+  const own = "own_" + "9f3a1c7e5b2d4068a1b3c5d7e9f02468";
+  const cases = {
+    "23자 조각 2개(공백)": `${key40.slice(0, 20)} ${key40.slice(20)}`,
+    "23자 조각(줄바꿈)": `${key40.slice(0, 20)}\n${key40.slice(20)}`,
+    "8자씩 공백": key40.match(/.{1,8}/g).join(" "),
+    "4자씩 하이픈": key40.match(/.{1,4}/g).join("-"),
+    "4자씩 점": key40.match(/.{1,4}/g).join("."),
+    "한 글자씩 공백": key40.split("").join(" "),
+    "한글 섞기(3자마다 '가')": key40.match(/.{1,3}/g).join("가"),
+    "기호 섞기(4자마다 '@')": key40.match(/.{1,4}/g).join("@"),
+    "hex 23자": hex(23),
+    "hex 20 + 공백 + hex 20": `${hex(20)} ${hex(20)}`,
+    "hex+base64 혼합 30": hex(15) + rnd(15),
+    "own_ 토큰 '_' 뒤 공백": own.replace("_", "_ "),
+    "own_ 토큰 접두사 대문자 OWN_": own.toUpperCase(),
+    "own_ 토큰을 'own' 'token' 으로 쪼갬": `owner: own\n_${own.slice(4)}`,
+    "agt_ 토큰 반으로(줄바꿈)": "agt_" + hex(32).slice(0, 16) + "\n" + hex(32).slice(16),
+    "ghp_ 토큰 따옴표 연결식": `"ghp_${rnd(18)}" + "${rnd(18)}"`,
+    "JSON 배열로 쪼갠 키": JSON.stringify([key40.slice(0, 13), key40.slice(13, 26), key40.slice(26)]),
+    "URL 안 path 토큰": `https://api.example.com/v1/${key40}/data`,
+    "URL path 조각": `https://api.example.com/v1/${key40.slice(0, 20)}/${key40.slice(20)}`,
+    "저엔트로피 긴 비밀(단어형)": "password-is-correcthorsebatterystaple",
+    "비밀번호 한국어 문장": "DB 접속 암호는 Tr0ub4dor&3 입니다",
+    "패스프레이즈 문장": "the admin login is admin / hunter2hunter2",
+    "AWS secret(키워드 없음)": "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY",
+    "전화 한글숫자": "공일공-일이삼사-오육칠팔",
+    "전화 전각숫자": "０１０-１２３４-５６７８",
+    "이메일 전각 @": "hong＠example.com",
+    "주민번호 전각": "９００１０１-１２３４５６７",
+    "이름+전화 분리행": "홍길동\n010\n1234\n5678",
+  };
+  const LIMIT = new Set(["한 글자씩 공백", "저엔트로피 긴 비밀(단어형)", "비밀번호 한국어 문장", "패스프레이즈 문장", "전화 한글숫자", "이름+전화 분리행"]);
+  for (const [name, v] of Object.entries(cases)) {
+    const p = prepareReview({ title: "t", brief_origin: "owner", args: { brief: "b" }, rules: "", inputs: [{ step: "x", from: "a", result: v }] });
+    const asIs = p.ok && JSON.stringify(p.input.inputs[0].result) === JSON.stringify(v);
+    if (!LIMIT.has(name)) ok(`probe-c2: ${name} is masked or blocked`, !asIs, JSON.stringify(p.input?.inputs?.[0]?.result ?? p.reason));
+  }
+  ok("probe-c2: split agt_ half leaves no raw hex tail", !/[0-9a-f]{16}/.test(redactText(cases["agt_ 토큰 반으로(줄바꿈)"]).text));
+  // over-masking and over-blocking that went away (word-bounded key names, images masked instead of blocked)
+  const send = (v) => prepareReview({ title: "t", brief_origin: "owner", args: { brief: "b" }, rules: "", inputs: [{ result: v }] });
+  for (const v of ["tokenizer: BPE 32k vocab", "Secretary: 김 비서", "secretariat: 총무팀", "tokenized: true"])
+    ok(`word-bounded key: ${v} kept`, redactText(v).text === v && send(v).ok, redactText(v).text);
+  for (const v of ["DB_PASSWORD=hunter2x", "apiKey: 'abcd1234'", "x-api-key: abcd1234", "csrftoken=abcd1234", "userPassword = hunter2x",
+    "AWS_SECRET_ACCESS_KEY=abcd", "password2: hunter2x", "secrets: abcd1234"])
+    ok(`word-bounded key: ${v} masked`, !/hunter2x|abcd/.test(redactText(v).text), redactText(v).text);
+  ok("word-bounded key: a skipped key does not swallow a real one after it", !redactText("tokenizer: bpe, password=hunter2x").text.includes("hunter2x")
+    && redactText("tokenizer: bpe, password=hunter2x").text.startsWith("tokenizer: bpe"));
+  ok("word-bounded key: object keys", redactDeep({ tokenizer: "bpe", Secretary: "김", userPassword: "x1" }).value.tokenizer === "bpe"
+    && redactDeep({ userPassword: "x1" }).value.userPassword === "[REDACTED:secret]");
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+  ok("image: base64 PNG masked, not blocked", send(`이미지 ${png}`).ok && redactText(`data:image/png;base64,${png}`).text === "[REDACTED:image]");
+  // NFKC: full-width digits, ＠ and dashes
+  for (const [v, kind] of [["０１０-１２３４-５６７８", "phone"], ["hong＠example.com", "email"], ["９００１０１－１２３４５６７", "rrn"], ["ｐａｓｓｗｏｒｄ＝hunter2x", "secret"]])
+    ok(`NFKC: ${v} → ${kind}`, redactText(v).text.includes(`[REDACTED:${kind}]`), redactText(v).text);
+  // ordinary log lines and prose stay sendable (no over-blocking)
+  const lines = ["2027-01-02 10:52:30 GET /api/v1/tasks 503 120ms user=kim", "PR #21 head 7f773eb: contract 68/0, e2e 17/0, redact 230/0",
+   "s3.ap-northeast-2.amazonaws.com 에서 5xx 증가", "Node.js v22.22.3, wrangler 4.12.0, cargo 1.93.0", "지난주 503 x120, 02:00-02:10 사이 집중",
+   "ERROR [main] c.e.App: Connection refused: localhost/127.0.0.1:5432", "k8s pod api-7d9f8b6c5d-x2x9q CrashLoopBackOff (restarts 14)",
+   "build 20270102-1234567 failed at step test:unit", "user1a, user2b, user3c 가 동시에 로그인", "Chrome/131.0.6778.86 Safari/537.36 Mozilla/5.0",
+   "sha1 da39a3ee5e6b4b0d3255bfef95601890afd80709 확인", "image nginx@sha256:0d17b565c37bcbd895e9d92315a05c1c3c9a29f762b011a10c54a66cd53c9b31",
+   "traceparent 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "JIRA ACP-123, ACP-124, ACP-125 진행", "GA4 G-ABC123XYZ9 이벤트 수집 중단",
+   "releases v1.2.3-rc1 v1.2.4-rc2 v1.2.5", "주문번호 A1B2C3D4 / B2C3D4E5 / C3D4E5F6", "getUserById(42) returned null for tenant t-9a8b"];
+  for (const l of lines) ok(`prose stays sendable: ${l.slice(0, 30)}`, send(l).ok, JSON.stringify(send(l).reason));
+}
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

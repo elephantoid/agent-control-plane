@@ -121,11 +121,14 @@ ok("quote: raw PII quote matches masked material", quoteFound("RAW-OK 로그 담
 ok("quote: a mask token alone is not a quote", !quoteFound("[REDACTED:email]", pr.input) && !quoteFound("담당 [REDACTED:email], [REDACTED:phone]", pr.input));
 ok("quote: raw PII absent from masked material", !JSON.stringify(pr.input).includes("kim@example.com"));
 
-// CLI, end to end with a stub reviewer (never a provider). Ports Sentinel's drive-4b.sh: a blocked prepare never
-// reaches the reviewer; an ok one sends only masked text; the reviewer folder holds nothing but input.json.
+// CLI, end to end with a stub reviewer (never a provider). Ports Sentinel's drive-4b.sh / drive-cli.sh: a blocked
+// prepare never reaches the reviewer; an ok one sends only masked text; the reviewer folder holds nothing but input.json;
+// inbox files are per task, so overlapping runs never consume each other's files (Sentinel 4-a), and the inbox must be
+// 0700 (4-b); stale folders are swept (4-c).
 {
   const fs = await import("node:fs"), os = await import("node:os");
-  const { execFileSync } = await import("node:child_process");
+  const { execFileSync, execFile } = await import("node:child_process");
+  const SCRIPT = new URL("./blind-review.mjs", import.meta.url).pathname;
   const home = fs.mkdtempSync(os.tmpdir() + "/br-home-"), log = `${home}/stub.log`, stub = `${home}/ai`;
   fs.writeFileSync(stub, `#!/usr/bin/env node
 const fs = require("fs"); const a = process.argv.slice(2); const f = a[a.indexOf("--file") + 1];
@@ -134,59 +137,105 @@ process.stdout.write(JSON.stringify(process.env.STUB_OUT ? JSON.parse(process.en
   text: JSON.stringify([{ claim: "503 급증", quote: "RAW-SRC 503 x120 로그 발췌" }, { claim: "지어냄", quote: "없는 문장입니다 정말로요" }]) }));
 `, { mode: 0o755 });
   const env = { ...process.env, AGENTD_HOME: home, BLIND_REVIEW_AI: stub };
-  const inbox = `${home}/blind-review`; fs.mkdirSync(inbox, { recursive: true });
-  const cli = (args, extra = {}) => { try { return JSON.parse(execFileSync(process.execPath, [new URL("./blind-review.mjs", import.meta.url).pathname, ...args],
+  const inbox = `${home}/blind-review`;
+  const cli = (args, extra = {}) => { try { return JSON.parse(execFileSync(process.execPath, [SCRIPT, ...args],
     { encoding: "utf8", env: { ...env, ...extra }, stdio: ["ignore", "pipe", "ignore"] })); } catch { return {}; } };
+  const cliAsync = (args) => new Promise((res) => execFile(process.execPath, [SCRIPT, ...args], { encoding: "utf8", env }, (e, so) => res((() => { try { return JSON.parse(so); } catch { return {}; } })())));
   const calls = () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const T = withSource.id; // tsk_fake1
   const own = "own_" + "1b".repeat(16), hook = "https://hooks.slack" + ".com/services/T00000000/B00000000/" + "X".repeat(24);
   const secretSource = { ...withSource.handoff_source, inputs: [...withSource.handoff_source.inputs,
     { step: "logs", from: null, kind: "tool", result: { text: `owner ${own} hook ${hook} {"password": "hunter2hunter2"}` } }] };
 
-  fs.writeFileSync(`${inbox}/claim.json`, JSON.stringify({ task: { ...withSource, handoff_source: secretSource } }));
-  const p1 = cli(["prepare"]);
+  // 4-b: the inbox must be 0700 and the caller's; `inbox` makes (or tightens) it.
+  fs.mkdirSync(inbox, { recursive: true, mode: 0o755 }); fs.chmodSync(inbox, 0o755);
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: withSource }));
+  const p0 = cli(["prepare", T]);
+  ok("4-b: prepare stops when the inbox is not 0700, claim untouched", p0.ok === false && p0.reason === "inbox 권한" && fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(p0));
+  ok("4-b: inbox command tightens the inbox to 0700", cli(["inbox"]).ok === true && (fs.statSync(inbox).mode & 0o777) === 0o700);
+  fs.unlinkSync(`${inbox}/claim-${T}.json`);
+  ok("CLI: prepare without a task_id is refused", cli(["prepare"]).ok === false && cli(["finish"]).ok === false);
+
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, handoff_source: secretSource } }));
+  const p1 = cli(["prepare", T]);
   const sent = p1.dir && fs.existsSync(`${p1.dir}/input.json`) ? fs.readFileSync(`${p1.dir}/input.json`, "utf8") : "";
-  ok("CLI prepare: ok, inbox claim.json consumed", p1.ok === true && !fs.existsSync(`${inbox}/claim.json`), JSON.stringify(p1));
+  ok("CLI prepare: ok, inbox claim consumed", p1.ok === true && !fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(p1));
   ok("CLI prepare: folder is 0700 and holds only input.json (+ marker)", !!p1.dir && (fs.statSync(p1.dir).mode & 0o777) === 0o700
     && fs.readdirSync(p1.dir).sort().join() === ".acp-blind-review,input.json");
   ok("CLI prepare: no canary, lease, first pass or raw secret in the file", sent.includes("RAW-SRC") && ![CANARY, LEASE, FIRST, own, hook, "hunter2"].some((x) => sent.includes(x)));
-  ok("CLI review: without first.json → 1차 결과 없음, reviewer not called", cli(["review", p1.dir]).reason === "1차 결과 없음" && calls().length === 0);
-  fs.writeFileSync(`${inbox}/first.json`, JSON.stringify([{ claim: "f1", quote: "OWNER-BRIEF-RAW 지난주 접속 로그" }, { claim: "f2", quote: `${CANARY} 원인은 캐시 만료다` }]));
-  const rv = cli(["review", p1.dir]);
+  ok("CLI review: without first file → 1차 결과 없음, reviewer not called", cli(["review", T, p1.dir]).reason === "1차 결과 없음" && calls().length === 0);
+  fs.writeFileSync(`${inbox}/first-${T}.json`, JSON.stringify([{ claim: "f1", quote: "OWNER-BRIEF-RAW 지난주 접속 로그" }, { claim: "f2", quote: `${CANARY} 원인은 캐시 만료다` }]));
+  const rv = cli(["review", T, p1.dir]);
   const c = calls();
   ok("CLI review: reviewer called once with the fixed argv", c.length === 1 && c[0].argv[0] === "review-blind" && c[0].argv[1] === "--json" && c[0].argv[3] === `${p1.dir}/input.json`);
   ok("CLI review: reviewer cwd is the prepare folder, nothing but input.json to read", c.length > 0 && c[0].cwd === p1.dir && c[0].ls.sort().join() === ".acp-blind-review,input.json");
   ok("CLI review: attachment has no raw secret", c.length > 0 && ![own, hook, "hunter2", LEASE].some((x) => c[0].file.includes(x)));
-  ok("CLI review: first.json consumed before the reviewer ran", !fs.existsSync(`${inbox}/first.json`));
+  ok("CLI review: first file consumed before the reviewer ran", !fs.existsSync(`${inbox}/first-${T}.json`));
   ok("CLI review: second-pass quotes checked", rv.ok === true && rv.second?.kept?.length === 1 && rv.second.dropped === 1, JSON.stringify(rv));
   ok("CLI review: first-pass quotes checked against the reviewer material, not the claim", rv.first?.kept?.length === 1 && rv.first.kept[0].claim === "f1" && rv.first.dropped === 1);
-  fs.writeFileSync(`${inbox}/first.json`, "[]");
-  ok("CLI review: empty reviewer output → 빈 출력", cli(["review", p1.dir], { STUB_OUT: JSON.stringify({ backend: "antigravity", model: "g", text: "  " }) }).reason === "빈 출력");
-  fs.writeFileSync(`${inbox}/first.json`, "[]");
-  ok("CLI review: non-JSON findings → 형식 오류", cli(["review", p1.dir], { STUB_OUT: JSON.stringify({ backend: "antigravity", model: "g", text: "그냥 글" }) }).reason === "형식 오류");
-  fs.writeFileSync(`${inbox}/first.json`, "[]");
-  ok("CLI review: failing reviewer → 실패", cli(["review", p1.dir], { BLIND_REVIEW_AI: "/nonexistent/ai" }).reason === "실패");
+  fs.writeFileSync(`${inbox}/first-${T}.json`, "[]");
+  ok("CLI review: empty reviewer output → 빈 출력", cli(["review", T, p1.dir], { STUB_OUT: JSON.stringify({ backend: "antigravity", model: "g", text: "  " }) }).reason === "빈 출력");
+  fs.writeFileSync(`${inbox}/first-${T}.json`, "[]");
+  ok("CLI review: non-JSON findings → 형식 오류", cli(["review", T, p1.dir], { STUB_OUT: JSON.stringify({ backend: "antigravity", model: "g", text: "그냥 글" }) }).reason === "형식 오류");
+  fs.writeFileSync(`${inbox}/first-${T}.json`, "[]");
+  ok("CLI review: failing reviewer → 실패", cli(["review", T, p1.dir], { BLIND_REVIEW_AI: "/nonexistent/ai" }).reason === "실패");
+  ok("CLI review: refuses the folder under another task id", cli(["review", "tsk_other", p1.dir]).reason === "실패");
 
   const before = calls().length;
-  fs.writeFileSync(`${inbox}/claim.json`, JSON.stringify({ task: { ...withSource, handoff_source: { ...secretSource, inputs: [{ kind: "tool", result: "-----BEGIN PRIVATE KEY-----\nMIIEv" + "Q".repeat(60) }] } } }));
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, handoff_source: { ...secretSource, inputs: [{ kind: "tool", result: "-----BEGIN PRIVATE KEY-----\nMIIEv" + "Q".repeat(60) }] } } }));
   const tmpBefore = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length;
-  const p2 = cli(["prepare"]);
+  const p2 = cli(["prepare", T]);
   ok("CLI prepare: residual secret → 비밀 제거 실패, no folder, claim consumed", p2.ok === false && p2.reason === "비밀 제거 실패" && !p2.dir
-    && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpBefore && !fs.existsSync(`${inbox}/claim.json`));
-  fs.writeFileSync(`${inbox}/claim.json`, JSON.stringify({ task: handoff }));
-  ok("CLI prepare: 원자료 없음", cli(["prepare"]).reason === "원자료 없음" && calls().length === before);
-  ok("CLI review: refuses a folder prepare did not make", cli(["review", home]).reason === "실패" && calls().length === before);
+    && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("acp-blind-")).length === tmpBefore && !fs.existsSync(`${inbox}/claim-${T}.json`));
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: { ...withSource, id: "tsk_zzz" } }));
+  ok("CLI prepare: claim for another task id → 실패, consumed", cli(["prepare", T]).detail === "claim is for another task" && !fs.existsSync(`${inbox}/claim-${T}.json`));
+  fs.writeFileSync(`${inbox}/claim-tsk_fake1.json`, JSON.stringify({ task: { ...handoff, id: "tsk_fake1" } }));
+  ok("CLI prepare: 원자료 없음", cli(["prepare", "tsk_fake1"]).reason === "원자료 없음" && calls().length === before);
+  ok("CLI review: refuses a folder prepare did not make", cli(["review", T, home]).reason === "실패" && calls().length === before);
+
+  // 4-a: two overlapping runs (tasks A and B) in the same inbox. Each prepare gets its own claim; neither run's
+  // first pass or finish touches the other's files.
+  const A = "tsk_aaaaaaaa", Bt = "tsk_bbbbbbbb";
+  const mk = (id, topic) => ({ task: { ...withSource, id, handoff_source: { ...withSource.handoff_source, origin_title: topic } } });
+  fs.writeFileSync(`${inbox}/claim-${A}.json`, JSON.stringify(mk(A, "TOPIC-A")));
+  fs.writeFileSync(`${inbox}/claim-${Bt}.json`, JSON.stringify(mk(Bt, "TOPIC-B")));
+  const [pa, pb] = await Promise.all([cliAsync(["prepare", A]), cliAsync(["prepare", Bt])]);
+  const topic = (p) => p.dir ? JSON.parse(fs.readFileSync(`${p.dir}/input.json`, "utf8")).topic : null;
+  ok("4-a: overlapping prepares each get their own task", pa.ok && pb.ok && topic(pa) === "TOPIC-A" && topic(pb) === "TOPIC-B", JSON.stringify([pa, pb]));
+  fs.writeFileSync(`${inbox}/first-${A}.json`, JSON.stringify([{ claim: "a", quote: "OWNER-BRIEF-RAW 지난주 접속 로그" }]));
+  fs.writeFileSync(`${inbox}/first-${Bt}.json`, JSON.stringify([{ claim: "b", quote: "OWNER-BRIEF-RAW 지난주 접속 로그" }]));
+  const ra = cli(["review", A, pa.dir]);
+  ok("4-a: review of A consumes only A's first pass", ra.first?.kept?.[0]?.claim === "a" && fs.existsSync(`${inbox}/first-${Bt}.json`));
+  fs.writeFileSync(`${inbox}/claim-${Bt}.json`, JSON.stringify(mk(Bt, "TOPIC-B2")));
+  ok("4-a: finish of A leaves B's inbox files and folder alone", cli(["finish", A, pa.dir]).ok === true && !fs.existsSync(pa.dir)
+    && fs.existsSync(`${inbox}/first-${Bt}.json`) && fs.existsSync(`${inbox}/claim-${Bt}.json`) && fs.existsSync(pb.dir));
+  ok("4-a: finish of A refuses B's folder", cli(["finish", A, pb.dir]).ok === false && fs.existsSync(pb.dir));
+  ok("4-a: finish of B removes B's files and folder", cli(["finish", Bt, pb.dir]).ok === true && !fs.existsSync(pb.dir)
+    && !fs.existsSync(`${inbox}/first-${Bt}.json`) && !fs.existsSync(`${inbox}/claim-${Bt}.json`));
+  // lock: a lock held by a dead process is stale and taken over; a live one makes the command wait, then fail
+  fs.writeFileSync(`${inbox}/.lock`, "999999");
+  ok("lock: a dead holder's lock is taken over", cli(["finish", A]).ok === true && !fs.existsSync(`${inbox}/.lock`));
+
+  // 4-c: folders and inbox files older than 2 h are swept by the next prepare
+  const stale = fs.mkdtempSync(os.tmpdir() + "/acp-blind-"); fs.writeFileSync(`${stale}/.acp-blind-review`, "tsk_old");
+  const oldT = new Date(Date.now() - 3 * 3600 * 1000);
+  fs.utimesSync(`${stale}/.acp-blind-review`, oldT, oldT);
+  fs.writeFileSync(`${inbox}/claim-tsk_old.json`, "{}"); fs.utimesSync(`${inbox}/claim-tsk_old.json`, oldT, oldT);
+  const fresh = fs.mkdtempSync(os.tmpdir() + "/acp-blind-"); fs.writeFileSync(`${fresh}/.acp-blind-review`, "tsk_new");
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: withSource }));
+  const p3 = cli(["prepare", T]);
+  ok("4-c: stale folder and inbox file swept, fresh folder kept", p3.ok && !fs.existsSync(stale) && !fs.existsSync(`${inbox}/claim-tsk_old.json`) && fs.existsSync(fresh), JSON.stringify(p3));
+  cli(["finish", T, p3.dir]); cli(["finish", "tsk_new", fresh]);
 
   const foreign = fs.mkdtempSync(os.tmpdir() + "/acp-blind-"); // right name, no marker
-  const f1 = cli(["finish", foreign]);
+  const f1 = cli(["finish", T, foreign]);
   ok("CLI finish: refuses a folder without the marker", f1.ok === false && fs.existsSync(foreign));
   fs.rmSync(foreign, { recursive: true, force: true });
-  fs.writeFileSync(`${inbox}/first.json`, "[]");
-  const f2 = p1.dir ? cli(["finish", p1.dir]) : {};
-  ok("CLI finish: removes the prepare folder and leftover inbox files", f2.ok === true && !fs.existsSync(p1.dir) && !fs.existsSync(`${inbox}/first.json`));
-  let si = {}; try { si = JSON.parse(execFileSync(process.execPath, [new URL("./blind-review.mjs", import.meta.url).pathname, "prepare", "--stdin"],
-    { encoding: "utf8", env, input: JSON.stringify({ task: withSource }), stdio: ["pipe", "pipe", "ignore"] })); } catch {}
-  ok("CLI prepare --stdin", si.ok === true);
-  for (const n of fs.readdirSync(os.tmpdir())) if (n.startsWith("acp-blind-")) { const d = `${os.tmpdir()}/${n}`; if (fs.existsSync(`${d}/.acp-blind-review`)) cli(["finish", d]); }
+  fs.writeFileSync(`${inbox}/first-${T}.json`, "[]");
+  const f2 = p1.dir ? cli(["finish", T, p1.dir]) : {};
+  ok("CLI finish: removes the prepare folder and that task's inbox files", f2.ok === true && !fs.existsSync(p1.dir) && !fs.existsSync(`${inbox}/first-${T}.json`));
+  ok("CLI: no --stdin path any more", cli(["prepare", "--stdin"]).ok === false);
+  for (const n of fs.readdirSync(os.tmpdir())) if (n.startsWith("acp-blind-")) { const d = `${os.tmpdir()}/${n}`; try { const m = fs.readFileSync(`${d}/.acp-blind-review`, "utf8"); if (m.startsWith("tsk_")) fs.rmSync(d, { recursive: true, force: true }); } catch {} }
   fs.rmSync(home, { recursive: true, force: true });
 }
 

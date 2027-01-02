@@ -29,7 +29,27 @@ const NEXT_KEY = String.raw`(?:${QKEY}|[A-Za-z_][A-Za-z0-9_.-]*[ \t]*(?::|=))`; 
 const AFTER = String.raw`(?=[ \t}\]]*(?:\r?\n|$)|[ \t}\]]*,[ \t]*(?:$|${QKEY}|\r?\n[ \t]*(?:[}\]]|${NEXT_KEY})))`;
 const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>${AFTER}|\[REDACTED:[a-z_]+\][ \t]*${AFTER})`;
 const NOT_DONE = String.raw`(?![ \t]*${MASKED})`; // [ \t]* so SEP cannot backtrack a space to dodge it
-const SENSITIVE_KEY = new RegExp(WORDS, "i"); // object keys: unanchored (userPassword, tokenValue, 비밀번호_확인)
+// WORDS/KEY only pre-filter; a name counts as sensitive when a sensitive word is a whole word of it, split at _ - . and
+// camelCase (DB_PASSWORD, apiKey, x-api-key, userPassword, AWS_SECRET_ACCESS_KEY, csrftoken), not a part of another word
+// (tokenizer, Secretary). Korean names keep substring matching (비밀번호_확인).
+const WHOLE = new Set(["password", "passwords", "passwd", "pwd", "passphrase", "secret", "secrets", "token", "tokens", "credential",
+  "credentials", "authorization", "cookie", "cookies", "apikey", "apikeys", "accesskey", "accesstoken", "authtoken", "privatekey",
+  "accountkey", "secretkey", "clientsecret", "sharedaccesskey", "sharedaccesssignature"]);
+const SUFFIX = /^[a-z]{2,}(?:token|tokens|secret|secrets|password|passwd)$/; // csrftoken, dbpassword, clientsecret
+export function sensitiveName(name) {
+  const n = String(name ?? "");
+  if (/비밀번호|패스워드/.test(n)) return true;
+  const w = n.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase()
+    .split(/[^a-z0-9]+/).map((x) => x.replace(/\d+$/, "")).filter(Boolean);
+  for (let i = 0; i < w.length; i++) {
+    if (WHOLE.has(w[i]) || SUFFIX.test(w[i])) return true;
+    if (i + 1 < w.length && WHOLE.has(w[i] + w[i + 1])) return true;
+    if (i + 2 < w.length && WHOLE.has(w[i] + w[i + 1] + w[i + 2])) return true;
+  }
+  return false;
+}
+const leadName = (m) => (String(m).match(/^[A-Za-z0-9_\-가-힣]+/) ?? [""])[0];
+const SENSITIVE_KEY = { test: (k) => sensitiveName(k) }; // object keys
 const MASK = "[REDACTED:secret]";
 const isEmpty = (y) => y == null || y === "" || typeof y === "boolean"
   || (Array.isArray(y) && y.length === 0) || (typeof y === "object" && !Array.isArray(y) && Object.keys(y).length === 0);
@@ -65,11 +85,13 @@ export const RULES = [
   // URL parameters that carry credentials: ?key= ?token= &sig= X-Amz-Signature= … (the name stays, the value goes)
   ["url_param", /(?<=[?&;](?:[A-Za-z0-9_.-]*(?:key|token|sig|signature|secret|password|passwd|pwd|auth|credential|session|code)[A-Za-z0-9_.-]*|X-Amz-[A-Za-z-]+|X-Goog-[A-Za-z-]+|AWSAccessKeyId)=)[^&\s#"'<>]+/gi],
   // key=value / "key": "value" / KEY_NAME=value, with prefixed or suffixed key names (DB_PASSWORD, "apiKey", client_secret).
-  ["secret", new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}${VALUE}`, "gi")],
-  // Opaque ids: hex runs of 24+ (hashes, own_/Twilio-style hex secrets) and UUIDs. Masking is always safe; it keeps the
+  ["secret", new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}${VALUE}`, "gi"), (m) => sensitiveName(leadName(m))],
+  // inline images (data:image/…;base64, PNG/JPEG/GIF/WebP bodies): not secrets, masked so they do not stop the review
+  ["image", /(?:data:image\/[a-z0-9+.-]+;base64,)?(?<![A-Za-z0-9+/])(?:iVBORw0KGgo|\/9j\/|R0lGOD[lh]|UklGR)[A-Za-z0-9+/]{16,}={0,2}/g],
+  // Opaque ids: hex runs of 16+ with a hex letter (hashes, own_/Twilio-style hex secrets) and UUIDs. Masking is always safe; it keeps the
   // fail-closed residual check below from stopping every review that mentions a commit or a task id.
   // ACP task/request ids (tsk_/req_ + 32 hex) are not credentials and stay readable; lse_/att_/own_/run_ do not.
-  ["hex", /(?<![A-Za-z0-9]|\b(?:tsk|req)_)[0-9a-fA-F]{24,}(?![A-Za-z0-9])/g],
+  ["hex", /(?<![A-Za-z0-9]|\b(?:tsk|req)_)(?=[0-9]*[a-fA-F])[0-9a-fA-F]{16,}(?![A-Za-z0-9])/g],
   ["id", /(?<![A-Za-z0-9])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![A-Za-z0-9])/g],
   // scp-style git remotes (git@host:org/repo) are not emails
   ["email", /(?<![A-Za-z0-9._%+-])(?!git@[A-Za-z0-9.-]+:)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g],
@@ -101,8 +123,11 @@ const RESIDUAL = [
   new RegExp(String.raw`${BANK}[^\n]{0,20}?(?<![0-9])\d{2,6}-\d{2,6}-\d{2,7}(?![0-9])`, "i"),
   /(?<![A-Za-z0-9-])(?:(?:proxy-)?authorization|(?:set-)?cookie)\\*["']?[ \t]*:(?![ \t]*["'\\]*\[REDACTED:[a-z_]+\]["'\\]*[ \t]*[}\],]*[ \t]*(?:\r?\n|$))[ \t]*\S/i, // anything but one whole mask
   // looser than the masker: after a sensitive key and separator, any quote run, then any non-space that is not exactly a mask
-  new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "i"),
 ];
+// looser than the masker: after a sensitive key and separator, any quote run, then any non-space that is not exactly a
+// mask (names checked with sensitiveName)
+const RESIDUAL_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "gi");
+const keyResidual = (s) => { for (const m of String(s).matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0]))) return true; return false; };
 // … and, independent of every rule above, anything that still looks random. Scored locally: every 20-character window
 // of a base64/hex/base64url run of 24+ (so a random token behind a long word path or prefix is not diluted). A window
 // is "random" when letter/digit and lower→upper changes are frequent (random base64 ≈ 0.48 per char, hex ≈ 0.47;
@@ -127,11 +152,27 @@ export function looksRandom(run) {
   for (let i = 0; i + WIN <= a.length; i++) if (random(a.slice(i, i + WIN))) return true;
   return false;
 }
+// separators: spaces/newlines, and punctuation or Korean between pieces (Xq7L.m2Pz, Xq7L@m2Pz, Xq7가Lm2, ["Xq7L","m2Pz"])
+const SEPS = String.raw`(?:\s+|[.@,;:|"'\[\]가-힣]+\s*)`;
+const FRAGS = new RegExp(String.raw`[A-Za-z0-9+/_=-]{3,}(?:${SEPS}[A-Za-z0-9+/_=-]{3,})+`, "g");
+const SPLIT = new RegExp(SEPS, "g");
+const tokenish = (p) => (/\d/.test(p) && /[A-Za-z]/.test(p)) || (/[a-z]/.test(p) && /[A-Z]/.test(p) && badUpper(p.replace(/[^A-Za-z]/g, "")) > 0);
 const QUERY = /[?&;][^=\s&#"'<>]+=([^&\s#"'<>]{16,})/g;
 function entropyHits(s) {
   const t = String(s).replace(/\[REDACTED:[a-z_]+\]/g, " ").replace(/\b(?:tsk|req)_[0-9a-f]{32}\b/g, " ");
   const hits = [];
   for (const m of t.matchAll(RUN)) if (looksRandom(m[0])) hits.push("high_entropy");
+  // Pieces of a token split by spaces or newlines ("Xq7Lm2Pz9R t4Vb8Nc1Kd"): consecutive token-like pieces of 6+ are
+  // joined and scored again. Only pieces with a digit and a letter, or misplaced uppercase, join, so prose does not.
+  for (const m of t.matchAll(FRAGS)) {
+    let run = "";
+    for (const p of m[0].split(SPLIT)) {
+      if (p.length >= 3 && tokenish(p)) { run += p; continue; }
+      if (run.length >= 24 && looksRandom(run)) hits.push("split_high_entropy");
+      run = "";
+    }
+    if (run.length >= 24 && looksRandom(run)) hits.push("split_high_entropy");
+  }
   for (const m of t.matchAll(QUERY)) if (looksRandom(m[1]) || /^[A-Za-z0-9+/_%-]{32,}={0,2}$/.test(m[1])) hits.push("url_query_value");
   return hits;
 }
@@ -143,7 +184,7 @@ function maskBlockScalars(text, counts) {
   const lines = text.split("\n"), out = [];
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(BLOCK);
-    if (!m) { out.push(lines[i]); continue; }
+    if (!m || !sensitiveName(leadName(lines[i].slice(m[1].length + m[2].length)))) { out.push(lines[i]); continue; }
     const indent = m[1].length + m[2].length;
     out.push(m[1] + m[2] + MASK); counts.secret = (counts.secret ?? 0) + 1;
     while (i + 1 < lines.length && (lines[i + 1].trim() === "" || lines[i + 1].match(/^[ \t]*/)[0].length > indent)) i++;
@@ -162,6 +203,7 @@ function maskBracketValues(text, counts) {
   for (let m; (m = BRACKET_KEY.exec(text)); ) {
     const start = m.index + m[0].length;
     if (start < last) continue;
+    if (!/^(?:proxy-)?authorization|^(?:set-)?cookie/i.test(m[0]) && !sensitiveName(leadName(m[0]))) { BRACKET_KEY.lastIndex = m.index + 1; continue; }
     const stack = [], pair = { "]": "[", "}": "{" };
     let q = null, i = start, closed = false;
     // One state machine for the value and for anything after it: the value ends at its matching close when only
@@ -189,9 +231,18 @@ function maskBracketValues(text, counts) {
 }
 export function redactText(s) {
   const counts = {};
-  let text = maskBracketValues(maskBlockScalars(String(s), counts), counts);
+  // NFKC first: full-width digits and ＠, compatibility dashes and spaces become the ASCII forms the rules know.
+  let text = maskBracketValues(maskBlockScalars(String(s).normalize("NFKC"), counts), counts);
   for (const [kind, re, keep] of RULES) {
-    text = text.replace(re, (m) => { if (keep && !keep(m)) return m; counts[kind] = (counts[kind] ?? 0) + 1; return `[REDACTED:${kind}]`; });
+    if (!keep) { text = text.replace(re, () => { counts[kind] = (counts[kind] ?? 0) + 1; return `[REDACTED:${kind}]`; }); continue; }
+    // a skipped match must not swallow what follows it (tokenizer: x, password=y): resume one character later
+    let out = "", last = 0; re.lastIndex = 0;
+    for (let m; (m = re.exec(text)); ) {
+      if (!keep(m[0])) { re.lastIndex = m.index + 1; continue; }
+      out += text.slice(last, m.index) + `[REDACTED:${kind}]`; last = m.index + m[0].length; counts[kind] = (counts[kind] ?? 0) + 1;
+      re.lastIndex = last;
+    }
+    text = out + text.slice(last);
   }
   return { text, counts };
 }
@@ -214,7 +265,10 @@ export function redactDeep(v) {
 // boundaries), plus any unmasked value under a sensitive key name.
 export function residualSecrets(v) {
   const found = new Set();
-  const test = (s) => { for (const re of RESIDUAL) if (re.test(s)) found.add(String(re)); for (const h of entropyHits(s)) found.add(h); };
+  const test = (s0) => { const s = String(s0).normalize("NFKC");
+    for (const re of RESIDUAL) if (re.test(s)) found.add(String(re));
+    if (keyResidual(s)) found.add("sensitive_key_value");
+    for (const h of entropyHits(s)) found.add(h); };
   const walk = (x) => {
     if (typeof x === "string") test(x);
     else if (Array.isArray(x)) x.forEach(walk);
