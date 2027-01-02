@@ -117,7 +117,7 @@ for (const s of [`password: "ghp_${alnum(36)} and-the-rest"`, `api_key=sk-ant-${
   const x = r(s); ok(`r3-3: token plus extra masked whole: ${s.slice(0, 14)}`, !/and-the-rest|extra words/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
 }
 ok("r3-3: residual flags text after a mask inside a value", residualSecrets(`password: "[REDACTED:github_token] leftover"`).length > 0);
-ok("r3-3: residual accepts an exact mask", residualSecrets(`password: "[REDACTED:secret]"`).length === 0 && residualSecrets(`password=[REDACTED:secret], next=1`).length === 0
+ok("r3-3: residual accepts an exact mask", residualSecrets(`password: "[REDACTED:secret]"`).length === 0 && residualSecrets(`"password": "[REDACTED:secret]", "next": 1`).length === 0 && residualSecrets(`password=[REDACTED:secret], next=1`).length > 0
   && residualSecrets(`password=[REDACTED:secret], hunter2 more`).length > 0 && residualSecrets(`"password": "[REDACTED:secret]", free text`).length > 0);
 // Round 3, finding 4: triple-quoted values.
 for (const s of [`password = """multi\nline secret value"""`, `secret = '''abc def\nghi'''`]) {
@@ -321,7 +321,7 @@ ok("residual: header line with text after a mask is flagged", residualSecrets({ 
 // mostly-letter random tokens with a few digits.
 for (const [s, raw] of [['tokens: [a], credentials: {\n pass: "hunter2"\n}', /hunter2/], ['{ password: [a], token: [\n "hunter2"\n] }', /hunter2/],
   ['{"password": [1], free text hunter2}', /hunter2/], ['{"password": [1], "ok": 1}', null], ["{'password': ['a'],\n 'hunter2'}", /hunter2/],
-  ['"password": ["a"], next: "fine"', null]]) {
+  ['"password": ["a"], "next": "fine"', null], ['"password": ["a"], next: "hunter2"', /hunter2/]]) {
   const x = redactText(s).text;
   ok(`bracket state kept: ${JSON.stringify(s.slice(0, 26))}`, raw ? !raw.test(x) : /ok|fine/.test(x), x);
 }
@@ -334,4 +334,11 @@ for (const [s, raw] of [['tokens: [a], credentials: {\n pass: "hunter2"\n}', /hu
   for (const w of ["handoffSourceInputsDigestValue2", "useEffectCleanupForWebSocketV3", "tmp/sentinel-acp21-probes/probe-e2e-b"])
     ok(`entropy: identifier with digits stays clean: ${w}`, residualSecrets({ s: w }).length === 0);
 }
+// Security review: a bare word= after a mask/bracket is not a next key.
+for (const s of ["credentials: [admin], pass=hunter2", "password: [Ab],hunter2=xyz", "token: [x], hunter2: y", "api_key=[REDACTED:secret], hunter2=1"]) {
+  const x = redactText(s).text;
+  ok(`bare next key does not end the value: ${s}`, !/hunter2/.test(x) && residualSecrets({ s: x }).length === 0, x);
+}
+ok("residual: unquoted key, mask, then word=value is flagged", residualSecrets({ s: "password: [REDACTED:secret], word=value" }).length > 0);
+ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"], "user": "kim"}').text.includes('"user": "kim"'));
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

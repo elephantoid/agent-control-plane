@@ -21,9 +21,12 @@ const VALUE = String.raw`(?:"""[\s\S]*?"""|'''[\s\S]*?'''|(?<e>\\*)(?<q>["'])[\s
 // Skip only a value that is exactly one mask: quoted with a matching close, or bare with nothing but a delimiter after it.
 // After a mask, only structure may follow: close brackets, end of line, or a comma before a real next key
 // ("next": / next=). "mask, free text" or "mask; more" does not count as done, so it is masked on (fail closed).
-const NEXT_KEY = String.raw`(?:\\*["'][^"'\n]*["']\\*[ \t]*(?::|=)|[A-Za-z_][A-Za-z0-9_.-]*[ \t]*(?::|=))`;
+// Only a QUOTED next key ends a value after a comma on the same line ("next": / 'next'=); a bare word= could be the
+// secret itself (password: [Ab],hunter2=xyz). A bare key may only start a new line.
+const QKEY = String.raw`\\*["'][^"'\n]*["']\\*[ \t]*(?::|=)`;
+const NEXT_KEY = String.raw`(?:${QKEY}|[A-Za-z_][A-Za-z0-9_.-]*[ \t]*(?::|=))`; // line start only
 // a comma at the end of a line also needs the next line to start with a key or a close bracket
-const AFTER = String.raw`(?=[ \t}\]]*(?:\r?\n|$)|[ \t}\]]*,[ \t]*(?:$|${NEXT_KEY}|\r?\n[ \t]*(?:[}\]]|${NEXT_KEY})))`;
+const AFTER = String.raw`(?=[ \t}\]]*(?:\r?\n|$)|[ \t}\]]*,[ \t]*(?:$|${QKEY}|\r?\n[ \t]*(?:[}\]]|${NEXT_KEY})))`;
 const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>${AFTER}|\[REDACTED:[a-z_]+\][ \t]*${AFTER})`;
 const NOT_DONE = String.raw`(?![ \t]*${MASKED})`; // [ \t]* so SEP cannot backtrack a space to dodge it
 const SENSITIVE_KEY = new RegExp(WORDS, "i"); // object keys: unanchored (userPassword, tokenValue, 비밀번호_확인)
