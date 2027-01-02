@@ -1005,6 +1005,15 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   ok("label rule: an empty list is no rows (issue titles kept)", gh[0].title === "Session expiry" && gh[1].title === "Typo", JSON.stringify(gh));
   const env = redactDeep({ env: [{ name: "DB_PASSWORD", valueFrom: { secretKeyRef: { name: "db" } } }, { name: "LOG_LEVEL", value: "debug" }] }).value;
   ok("label rule: no rows in sight → the list element the label is in (other env entries kept)", env.env[1].value === "debug" && env.env[0].valueFrom.secretKeyRef.name === "[REDACTED:secret]", JSON.stringify(env));
+  // security review of 9c6be19: an array inside a column descriptor, a header the walk masks whole, a key-like
+  // secret value, and JSON embedded in longer text (fenced block, NDJSON line)
+  for (const [name, v] of [
+    ["BigQuery policyTags", { schema: { fields: [{ name: "user" }, { name: "password", policyTags: { names: ["pii"] } }] }, rows: [{ f: [{ v: "alice" }, { v: "hunter2zq" }] }] }],
+    ["Neo4j keys + records", { keys: ["user", "password"], records: [{ _fields: ["alice", "hunter2zq"] }] }],
+    ["key-like secret value", { meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq_password"]] }],
+    ["fenced JSON", "결과:\n```json\n{\"meta\":{\"columns\":[\"password\"]},\"data\":[[\"hunter2zq\"]]}\n```"],
+    ["NDJSON line", '{"meta":{"columns":["password"]},"data":[["hunter2zq"]]}\n{"ok":true}'],
+  ]) for (const [mode, x] of modes(v)) { const r = send(x); ok(`label rule review: ${name}/${mode} masked, not blocked`, r.ok && !JSON.stringify(r.input).includes("hunter2zq"), JSON.stringify(r.reason ?? r.input?.inputs[0].result).slice(0, 200)); }
   ok("pair: a name field that is a mask names nothing", residualSecrets({ Key: "[REDACTED:secret]", Value: "prod" }).length === 0);
 }
 

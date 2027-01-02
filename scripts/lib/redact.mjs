@@ -636,10 +636,12 @@ function labelHot(v) { // the containers whose primitives must all be cellOk
     chain.push(x);
     for (const [k, y] of Object.entries(x)) {
       if (!(keyPrim(y) && (Array.isArray(x) || LABEL_KEY.test(k)))) { walk(y); continue; }
+      // the outermost ancestor with rows the label is not inside: an array inside the label's own descriptor
+      // ({name:"password", policyTags:{names:[…]}}) must not stop the climb short of the real rows
       let inside = 0, c = null, row = null; // inside: arrays on the path from this ancestor down to the label
       for (let i = chain.length - 1; i >= 0; i--) {
         if (Array.isArray(chain[i])) { inside++; if (!row) row = chain[i + 1] ?? null; }
-        if (arrays.get(chain[i]) > inside) { c = chain[i]; break; }
+        if (arrays.get(chain[i]) > inside) c = chain[i];
       }
       hot.add(c ?? row ?? chain[0]);
     }
@@ -648,23 +650,25 @@ function labelHot(v) { // the containers whose primitives must all be cellOk
   walk(v);
   return hot;
 }
-const cellBad = (y) => prim(y) && !keyPrim(y) && !primOk(y);
+// in a hot container only a label under a name-like property stays ({name:"password"}); a key-like string in a list
+// is masked like any other cell, since a column list and a row of values look the same (["user","password"] vs
+// ["alice","hunter2_password"])
+const cellBad = (x, k, y) => prim(y) && !primOk(y) && !(!Array.isArray(x) && LABEL_KEY.test(k) && keyPrim(y));
 function maskLabeled(v, hit) {
   const hot = labelHot(v);
   if (!hot.size) return v;
   const go = (x, on) => {
-    if (cellBad(x)) return on ? hit() : x;
     if (!x || typeof x !== "object") return x;
-    const o = on || hot.has(x);
-    return Array.isArray(x) ? x.map((y) => go(y, o)) : Object.fromEntries(Object.entries(x).map(([k, y]) => [k, go(y, o)]));
+    const o = on || hot.has(x), kid = (k, y) => (cellBad(x, k, y) ? (o ? hit() : y) : go(y, o));
+    return Array.isArray(x) ? x.map((y, i) => kid(i, y)) : Object.fromEntries(Object.entries(x).map(([k, y]) => [k, kid(k, y)]));
   };
   return go(v, false);
 }
 function labelResidual(v) {
   const hot = labelHot(v);
   let bad = false;
-  const go = (x, on) => { if (bad) return; if (cellBad(x)) { if (on) bad = true; return; }
-    if (!x || typeof x !== "object") return; const o = on || hot.has(x); for (const y of Object.values(x)) go(y, o); };
+  const go = (x, on) => { if (bad || !x || typeof x !== "object") return; const o = on || hot.has(x);
+    for (const [k, y] of Object.entries(x)) { if (cellBad(x, k, y)) { if (o) bad = true; } else go(y, o); } };
   if (hot.size) go(v, false);
   return bad;
 }
@@ -684,6 +688,21 @@ function jsonOf(s) {
   while (stack.length) { const [y, d] = stack.pop(); if (d > max) max = d; if (max > JSON_DEPTH) throw Object.assign(new RangeError("JSON string nested too deep"), { code: "INPUT_DEPTH" });
     for (const z of Object.values(y)) if (z && typeof z === "object") stack.push([z, d + 1]); }
   return x;
+}
+// JSON inside a longer text: fenced blocks (```json … ```) and lines that are a JSON object or array (NDJSON, a log
+// line); [start, end, value] of each, the whole string first when it is JSON itself
+const FENCE = /```[\w-]*[ \t]*\r?\n([\s\S]*?)```/g;
+function jsonRegions(s) {
+  const whole = jsonOf(s);
+  if (whole !== undefined) return [[0, s.length, whole]];
+  const out = [], fenced = [];
+  for (const m of s.matchAll(FENCE)) { const a = m.index + m[0].indexOf(m[1]), e = a + m[1].length; fenced.push([a, e]); const j = jsonOf(m[1]); if (j !== undefined) out.push([a, e, j]); }
+  for (let i = 0; i <= s.length; ) {
+    const e = lineEnd(s, i);
+    if (!fenced.some(([a, b]) => i < b && e > a)) { const j = jsonOf(s.slice(i, e)); if (j !== undefined) out.push([i, e, j]); }
+    i = e + 1;
+  }
+  return out.sort((x, y) => x[0] - y[0]);
 }
 const indentOfJson = (s) => { const m = /\n([ \t]+)["\[{\]}]/.exec(s); return m ? m[1] : /\n/.test(s) ? 0 : undefined; };
 export const RULES = [
@@ -916,8 +935,11 @@ export function redactDeep(v, roots = [[]]) {
   const hit = () => { counts.secret = (counts.secret ?? 0) + 1; return MASK; };
   const add = (c) => { for (const [k, n] of Object.entries(c)) counts[k] = (counts[k] ?? 0) + n; };
   const text = (x) => {
-    const j = jsonOf(x);
-    if (j !== undefined) { const r = redactDeep(j); if (r.total) { add(r.counts); const ind = indentOfJson(x); x = JSON.stringify(r.value, null, ind || undefined); } }
+    const regions = jsonRegions(x);
+    for (let i = regions.length - 1; i >= 0; i--) { // last first, so earlier offsets stay valid
+      const [a, e, j] = regions[i], r = redactDeep(j);
+      if (r.total) { add(r.counts); const ind = indentOfJson(x.slice(a, e)); x = x.slice(0, a) + JSON.stringify(r.value, null, ind || undefined) + x.slice(e); }
+    }
     const r = redactText(x); add(r.counts); return r.text;
   };
   const walk = (x, cols = null, hdrs = null) => {
@@ -937,7 +959,12 @@ export function redactDeep(v, roots = [[]]) {
       return [k, child(k, y)];
     }));
   };
-  let value = walk(v);
+  // the label rule first on the original (the walk can mask a header whole — {keys:[…]} is a sensitive key name — and
+  // the rows would lose their label), then again on the masked value, which is what the residual check sees
+  const mapAt = (x, p, f) => { if (!p.length) return f(x); if (!x || typeof x !== "object" || !(p[0] in x)) return x;
+    const c = Array.isArray(x) ? x.slice() : { ...x }; c[p[0]] = mapAt(x[p[0]], p.slice(1), f); return c; };
+  let pre = v; for (const p of roots) pre = mapAt(pre, p, (x) => maskLabeled(x, hit));
+  let value = walk(pre);
   for (const p of roots) { // the label rule last, on the masked value: what the residual check will see
     if (!p.length) { value = maskLabeled(value, hit); continue; }
     const parent = at(value, p.slice(0, -1)), k = p[p.length - 1];
@@ -953,7 +980,7 @@ export function residualSecrets(v, roots = [[]]) {
     for (const re of RESIDUAL) if (re.test(s)) found.add(String(re));
     if (keyResidual(s)) found.add("sensitive_key_value");
     for (const h of entropyHits(s)) found.add(h);
-    const j = jsonOf(s0); if (j !== undefined) for (const f of residualSecrets(j)) found.add("json:" + f); };
+    for (const [, , j] of jsonRegions(s0)) for (const f of residualSecrets(j)) found.add("json:" + f); };
   const walk = (x, cols = null, hdrs = null) => {
     if (typeof x === "string") { test(x); return; }
     if (!x || typeof x !== "object") return;
