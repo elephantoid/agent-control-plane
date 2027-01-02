@@ -58,7 +58,8 @@ export function sensitiveName(name) {
   if (seg.length > 1 && (META_LAST.test(seg[seg.length - 1].replace(/\d+$/, "")) || META_FIRST.test(seg[0]))) return false;
   // "tokens" as an LLM count (max_tokens, prompt_tokens, tokens_per_sec), not a list of tokens (refresh_tokens stays)
   const body = seg.filter((x, i) => !(x === "tokens" && (TOKEN_COUNT.test(seg[i - 1] ?? "") || seg[i + 1] === "per"))).join("_").replace(BENIGN, " ");
-  return LONG_RE.test(body) || seg.some((x) => SHORT_SET.has(x.replace(/\d+$/, "")));
+  // also with the inserted separators removed: the camelCase split cuts acronym-style names apart (APIkey → ap_ikey)
+  return LONG_RE.test(body) || LONG_RE.test(body.replace(/_/g, "")) || seg.some((x) => SHORT_SET.has(x.replace(/\d+$/, "")));
 }
 // the key part of a key=value match: everything before the operator
 const leadName = (m) => String(m).match(/^[^:=\n"'\\]*/)[0].trimEnd();
@@ -124,6 +125,8 @@ const NOT_NAME = new RegExp(String.raw`^(?:정말|진짜|이번|이제|이미|�
 const EN_NOT_NAME = /^(?:Who|Strange|Seuss|Oz|No|Pepper|Evil|Bean|Freeze|Octopus|Jekyll|Hyde|Frankenstein)$/;
 const keepName = (m) => !NOT_NAME.test(m);
 const ROLE_NOT_NAME = /^(?:연락처|이메일|전화번|변경됨|미지정|미배정|확인중|부재중|전원이|정보는|정보가|정보를|목록에|이름은|이름이|성명은|주소록)$/;
+const KO_PART = "으로|은|는|이|가|을|를|도|로";
+const KO_TAIL = "이다|입니다|이에요|예요|였다|이었다|였음|임|이고|이며|와|과|랑|이랑|에서|요|야|라고|이라고";
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
@@ -150,6 +153,13 @@ export const RULES = [
   ["url_param", /(?<=[?&;](?:[A-Za-z0-9_.-]*(?:key|token|sig|signature|secret|password|passwd|pwd|auth|credential|session|code)[A-Za-z0-9_.-]*|X-Amz-[A-Za-z-]+|X-Goog-[A-Za-z-]+|AWSAccessKeyId)=)[^&\s#"'<>]+/gi],
   // key=value / "key": "value" / KEY_NAME=value, with prefixed or suffixed key names (DB_PASSWORD, "apiKey", client_secret).
   ["secret", new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}${VALUE}`, "gi"), (m) => sensitiveName(leadName(m))],
+  // Korean key + particle or space + value, no separator (비번은 hunter2, 인증번호 482913, 토큰은 xyz). The value is the
+  // first token after the key, without a trailing particle, period, comma, quote or bracket (hunter2로 → hunter2;
+  // a trailing ! or ? stays in the value, as it may belong to it). It is NOT a value, and
+  // stays, when it is an ordinary word: only Hangul and punctuation (비번은 바꿨다., 토큰은 만료됐다), or Hangul after
+  // it that is not a particle (토큰 1234개, 비밀번호 8자 이상, 인증번호 6자리). Already masked values are skipped.
+  ["secret", new RegExp(String.raw`(?<=(?:비밀번호|인증번호|인증키|비번|암호|토큰)(?:(?:${KO_PART})[ \t]*|[ \t]+))\S+?(?=(?:${KO_PART}|${KO_TAIL})?[.,…'")\]]*(?:\s|$))`, "g"),
+    (m) => /[^가-힣.,!?;:…'"()\[\]]/.test(m) && !/[가-힣]$/.test(m) && !m.startsWith("[REDACTED")],
   // inline images (data:image/…;base64, PNG/JPEG/GIF/WebP bodies): not secrets, masked so they do not stop the review
   // IPv6 before IPv4 so an IPv4-mapped tail (::ffff:8.8.8.8) is judged as one address
   ["ip", /(?<![0-9A-Za-z:.])(?=[0-9A-Fa-f:.]*:[0-9A-Fa-f.]*:)[0-9A-Fa-f:]{2,39}(?::\d{1,3}(?:\.\d{1,3}){3})?(?:%[0-9A-Za-z._-]+)?(?![0-9A-Za-z:]|\.\d)/g, keepV6],

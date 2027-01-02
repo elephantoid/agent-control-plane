@@ -511,4 +511,37 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ok(`name masked: ${s}`, redactText(s).text === want, redactText(s).text);
 }
 
+// Korean key + particle or space + value with no separator (owner briefs: 비번은 hunter2). The value is the first token;
+// an ordinary Korean word (Hangul only, or Hangul after a number that is not a particle) is not a value.
+{
+  const { prepareReview } = await import("./lib/blind-review.mjs");
+  const KO_POS = [
+    ["비번은 hunter2", "비번은 [REDACTED:secret]"], ["비밀번호는 abc123", "비밀번호는 [REDACTED:secret]"], ["암호가 1234", "암호가 [REDACTED:secret]"],
+    ["인증번호 482913", "인증번호 [REDACTED:secret]"], ["토큰은 xyz", "토큰은 [REDACTED:secret]"], ["인증키는 K9x2", "인증키는 [REDACTED:secret]"],
+    ["비번을 qwer1234", "비번을 [REDACTED:secret]"], ["비번도 hunter2", "비번도 [REDACTED:secret]"], ["토큰이 abc", "토큰이 [REDACTED:secret]"],
+    ["암호를 p4ss", "암호를 [REDACTED:secret]"], ["비밀번호로 hunter2", "비밀번호로 [REDACTED:secret]"], ["토큰으로 xyz", "토큰으로 [REDACTED:secret]"],
+    ["비번은hunter2", "비번은[REDACTED:secret]"], ["비번은 hunter2로 바꿨다", "비번은 [REDACTED:secret]로 바꿨다"],
+    ["비번은 hunter2.", "비번은 [REDACTED:secret]."], ["새 비밀번호는 abc123입니다.", "새 비밀번호는 [REDACTED:secret]입니다."],
+    ["DB비번은 qwer1234!", "DB비번은 [REDACTED:secret]"], ["인증번호는 482913이고 5분 뒤 만료", "인증번호는 [REDACTED:secret]이고 5분 뒤 만료"],
+    ["토큰은 \"xyz\"", "토큰은 [REDACTED:secret]\""], ["관리자 암호는 가나다123", "관리자 암호는 [REDACTED:secret]"],
+    ["서버 접속 정보: 계정 admin, 비번은 hunter2, 포트 22", "서버 접속 정보: 계정 admin, 비번은 [REDACTED:secret], 포트 22"],
+  ];
+  for (const [s, want] of KO_POS) { const x = redactText(s); ok(`ko key: ${s} masked`, x.text === want && (x.counts.secret ?? 0) >= 1, JSON.stringify(x)); }
+  const KO_NEG = ["비번은 바꿨다", "비번은 바꿨다.", "토큰은 만료됐다", "토큰은 만료됐다!", "암호가 틀렸다", "비밀번호 변경", "비밀번호를 잊었어요?", "인증번호가 안 와요",
+    "토큰 1234개", "비밀번호 8자 이상", "인증번호 6자리", "토큰 수: 1234", "암호화 키", "토큰화된 문장", "토큰이다", "토큰은 (만료)", "비번은 \"변경함\"",
+    "인증키는 발급 대기", "비밀번호는, 다음 주에 바꾼다"];
+  for (const s of KO_NEG) { const x = redactText(s); ok(`ko key kept: ${s}`, x.text === s, JSON.stringify(x)); }
+  const p = prepareReview({ title: "t", brief_origin: "owner", args: { brief: "DB 비번은 hunter2로 바꿨고 토큰은 만료됐다" }, rules: "", inputs: [] });
+  ok("ko key: owner brief sent with the value masked and the plain sentence kept", p.ok && !JSON.stringify(p.input).includes("hunter2")
+    && JSON.stringify(p.input).includes("토큰은 만료됐다"), JSON.stringify(p));
+}
+// acronym-style names (security review): the camelCase split must not cut the sensitive word apart
+{
+  const V = "hunter2hunter2";
+  for (const k of ["APIkey", "SECRETkey", "PASSword", "TOKENs", "SSHkey", "DBPassword", "AWSSecretKey"]) {
+    const deep = redactDeep({ [k]: V }).value[k] !== V, text = !redactText(`${k}: ${V}`).text.includes(V), json = !redactText(`{"${k}": "${V}"}`).text.includes(V);
+    ok(`acronym key: ${k} masked (object, text, JSON) and flagged raw`, deep && text && json && residualSecrets({ [k]: V }).length > 0, JSON.stringify({ deep, text, json }));
+  }
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
