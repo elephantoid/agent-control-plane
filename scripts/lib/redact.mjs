@@ -679,7 +679,7 @@ function labelResidual(v) {
 // 61 = MAX_INPUT_DEPTH (64) less the reviewer-input wrapper (input → inputs → row): the same depth a tool result may
 // have as a value.
 export const JSON_DEPTH = 61;
-function jsonOf(s) {
+function jsonOf(s) { // a JSON object or array, or undefined
   const t = s.trim();
   if (!/^[\[{]/.test(t) || !/[\]}]$/.test(t)) return undefined;
   let x; try { x = JSON.parse(t); } catch { return undefined; }
@@ -689,20 +689,35 @@ function jsonOf(s) {
     for (const z of Object.values(y)) if (z && typeof z === "object") stack.push([z, d + 1]); }
   return x;
 }
-// JSON inside a longer text: fenced blocks (```json … ```) and lines that are a JSON object or array (NDJSON, a log
-// line); [start, end, value] of each, the whole string first when it is JSON itself
-const FENCE = /```[\w-]*[ \t]*\r?\n([\s\S]*?)```/g;
-function jsonRegions(s) {
-  const whole = jsonOf(s);
-  if (whole !== undefined) return [[0, s.length, whole]];
-  const out = [], fenced = [];
-  for (const m of s.matchAll(FENCE)) { const a = m.index + m[0].indexOf(m[1]), e = a + m[1].length; fenced.push([a, e]); const j = jsonOf(m[1]); if (j !== undefined) out.push([a, e, j]); }
-  for (let i = 0; i <= s.length; ) {
-    const e = lineEnd(s, i);
-    if (!fenced.some(([a, b]) => i < b && e > a)) { const j = jsonOf(s.slice(i, e)); if (j !== undefined) out.push([i, e, j]); }
-    i = e + 1;
+// JSON inside a longer text (a fenced block, NDJSON lines, a value mid-sentence, an indented reply): one linear scan
+// for balanced {…}/[…] spans outside JSON strings; a span that does not parse is retried one character later, at most
+// JSON_RETRIES times (the scan stays linear-bounded on "[[[[…" or prose brackets). Spans with only whitespace or
+// commas between them are one group, masked as one array, so a header line makes the rows after it hot
+// (["user","password"]\n["alice","x"]). Returns [[start, end], …] spans and the group's value (one span: its value).
+const JSON_RETRIES = 64;
+function jsonSpans(s) {
+  const spans = []; let fails = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== "{" && s[i] !== "[") continue;
+    let d = 0, str = false, end = -1;
+    for (let k = i; k < s.length; k++) {
+      const c = s[k];
+      if (str) { if (c === "\\") k++; else if (c === '"') str = false; else if (c === "\n") break; continue; }
+      if (c === '"') str = true; else if (c === "{" || c === "[") d++; else if (c === "}" || c === "]") { if (--d === 0) { end = k + 1; break; } }
+    }
+    const v = end > 0 ? jsonOf(s.slice(i, end)) : undefined;
+    if (v === undefined) { if (++fails > JSON_RETRIES) break; continue; }
+    spans.push([i, end, v]); i = end - 1;
   }
-  return out.sort((x, y) => x[0] - y[0]);
+  return spans;
+}
+function jsonRegions(s) {
+  const spans = jsonSpans(s), groups = [];
+  for (const sp of spans) {
+    const g = groups[groups.length - 1];
+    if (g && /^[\s,]*$/.test(s.slice(g.spans[g.spans.length - 1][1], sp[0]))) g.spans.push(sp); else groups.push({ spans: [sp] });
+  }
+  return groups.map((g) => ({ spans: g.spans.map(([a, e]) => [a, e]), value: g.spans.length === 1 ? g.spans[0][2] : g.spans.map((x) => x[2]) }));
 }
 const indentOfJson = (s) => { const m = /\n([ \t]+)["\[{\]}]/.exec(s); return m ? m[1] : /\n/.test(s) ? 0 : undefined; };
 export const RULES = [
@@ -935,11 +950,13 @@ export function redactDeep(v, roots = [[]]) {
   const hit = () => { counts.secret = (counts.secret ?? 0) + 1; return MASK; };
   const add = (c) => { for (const [k, n] of Object.entries(c)) counts[k] = (counts[k] ?? 0) + n; };
   const text = (x) => {
-    const regions = jsonRegions(x);
-    for (let i = regions.length - 1; i >= 0; i--) { // last first, so earlier offsets stay valid
-      const [a, e, j] = regions[i], r = redactDeep(j);
-      if (r.total) { add(r.counts); const ind = indentOfJson(x.slice(a, e)); x = x.slice(0, a) + JSON.stringify(r.value, null, ind || undefined) + x.slice(e); }
+    const regions = jsonRegions(x), edits = [];
+    for (const g of regions) {
+      const r = redactDeep(g.value); if (!r.total) continue;
+      add(r.counts); const vals = g.spans.length === 1 ? [r.value] : r.value;
+      g.spans.forEach(([a, e], i) => edits.push([a, e, JSON.stringify(vals[i], null, indentOfJson(x.slice(a, e)) || undefined)]));
     }
+    for (const [a, e, t] of edits.sort((p, q) => q[0] - p[0])) x = x.slice(0, a) + t + x.slice(e); // last first: offsets stay valid
     const r = redactText(x); add(r.counts); return r.text;
   };
   const walk = (x, cols = null, hdrs = null) => {
@@ -974,13 +991,14 @@ export function redactDeep(v, roots = [[]]) {
 }
 // Runs on every decoded string and object key (not on JSON.stringify output, whose escapes like \n shift word
 // boundaries), plus any unmasked value under a sensitive key name.
+const wholeMask = (y) => typeof y === "string" && /^\[REDACTED(?::[a-z_]+)?\]$/.test(y); // any kind: [REDACTED:cookie] too
 export function residualSecrets(v, roots = [[]]) {
   const found = new Set();
   const test = (s0) => { const s = normalize(s0);
     for (const re of RESIDUAL) if (re.test(s)) found.add(String(re));
     if (keyResidual(s)) found.add("sensitive_key_value");
     for (const h of entropyHits(s)) found.add(h);
-    for (const [, , j] of jsonRegions(s0)) for (const f of residualSecrets(j)) found.add("json:" + f); };
+    for (const g of jsonRegions(s0)) for (const f of residualSecrets(g.value)) found.add("json:" + f); };
   const walk = (x, cols = null, hdrs = null) => {
     if (typeof x === "string") { test(x); return; }
     if (!x || typeof x !== "object") return;
@@ -992,8 +1010,8 @@ export function residualSecrets(v, roots = [[]]) {
     if (Array.isArray(x)) { x.forEach((y, i) => child(i, y)); return; }
     for (const [k, y] of Object.entries(x)) {
       test(k);
-      if (SENSITIVE_KEY.test(k) && !isEmpty(y) && y !== MASK) found.add("sensitive_key:" + k);
-      if (PAIR_VALUE.includes(k) && pairSecret(x) && !isEmpty(y) && y !== MASK) found.add("sensitive_pair:" + k);
+      if (SENSITIVE_KEY.test(k) && !isEmpty(y) && !wholeMask(y)) found.add("sensitive_key:" + k);
+      if (PAIR_VALUE.includes(k) && pairSecret(x) && !isEmpty(y) && !wholeMask(y)) found.add("sensitive_pair:" + k);
       child(k, y);
     }
   };

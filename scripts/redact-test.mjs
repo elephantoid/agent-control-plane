@@ -1013,6 +1013,15 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ["key-like secret value", { meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq_password"]] }],
     ["fenced JSON", "결과:\n```json\n{\"meta\":{\"columns\":[\"password\"]},\"data\":[[\"hunter2zq\"]]}\n```"],
     ["NDJSON line", '{"meta":{"columns":["password"]},"data":[["hunter2zq"]]}\n{"ok":true}'],
+    // second review: JSON lines are one group (a header line makes the next rows hot), unparsed or unpaired fences,
+    // JSON mid-sentence and indented replies inside text
+    ["NDJSON header row", '["user","password"]\n["alice","hunter2zq"]'],
+    ["NDJSON columns line", '{"columns":["user","password"]}\n["alice","hunter2zq"]'],
+    ["unparsed fence before JSON", "```\nnot json\n```\n{\"meta\":{\"columns\":[\"password\"]},\"data\":[[\"hunter2zq\"]]}"],
+    ["unclosed fence", "```json\n{\"meta\":{\"columns\":[\"password\"]},\"data\":[[\"hunter2zq\"]]}\n"],
+    ["fenced NDJSON", "```\n{\"meta\":{\"columns\":[\"password\"]}}\n{\"data\":[[\"hunter2zq\"]]}\n```"],
+    ["JSON mid-sentence", "결과는 {\"meta\":{\"columns\":[\"password\"]},\"data\":[[\"hunter2zq\"]]} 입니다"],
+    ["indented JSON in text", "응답:\n{\n \"meta\": {\"columns\": [\"password\"]},\n \"data\": [[\"hunter2zq\"]]\n}\n끝"],
   ]) for (const [mode, x] of modes(v)) { const r = send(x); ok(`label rule review: ${name}/${mode} masked, not blocked`, r.ok && !JSON.stringify(r.input).includes("hunter2zq"), JSON.stringify(r.reason ?? r.input?.inputs[0].result).slice(0, 200)); }
   ok("pair: a name field that is a mask names nothing", residualSecrets({ Key: "[REDACTED:secret]", Value: "prod" }).length === 0);
 }
