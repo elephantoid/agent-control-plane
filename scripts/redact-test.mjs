@@ -174,7 +174,7 @@ for (const [k, v] of Object.entries(SHORT)) for (const pre of ["\n", "\t", "\r\n
 
 
 // Sentinel re-check of PR #21 (be4374a), /tmp/sentinel-acp21-probes/probe-c.mjs, ported. Every case goes through the real
-// send path (prepareReview): it must be masked or blocked, never sent as is. Known gaps kept out: personal names, IPv4.
+// send path (prepareReview): it must be masked or blocked, never sent as is. Names and IPs are tested in their own block below.
 {
   const { prepareReview } = await import("./lib/blind-review.mjs");
   const b64 = (s) => Buffer.from(s).toString("base64");
@@ -423,4 +423,46 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
    "releases v1.2.3-rc1 v1.2.4-rc2 v1.2.5", "주문번호 A1B2C3D4 / B2C3D4E5 / C3D4E5F6", "getUserById(42) returned null for tenant t-9a8b"];
   for (const l of lines) ok(`prose stays sendable: ${l.slice(0, 30)}`, send(l).ok, JSON.stringify(send(l).reason));
 }
+// Names and IPs (owner decision 2027-01-02): minimal masking for the outside reviewer. A name only with a title or
+// honorific (the title stays); public IPv4/IPv6 only, private and reserved ranges stay; versions are not addresses.
+{
+  const { prepareReview } = await import("./lib/blind-review.mjs");
+  const NAME_POS = [
+    ["김민수 과장이 승인", "[REDACTED:name] 과장이 승인"], ["민수님께 전달", "[REDACTED:name]님께 전달"],
+    ["홍길동 씨가 요청", "[REDACTED:name] 씨가 요청"], ["담당자 이영희", "담당자 [REDACTED:name]"],
+    ["담당자: 이영희에게 전달", "담당자: [REDACTED:name]에게 전달"], ["김민수님", "[REDACTED:name]님"],
+    ["남궁민수 부장님께서 확인", "[REDACTED:name] 부장님께서 확인"], ["박지은 대리", "[REDACTED:name] 대리"],
+    ["민수 씨", "[REDACTED:name] 씨"], ["이름: 홍길동", "이름: [REDACTED:name]"],
+    ["Mr. Smith approved", "Mr. [REDACTED:name] approved"], ["Ms. Kim", "Ms. [REDACTED:name]"],
+    ["Dr. Jane Doe reviewed", "Dr. [REDACTED:name] reviewed"], ["Prof Lee", "Prof [REDACTED:name]"],
+  ];
+  for (const [s, want] of NAME_POS) { const x = redactText(s); ok(`name masked: ${s}`, x.text === want && (x.counts.name ?? 0) >= 1, JSON.stringify(x)); }
+  const NAME_NEG = ["과장된 표현", "씨앗을 심다", "Dr. Who 시리즈", "고객님께 안내드립니다", "여러분 안녕하세요", "마음씨가 좋다", "아저씨",
+    "날씨가 좋다", "과장님께 보고", "팀장님 확인 부탁", "정말 과장이다", "선생님", "회원님들께", "사용자님", "담당자 변경 요청",
+    "작성자 정보를 확인", "담당자 연락처", "담당자 미정", "Dr. Strange", "김치찌개", "민수", "Smith approved", "이번 주임 회의"];
+  for (const s of NAME_NEG) { const x = redactText(s); ok(`name kept: ${s}`, x.text === s, JSON.stringify(x)); }
+  const IP_POS = [
+    ["8.8.8.8:53", "[REDACTED:ip]:53"], ["host 211.234.10.20 down", "host [REDACTED:ip] down"], ["1.1.1.1", "[REDACTED:ip]"],
+    ["http://8.8.8.8/x", "http://[REDACTED:ip]/x"], ["from 203.0.114.5,", "from [REDACTED:ip],"], ["172.32.0.1", "[REDACTED:ip]"],
+    ["100.128.0.1", "[REDACTED:ip]"], ["2001:4860:4860::8888", "[REDACTED:ip]"], ["[2606:4700::1111]:443", "[[REDACTED:ip]]:443"],
+    ["2001:0db8:85a3:0000:0000:8a2e:0370:7334", "[REDACTED:ip]"], ["::ffff:8.8.8.8", "[REDACTED:ip]"], ["ip=8.8.4.4", "ip=[REDACTED:ip]"],
+  ];
+  for (const [s, want] of IP_POS) { const x = redactText(s); ok(`ip masked: ${s}`, x.text === want && (x.counts.ip ?? 0) >= 1, JSON.stringify(x)); }
+  ok("ip: each address counted", redactText("8.8.8.8 → 1.1.1.1, 2606:4700::1111").counts.ip === 3);
+  const IP_NEG = ["10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.0.10:8080", "127.0.0.1:8787", "169.254.169.254", "100.64.0.1",
+    "100.127.255.1", "::1", "[::1]:8787", "fe80::1%en0", "fd12:3456::1", "fc00::1", "::ffff:10.0.0.1", "0.0.0.0:8080", "255.255.255.0",
+    "224.0.0.251", "v1.2.3.4", "version 1.2.3.4", "version 10.0.0.1", "ver. 8.8.8.8", "버전 1.2.3.4", "release 2.0.1.3", "build=4.5.6.7",
+    "Chrome/131.0.6778.86", "agent/1.2.3.4", "pkg@1.2.3.4", "1.2.3.4.5", "999.1.1.1", "12:34:56", "std::io::Result",
+    "aa:bb:cc:dd:ee:ff", "a::before", "2026-01-02T12:34:56Z"];
+  for (const s of IP_NEG) { const x = redactText(s); ok(`ip kept: ${s}`, x.text === s, JSON.stringify(x)); }
+  // send path: masked, still sent (no fail-closed block), counted in redactions
+  const p = prepareReview({ title: "t", brief_origin: "owner", args: { brief: "b" }, rules: "",
+    inputs: [{ result: "김민수 과장이 8.8.8.8 에서 접속, 내부 10.0.0.5 정상" }] });
+  ok("send path: name and ip masked and counted, private ip kept", p.ok && p.redactions.name === 1 && p.redactions.ip === 1
+    && JSON.stringify(p.input).includes("10.0.0.5") && !JSON.stringify(p.input).includes("김민수") && !JSON.stringify(p.input).includes("8.8.8.8"),
+    JSON.stringify(p));
+  // the fail-closed residual check is unchanged: names and IPs alone never block
+  ok("residual: names and IPs do not block", residualSecrets({ s: "김민수 과장 8.8.8.8" }).length === 0);
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

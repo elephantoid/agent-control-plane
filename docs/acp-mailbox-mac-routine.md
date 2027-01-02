@@ -92,7 +92,7 @@ R=/Users/elefunt/code/agent-control-plane/scripts/blind-review.mjs, I=/Users/ele
 
 - **리뷰어 입력**은 위 표의 허용 목록으로 만든다(`reviewerInput`). 원자료가 한 줄도 없으면 보내지 않는다("원자료 없음").
 - **가리기:** 비밀은 개인키, webhook URL(Slack·Discord·Teams), `Authorization`·`Cookie`·`Set-Cookie` 헤더, AWS 키와 secret, GitHub·GitLab·Slack·Google·OpenAI·Anthropic·Stripe·npm·HuggingFace·SendGrid 토큰, JWT, ACP `agt_`·`own_`·`run_`·`lse_` 토큰, Bearer, 자격증명 URL, URL의 `key=`·`token=`·`sig=`·`X-Amz-*` 값, `password=`·`"client_secret": "…"`·YAML 블록 값(공백이 든 값은 값 전체), 24자 이상 hex와 UUID다. 개인정보는 이메일(`[at]` 표기 포함), 전화(대표번호 1588-…, 전각 하이픈·공백 변형 포함), 주소(시·도 생략, 동·호수 포함), 주민번호(공백 변형 포함), 계좌·카드 번호, 여권번호다. 모두 `[REDACTED:<종류>]`로 바꾼다.
-- **정규화와 이름:** 가리기 전에 NFKC로 정규화한다(전각 숫자·`＠`·전각 하이픈 → ASCII). 민감 키 이름은 단어 단위로 본다(`DB_PASSWORD`, `apiKey`, `x-api-key`, `csrftoken`은 민감, `tokenizer`, `Secretary`는 아님). 인라인 이미지(base64 PNG·JPEG·GIF·WebP)는 비밀이 아니므로 막지 않고 `[REDACTED:image]`로 가린다. 16자 이상 hex(commit SHA, trace-id, 이미지 digest)도 막지 않고 가린다.
+- **정규화와 이름:** 가리기 전에 NFKC로 정규화한다(전각 숫자·`＠`·전각 하이픈 → ASCII). 민감 키 이름은 기본이 민감이다: 이름 어디에든 민감 낱말(password·pwd·passphrase·secret·token·apikey·credential·cookie 등)이 있으면 민감으로 본다(`dbpwd`, `myapikey`, `tokenvalue`). 예외는 명시 목록뿐이다(`tokenizer`·`tokenized`·`tokenization`, `Secretary`·`secretariat`). 예외 낱말 옆의 민감 낱말은 그대로 민감이다(`tokenizer_secret`). 인라인 이미지(base64 PNG·JPEG·GIF·WebP)는 비밀이 아니므로 막지 않고 `[REDACTED:image]`로 가린다. 16자 이상 hex(commit SHA, trace-id, 이미지 digest)도 막지 않고 가린다.
 - **비밀 제거 실패(fail closed):** 가린 뒤 검사는 가림 규칙을 믿지 않는다. 접두사·헤더 검사에 더해, 남은 글에서 24자 이상 base64·hex·base64url 연속열 중 무작위로 보이는 것(글자 종류가 자주 바뀌는 것)이나 URL 쿼리의 긴 값이 하나라도 있으면 보내지 않는다. 공백·개행·`.`·`@`·한글·JSON 구두점으로 쪼갠 조각도, 토큰처럼 보이는 조각(숫자와 글자가 섞이거나 대소문자가 어긋난 3자 이상)을 이어 붙여 한 번 더 검사한다. 예: END 없는 개인키, 모르는 형식의 base64 토큰.
 - **inbox:** 루틴이 처음에 `inbox`로 0700 폴더를 만든다(있으면 0700으로 좁힌다). `prepare`는 inbox가 0700이 아니거나 내 것이 아니면 멈춘다("inbox 권한"). 파일 이름에 task_id가 들어가고, 명령마다 task_id 인자로 그 task의 파일만 다룬다. inbox 작업은 배타 잠금(`.lock`, O_EXCL 잠금 파일, 죽은 프로세스의 잠금은 넘겨받는다) 안에서 한다. 인자 없는 `finish`는 없다.
 - **격리:** 리뷰어 입력은 `prepare`가 만든 0700 임시 폴더에 `input.json` 하나로만 있다. 리뷰어는 그 폴더에서 돈다. claim(lease_token 포함)은 `prepare`가, 1차 결과는 `review`가 리뷰어를 부르기 전에 지운다.
@@ -102,7 +102,10 @@ R=/Users/elefunt/code/agent-control-plane/scripts/blind-review.mjs, I=/Users/ele
 
 남기는 과잉 가림(X1 fail-closed를 우선해서 남겼다): Luhn이 우연히 맞는 16자리 숫자(`bytes=4111…`), `010 1234 5678` 모양의 수, `token: expired`·`password: must be rotated`처럼 민감 키 뒤의 설명문(값 전체를 가리는 규칙 때문), 시·도 없는 도로명(`강남구 테헤란로 123`), 커밋 SHA·UUID(`[REDACTED:hex]`·`[REDACTED:id]`). 줄인 것: 날짜로 시작하는 주문번호, `release`·`ISBN`·`주문` 뒤의 숫자 묶음, `git@host:org/repo`.
 
-가리지 못하는 것: 사람 이름, IP 주소. 로그 분석에 필요한 값이라 규칙을 두지 않았다.
+이름과 IP(오너 결정 2027-01-02, 최소한으로만 가린다):
+- **이름:** 직함·호칭이 붙은 이름만 `[REDACTED:name]`으로 가리고 호칭은 남긴다. `김민수 과장`, `민수님`, `홍길동 씨`, `담당자 이영희`, `이름: 홍길동`, `Mr./Ms./Dr./Prof. 이름`. 호칭 없는 낱말은 이름으로 추측하지 않는다(`민수`, `Smith approved`는 그대로). 호칭 어미가 붙었지만 사람이 아닌 낱말(`고객님`, `회원님들`, `선생님`, `과장님`, `마음씨`, `아저씨`)과 `과장된 표현`, `씨앗`, `Dr. Who`는 남긴다.
+- **IP:** 공인 IPv4·IPv6만 `[REDACTED:ip]`로 가리고 건수에 넣는다. 남기는 대역: 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10, 0/8, 224/3(멀티캐스트·예약·넷마스크), 문서용 192.0.2/24·198.51.100/24·203.0.113/24, `::`, `::1`, fc00::/7, fe80::/10, 사설 IPv4를 담은 `::ffff:` 주소. 포트는 남긴다(`8.8.8.8:53` → `[REDACTED:ip]:53`). `v1.2.3.4`, `version`·`ver.`·`버전`·`release`·`build` 뒤, `제품/1.2.3.4`, `pkg@1.2.3.4`처럼 버전 문맥이 있는 점 네 개 숫자는 가리지 않는다.
+- **한계:** 문맥 없는 `1.2.3.4`는 공인 IP로 보고 가린다. 호칭 없는 이름, `김 과장`처럼 성만 있는 경우, 성으로 시작하지 않는 낱말 + 직함(`너무 과장이다`는 남기지만 성으로 시작하는 드문 낱말 + 직함은 이름으로 가릴 수 있다), 영문 이름 뒤 직함(`Kim, manager`)은 가리지 않거나 잘못 가릴 수 있다. 이름·IP는 fail-closed 잔존 검사 대상이 아니다(남아도 보내기를 막지 않는다).
 
 ## 한계: 일부러 쪼갠 비밀
 

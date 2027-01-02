@@ -51,7 +51,55 @@ const D = String.raw`(?:[ \t]*[-.‐‑‒–—―−－][ \t]*|[ \t]+)`;
 // "Naver"/"receiver" do not exempt). A bank/account word within 20 characters before always wins over the exemption.
 const BANK = String.raw`(?:계좌|은행|입금|예금|송금|account|bank|acct|iban)`;
 const NOT_ACCOUNT = String.raw`(?:(?<=${BANK}[^\n]{0,20})|(?<!(?<![A-Za-z가-힣])(?:release|version|build|order|tracking|isbn|issn|주문|버전|빌드|송장|운송장)[ \t:#=no.]{0,4}))`;
-export const RULES = [
+export // IP (owner decision 2027-01-02): public IPv4/IPv6 are masked; private and reserved ranges stay (log analysis needs them).
+const V4_KEEP = [[10 << 24, 8], [172 << 24 | 16 << 16, 12], [192 << 24 | 168 << 16, 16], [127 << 24, 8], [169 << 24 | 254 << 16, 16],
+  [100 << 24 | 64 << 16, 10], [0, 8], [224 << 24, 3], // 0/8 and 224/3 (multicast, 240/4 reserved, netmasks 255.x)
+  [192 << 24 | 2 << 8, 24], [198 << 24 | 51 << 16 | 100 << 8, 24], [203 << 24 | 113 << 8, 24]]; // documentation ranges
+const v4Public = (ip) => {
+  const p = ip.split("."), o = p.map(Number);
+  if (o.some((x, i) => x > 255 || (p[i].length > 1 && p[i][0] === "0"))) return false; // not an address (octet > 255, 01)
+  const n = ((o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]) >>> 0;
+  return !V4_KEEP.some(([net, bits]) => (n >>> (32 - bits)) === ((net >>> 0) >>> (32 - bits)));
+};
+// a dotted quad right after a version word or a product/ token is a version, not an address (v1.2.3.4 is excluded by the
+// rule's own letter lookbehind)
+const VERSION_BEFORE = /(?:\bv(?:er(?:sion)?)?\.?|버전|릴리스|빌드|\brelease|\bbuild|\brev(?:ision)?|[A-Za-z0-9]\/|@)[ \t]*[:=]?[ \t]*$/i;
+const keepV4 = (m, text, at) => !VERSION_BEFORE.test(text.slice(Math.max(0, at - 24), at)) && v4Public(m);
+const v6Groups = (s) => {
+  let t = s.replace(/%[0-9A-Za-z._-]+$/, "");
+  const dq = t.match(/:(\d{1,3}(?:\.\d{1,3}){3})$/); // IPv4-mapped / -embedded tail
+  if (dq) {
+    const o = dq[1].split(".").map(Number); if (o.some((x) => x > 255)) return null;
+    t = t.slice(0, -dq[1].length) + ((o[0] << 8) | o[1]).toString(16) + ":" + ((o[2] << 8) | o[3]).toString(16);
+  }
+  const parts = t.split("::");
+  if (parts.length > 2) return null;
+  const side = (x) => (x === "" ? [] : x.split(":"));
+  const head = side(parts[0]), tail = parts.length === 2 ? side(parts[1]) : [];
+  if ([...head, ...tail].some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return null;
+  const n = head.length + tail.length;
+  if (parts.length === 1 ? n !== 8 : n > 7) return null;
+  return [...head, ...Array(8 - n).fill("0"), ...tail].map((g) => parseInt(g, 16));
+};
+const keepV6 = (m) => {
+  const g = v6Groups(m); if (!g) return false;
+  if (g.every((x) => x === 0) || (g.slice(0, 7).every((x) => x === 0) && g[7] === 1)) return false; // :: and ::1
+  if ((g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80) return false; // fc00::/7, fe80::/10
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return v4Public(`${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`);
+  return true;
+};
+// Names (owner decision 2027-01-02): only a name with a title or honorific next to it. A bare word is never guessed to be
+// a name. Only the name is replaced; the title stays (김민수 과장 → [REDACTED:name] 과장).
+const TITLE = "과장|부장|차장|대리|사원|주임|선임|책임|수석|팀장|실장|본부장|부사장|사장|회장|이사|상무|전무|대표|원장|소장|국장|센터장|파트장|그룹장|교수|박사|선생|변호사|기자|매니저|연구원|씨|님";
+const PARTICLE = "(?:들)?(?:께서|께|에게|한테|이랑|랑|이나|으로|로|은|는|이|가|을|를|의|도|만|과|와|에|이다|입니다|이에요|예요|요)?";
+const AFTER_TITLE = String.raw`(?:님)?${PARTICLE}(?![가-힣])`;
+const SURNAME = "남궁|황보|제갈|선우|독고|사공|서문|[김이박최정강조윤장임한오서신권황안송류유전홍고문양손배백허남심노하곽성차주우구민진나지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용예봉경봉사부]";
+// words that precede 님/씨 or a title but are not names
+const NOT_NAME = new RegExp(String.raw`^(?:정말|진짜|이번|이제|이미|조금|우리|모두|정도|전혀|원래|주로|가장|계속|지금|오늘|다시|그냥|아주|매우|전부|이건|이게|이런|소위|일부|역시|사실|당시|신규|기존|전임|후임|현직|전직|담당|해당|관련|신임|수석|책임|선임|부|차|대|)$|(?:고객|회원|사용자|이용자|관리자|운영자|담당자|개발자|작성자|신청자|판매자|구매자|주문자|참가자|참석자|보호자|시청자|구독자|청취자|방문자|독자|작가|기사|선생|부모|사모|하나|주인|선배|후배|동기|멘토|강사|어머|아버|할머|할아버|장모|장인|고모|이모|삼촌|형수|아드|여러|아저|아가|마음|호박|수박|${TITLE})$`);
+const EN_NOT_NAME = /^(?:Who|Strange|Seuss|Oz|No|Pepper|Evil|Bean|Freeze|Octopus|Jekyll|Hyde|Frankenstein)$/;
+const keepName = (m) => !NOT_NAME.test(m);
+const ROLE_NOT_NAME = /^(?:연락처|이메일|전화번|변경됨|미지정|미배정|확인중|부재중|전원이|정보는|정보가|정보를|목록에|이름은|이름이|성명은|주소록)$/;
+const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
   ["auth_header", /(?<![A-Za-z0-9-])(?:proxy-)?authorization\\*["']?[ \t]*:(?![ \t]*["'\\]*\[REDACTED:[a-z_]+\]["'\\]*[ \t]*[}\],]*[ \t]*(?:\r?\n|$))[ \t]*[^\r\n]+/gi],
@@ -78,6 +126,9 @@ export const RULES = [
   // key=value / "key": "value" / KEY_NAME=value, with prefixed or suffixed key names (DB_PASSWORD, "apiKey", client_secret).
   ["secret", new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}${VALUE}`, "gi"), (m) => sensitiveName(leadName(m))],
   // inline images (data:image/…;base64, PNG/JPEG/GIF/WebP bodies): not secrets, masked so they do not stop the review
+  // IPv6 before IPv4 so an IPv4-mapped tail (::ffff:8.8.8.8) is judged as one address
+  ["ip", /(?<![0-9A-Za-z:.])(?=[0-9A-Fa-f:.]*:[0-9A-Fa-f.]*:)[0-9A-Fa-f:]{2,39}(?::\d{1,3}(?:\.\d{1,3}){3})?(?:%[0-9A-Za-z._-]+)?(?![0-9A-Za-z:]|\.\d)/g, keepV6],
+  ["ip", /(?<![0-9A-Za-z_.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![0-9A-Za-z_]|\.\d)/g, keepV4],
   ["image", /(?:data:image\/[a-z0-9+.-]+;base64,)?(?<![A-Za-z0-9+/])(?:iVBORw0KGgo|\/9j\/|R0lGOD[lh]|UklGR)[A-Za-z0-9+/]{16,}={0,2}/g],
   // Opaque ids: hex runs of 16+ with a hex letter (hashes, own_/Twilio-style hex secrets) and UUIDs. Masking is always safe; it keeps the
   // fail-closed residual check below from stopping every review that mentions a commit or a task id.
@@ -101,6 +152,14 @@ export const RULES = [
   ["address", new RegExp(`${B}\\d{1,4}\\s*동\\s*\\d{1,5}\\s*호`, "g")], // 101동 1203호
   ["passport", /(?<=(?:여권|passport)(?:\s*(?:번호|no\.?|number))?[^A-Za-z0-9\n]{0,6})[A-Z]{1,2}\d{7,8}(?![A-Za-z0-9])/gi],
   ["address", /\b\d{1,5}\s+(?:[A-Z][a-z]+\s)+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr)\b\.?/g],
+  // names with a title: full name + title (김민수 과장, 홍길동 씨, 김민수님), given name + 님/씨 (민수님, 민수 씨),
+  // role word + name (담당자 이영희), Mr./Ms./Dr. + name
+  ["name", new RegExp(String.raw`(?<![가-힣])(?:${SURNAME})[가-힣]{1,2}(?=[ \t]*(?:${TITLE})${AFTER_TITLE})`, "g"), keepName],
+  ["name", new RegExp(String.raw`(?<![가-힣])[가-힣]{2,3}(?=[ \t]?(?:님|씨)${PARTICLE}(?![가-힣]))`, "g"), keepName],
+  ["name", new RegExp(String.raw`(?<=(?:담당자|담당|작성자|요청자|신청자|수신인|수신자|발신인|발신자|보낸\s?사람|받는\s?사람|성명|이름)[ \t]*[:：]?[ \t]*)(?:${SURNAME})[가-힣]{2}(?=${PARTICLE}(?![가-힣]))`, "g"),
+    (m) => keepName(m) && !ROLE_NOT_NAME.test(m) && !/[는을를의과와에]$/.test(m)], // full names only (3 syllables);
+    // 담당자 변경, 작성자 정보를 (noun + particle) are not names
+  ["name", /(?<=\b(?:Mr|Mrs|Ms|Miss|Mx|Dr|Prof)\.?[ \t]+)[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+)?(?![A-Za-z])/g, (m) => !EN_NOT_NAME.test(m.split(/\s+/)[0])],
 ];
 
 // Layer 2. Looser prefix/header checks, so a truncated key or a too-short value still stops the send …
@@ -229,7 +288,7 @@ export function redactText(s) {
     // a skipped match must not swallow what follows it (tokenizer: x, password=y): resume one character later
     let out = "", last = 0; re.lastIndex = 0;
     for (let m; (m = re.exec(text)); ) {
-      if (!keep(m[0])) { re.lastIndex = m.index + 1; continue; }
+      if (!keep(m[0], text, m.index)) { re.lastIndex = m.index + 1; continue; }
       out += text.slice(last, m.index) + `[REDACTED:${kind}]`; last = m.index + m[0].length; counts[kind] = (counts[kind] ?? 0) + 1;
       re.lastIndex = last;
     }
