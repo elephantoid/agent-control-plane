@@ -94,33 +94,35 @@ export function sensitiveName(name) {
   if (/^(?:codes?|코드)$/.test(last)) return seg.length > 1 && !HEAD_CODE_OK.test(before); // a bare code: is a status code
   return true;
 }
-// Is a value an ordinary word rather than a secret? Shared by every text rule and the residual check, so a value the
-// masker keeps never blocks the send. Ordinary: empty; Hangul and punctuation only (바꿨다., 만료됐다); a number with a
-// unit (1234개, 8자, 180cm, 3600초); a boolean/null; or one of the status words that follow a key in logs and prose
-// (auth: login ok, token: expired, password reset sent, token count 512). Anything else counts as a value (fail closed):
-// a number alone (482913, pass: 491), mixed letters and digits, or a word not on the list (hunter2, xyz, admin).
+// Is a word after a secret keyword IN A SENTENCE (no explicit operator) an ordinary word rather than a secret? Prose rule
+// only: after an operator, plainAssigned() decides with its own small set, and so does the residual check. Ordinary:
+// empty; Hangul and punctuation only (바꿨다., 만료됐다); a number with a unit (1234개, 8자, 180cm, 3600초); or one of
+// the status/prose words that follow a keyword in a sentence (password reset sent, token count 512, 비밀번호 policy).
+// Anything else counts as a value (fail closed): a number alone (482913), mixed letters and digits, or a word not on
+// the list. The list holds no word that is a common weak password (guest, test, temp, user, default, admin, login,
+// public, sample, backup, db …): "password guest" is masked.
 const PARTICLE_TAIL = "으로|은|는|이|가|을|를|도|로|이다|입니다|이에요|예요|였다|이었다|였음|임|이고|이며|와|과|랑|이랑|에서|요|야|라고|이라고";
 const UNIT = /^\d+(?:[.,]\d+)*(?:%|ms|s|m|h|d|kb|mb|gb|tb|px|cm|mm|km|kg|g|x|개|건|자|자리|글자|회|번|초|분|시간|일|주|개월|달|년|명|차|원|층|호|점|줄|장|권|대|배|살|단계|개씩|건씩|자리수|바이트|비트)$/i;
-const STATUS_WORDS = new Set(("ok okay fine failed fail failure success succeeded successful expired expires expiring expiry reset sent changed " +
-  "change changing updated update rotated rotate rotation revoked revoke required require requires missing invalid valid incorrect wrong " +
-  "mismatch accepted rejected denied granted login logout logged signin signout enabled disabled enable disable none null nil true false " +
-  "yes no on off empty unset hidden masked redacted encrypted hashed protected must should will " +
-  "see please check checked verified verify needed count counts length policy rule rules strength weak strong default " +
-  "same renew renewed refresh refreshed refreshing issued generated created deleted removed stored saved loaded found pending timeout error " +
-  "errors exists expire validation validated manager field value values format type types server service endpoint header headers " +
-  // common English nouns and verbs of technical prose. Never common passwords (admin, dragon, welcome, master, monkey …).
-  "budget limit usage used use size quota cost price plan policy santa santas key keys code codes name names file files path list table " +
-  "column row record records entry entries item items user users account accounts group team role roles access permission permissions " +
-  "request requests response responses api apis call calls job jobs task tasks queue worker workers process thread session sessions " +
-  "cache store storage database db schema index query queries log logs logging metric metrics event events alert alerts report " +
-  "config configuration setting settings option options flag feature features mode version build release deploy deployment branch " +
-  "commit merge review test tests testing debug info warn warning trace step stage pipeline workflow schedule time date day week " +
-  "month year hour minute second rate ratio total sum average min max number numbers id ids string text data input output source " +
-  "target host port address network proxy client customer vendor provider manager owner member guest public private internal external " +
-  "local remote new old current previous next last first temporary temp permanent generation handling management storage rotation " +
-  "expiration lifetime scope scopes claim claims issuer audience signature algorithm hash salt length strength complexity requirement " +
-  "requirements reset recovery backup restore migration upgrade downgrade install setup support help docs documentation guide example " +
-  "sample template format encoding encryption decryption verification validation authentication authorization login logins signup").split(" "));
+const STATUS_WORDS = new Set(("ok okay fine failed fail failure success succeeded successful expired expires expiring expiry reset sent " +
+  "changed change changing updated update rotated rotate rotation revoked revoke required require requires " +
+  "missing invalid valid incorrect wrong mismatch accepted rejected denied granted logout logged signin signout " +
+  "enabled disabled enable disable none null nil true false yes no on off empty unset hidden masked redacted " +
+  "encrypted hashed protected must should will see please check checked verified verify needed count counts " +
+  "length policy rule rules strength weak strong same renew renewed refresh refreshed refreshing issued " +
+  "generated created deleted removed stored saved loaded found pending timeout error errors exists expire " +
+  "validation validated field value values format type types endpoint header headers budget santa manager provider vendor owner member customer client host limit usage used use " +
+  "size quota cost price plan name names file files path list table column row record records entry entries item " +
+  "items account accounts group team role roles permission permissions request requests response responses call " +
+  "calls job jobs task tasks queue worker workers process thread session sessions cache store storage schema " +
+  "index query queries log logs logging metric metrics event events alert alerts report config configuration " +
+  "setting settings option options flag feature features mode version build release deploy deployment branch " +
+  "commit merge review debug info warn warning trace step stage pipeline workflow schedule time date day week " +
+  "month year hour minute second rate ratio total sum average min max number numbers id ids string text input " +
+  "output source target port address network proxy external remote current previous next last first permanent " +
+  "generation handling management expiration lifetime scope scopes claim claims issuer audience signature " +
+  "algorithm hash salt complexity requirement requirements recovery restore migration upgrade downgrade install " +
+  "setup help docs documentation guide template encoding encryption decryption verification authentication " +
+  "authorization signup").split(" "));
 // in a sentence (space separator only), function words are not values either: "the key is in the drawer". After : or =
 // they are (token = a b c is masked).
 const FUNCTION_WORDS = new Set("a an the is are was were be been in on at by for to of from with into onto not no and or but if then that this it its".split(" "));
@@ -133,25 +135,36 @@ export function plainValue(tok) {
   if (UNIT.test(t) && !/^\d+$/.test(t)) return true;
   return STATUS_WORDS.has(t.toLowerCase());
 }
-// A key=value value is exempt only as a whole: it is not quoted, and every token up to the end of its line (or up to the
-// next key=value token, as in a log line) is an ordinary word. One Hangul word alone after an operator is not exempt
-// (비번: 가나다라). strict (the residual check) also drops the Hangul and number-with-unit exemptions, so the second layer
-// is stricter than the masker: a value the masker wrongly keeps blocks the send instead of leaving.
+// After an explicit operator (: = := => ==, a JSON/YAML value, a header value) the value is masked by default. It is
+// exempt only as a whole (every token up to the end of its line, or up to the next key=value token as in a log line)
+// and only when it is one of a few state words or a placeholder (password: none, token: expired, {"secret": null},
+// api_key=${API_KEY}, password: ***). Function words may sit between them (token: expired for …). A quoted or
+// next-line value is never exempt. The broad STATUS_WORDS list is NOT used here: after an operator, "guest", "test",
+// "default", "login ok" are values (auth: login ok is masked, fail closed). The residual check uses this same small
+// set, so it never trusts the prose list and stays an independent second layer.
+const ASSIGN_OK = new Set("ok expired required missing none null true false yes no empty masked redacted".split(" "));
+// Placeholders: a mask, a run of asterisks, an environment reference with no default (${DB_PASSWORD}, not
+// ${PW:-hunter2}), or an angle-bracket name that names the secret itself (<your-password>, <API_KEY>, not <hunter2>, <guest>).
+const PLACEHOLDER = /^(?:\[REDACTED(?::[a-z_]+)?\]|\*{3,}|\$\{[A-Za-z_][A-Za-z0-9_.]*\})$/;
+const assignOk = (t) => {
+  const a = /^<([A-Za-z][A-Za-z_-]*)>$/.exec(t);
+  if (a) return sensitiveName(a[1]);
+  return PLACEHOLDER.test(t) || ASSIGN_OK.has(t.replace(/[.,;!?]+$/, "").toLowerCase());
+};
 const OP_RE = /^\\*["']?[ \t]*(?::=|={1,3}>?|=>|:)[ \t]*/;
-function plainAssigned(m, strict = false) {
+function plainAssigned(m) {
   const rest = String(m).slice(leadName(m).length).replace(OP_RE, "");
   if (/^[\r\n]|^\\*["'`]/.test(rest)) return false; // next-line or quoted value: never exempt
   const toks = [];
   for (const t of rest.split(/\r?\n/)[0].split(/[ \t]+/).filter(Boolean)) { if (/^[A-Za-z_][\w.-]*[=:]/.test(t)) break; toks.push(t); }
   if (!toks.length) return false;
-  if (toks.length === 1 && /^[가-힣]+[.,!?]*$/.test(toks[0])) return false;
-  const many = toks.length > 1;
-  return toks.every((t) => {
-    const w = t.replace(/[.,;:!?)\]}"'`]+$/, "");
-    if (many && FUNCTION_WORDS.has(w.toLowerCase())) return true;
-    if (strict) return STATUS_WORDS.has(w.toLowerCase()) || /^(?:true|false|null|none)$/i.test(w);
-    return plainValue(t);
+  let seen = false;
+  const all = toks.every((t) => {
+    const w = t.replace(/[,;)\]}"'`]+$/, "");
+    if (assignOk(t) || assignOk(w)) return (seen = true);
+    return toks.length > 1 && FUNCTION_WORDS.has(w.replace(/[.!?]+$/, "").toLowerCase());
   });
+  return all && seen;
 }
 // the key part of a key=value match: everything before the operator
 const leadName = (m) => String(m).match(/^[^:=\n"'\\]*/)[0].trimEnd();
@@ -218,10 +231,46 @@ const EN_NOT_NAME = /^(?:Who|Strange|Seuss|Oz|No|Pepper|Evil|Bean|Freeze|Octopus
 const keepName = (m) => !NOT_NAME.test(m);
 const ROLE_NOT_NAME = /^(?:연락처|이메일|전화번|변경됨|미지정|미배정|확인중|부재중|전원이|정보는|정보가|정보를|목록에|이름은|이름이|성명은|주소록)$/;
 // prose keywords: the LONG words split into Latin ones (need a Latin word boundary: compass, bypass) and Hangul ones, plus
-// the HEAD words that stand alone in a sentence (pw, pass, pin, otp, key; auth stays out: "auth 서버", "auth: login ok")
-const LONG_EN = [...LONG_WORDS.filter((w) => !/[가-힣]/.test(w)), "pw", "pass", "pin", "otp", "key"].join("|");
+// the HEAD words that stand alone in a sentence (pw, pin, otp) and one-time codes by name (verification code is 482913).
+// pass and key alone are too common in prose (pass 3 of 5, # pass 46, the key point is): PASS_KEY takes them only before
+// an operator, a particle or is/was. auth stays out ("auth 서버").
+const LONG_EN = [...LONG_WORDS.filter((w) => !/[가-힣]/.test(w)), "pw", "pin", "otp",
+  `(?:verification|confirmation|security|one${SEP_IN}time|sign${SEP_IN}in|login|2fa|mfa|sms|reset)${SEP_IN}codes?`].join("|");
 const LONG_KO = LONG_WORDS.filter((w) => /[가-힣]/.test(w)).join("|");
 const KO_SEP = "으로|에서|이랑|은|는|이|가|을|를|도|로|랑|와|과";
+// What may sit between a prose keyword and its value: Hangul running into Latin (비번hunter2), an operator or a particle,
+// is/was, an opening bracket, a table cell or an arrow (| 비밀번호 | x |, 비밀번호 → x, 비밀번호 - x), the next indented
+// line (- 비밀번호\n  hunter2), or a space.
+const P_SEP = String.raw`(?:(?<=[가-힣])(?=[A-Za-z0-9])|[ \t]*(?:[:=：]|(?:${KO_SEP})(?![가-힣]))[ \t]*|[ \t]+(?:is|was|=)[ \t]+|[ \t]*\(|[ \t]*(?:[|│¦]|[-–—=]*[>→⇒➜➔]|[-–—]{1,2})[ \t]+|[ \t]*\r?\n[ \t]+|[ \t]+)`;
+// The value: the first token after an optional opening quote or bracket. Never a mask, an operator or a symbol alone (the
+// cell bar or arrow is a separator, not the value). It ends before a trailing particle, period, comma, quote or bracket,
+// or before a closing bracket and a particle ((비번 hunter2)에).
+const P_VAL = String.raw`(?![=:：]|\[?REDACTED:)(?![|│¦→⇒➜➔>~*#\-–—]+(?:\s|$))[^\s()\[\]<>"'\x60]+?(?=(?:(?:${PARTICLE_TAIL})?[.,…'"\x60)\]>]*|[)\]>]+[가-힣]{1,3}[.,]?)(?:\s|$))`;
+// After an explicit operator the value is masked unless it is one of plainAssigned's few state words (비밀번호: test is
+// masked); in a sentence, unless plainValue() or a function word says it is ordinary. "token 512" is a count.
+const OP_BEFORE = /[:=：][ \t]*["'\x60<\[(]?$/;
+const TOKEN_NUM = /(?<![A-Za-z0-9_])tokens?[ \t]+$/i;
+// A keyword as the "value" (secret key is x, api key: x) is kept when more follows on its line: the keyword is then
+// matched itself, with the real value after it.
+const KEYWORD_ONLY = new RegExp(String.raw`^(?:${LONG}|${HEAD_WORDS.join("|")})$`, "i");
+const proseKeep = (m, text, at) => {
+  const before = text.slice(Math.max(0, at - 40), at), after = text.slice(at + m.length);
+  if (KEYWORD_ONLY.test(m.replace(/[:=：]+$/, "")) && /^[ \t]*[^\s]/.test(after)) return false;
+  // on the next line, a label (expected: 401) is the next key, not the value
+  if (/\n[ \t]+["'\x60<\[(]?$/.test(before) && /^[ \t]*[:=：]/.test(m.slice(-1) + after)) return false;
+  // a placeholder may be split by the value's bracket stripping: <your-password>, [REDACTED]
+  if (OP_BEFORE.test(before)) return !(assignOk(m) || assignOk(before.slice(-1) + m + after.slice(0, 1)));
+  if (/^\d+$/.test(m) && TOKEN_NUM.test(before)) return false;
+  return !plainValue(m) && !FUNCTION_WORDS.has(m.toLowerCase());
+};
+// <name …>value</name> with a secret-like name and a value that is not one of plainAssigned's state words
+// (tag name bounded, judged by sensitiveName in xmlSecret, so a long run of letters after "<" is not rescanned per start)
+const XML_EL = /<([A-Za-z_][\w.:-]{0,80})(?=[\s>])(?:\s[^<>]*)?>([^<]*)<\/\1\s*>/g;
+const xmlSecret = (m) => { const x = /^<((?:[A-Za-z_][\w.-]*:)?[^\s>]+)[^>]*>([^<]*)</.exec(m);
+  return !!x && sensitiveName(x[1].replace(/^[A-Za-z_][\w.-]*:/, "")) && x[2].trim() !== "" && !assignOk(x[2].trim()); };
+// a name/value pair object (Kubernetes env, AWS tags, form fields): {name: "DB_PASSWORD", value: "x"} masks value
+const PAIR_NAME = ["name", "key", "Name", "Key"], PAIR_VALUE = ["value", "Value"];
+const pairSecret = (o) => PAIR_NAME.some((n) => typeof o[n] === "string" && sensitiveName(o[n]));
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
@@ -243,18 +292,20 @@ export const RULES = [
   ["token", /\b(?:agt|own|run|lse)_[A-Za-z0-9]{16,}/g],
   ["token", /\bwhsec_[A-Za-z0-9+/=]{16,}/g],
   ["token", /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/g],
-  ["credential_url", /\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:[^\s@/]+@/gi],
+  ["credential_url", /\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]*:[^\s@/]+@/gi], // user may be empty (redis://:pw@host)
   // URL parameters that carry credentials: ?key= ?token= &sig= X-Amz-Signature= … (the name stays, the value goes)
   ["url_param", /(?<=[?&;](?:[A-Za-z0-9_.-]*(?:key|token|sig|signature|secret|password|passwd|pwd|auth|credential|session|code)[A-Za-z0-9_.-]*|X-Amz-[A-Za-z-]+|X-Goog-[A-Za-z-]+|AWSAccessKeyId)=)[^&\s#"'<>]+/gi],
   // key=value / "key": "value" / KEY_NAME=value, with prefixed or suffixed key names (DB_PASSWORD, "apiKey", client_secret).
   ["secret", new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}${NOT_DONE}${VALUE}`, "gi"), (m) => sensitiveName(leadName(m)) && !plainAssigned(m)],
+  // an XML element named like a secret (<password>x</password>, <db:Password attr="1">x</db:Password>): the whole element
+  ["secret", XML_EL, (m) => xmlSecret(m)],
   // Prose: a secret keyword from the same set, then a particle or a separator, then the value (비번은 hunter2, DB password는
   // hunter2, password is hunter2, API 키: x, 토큰 값은 x, OTP 482913, 비번(hunter2)). The value is the first token; it is
   // masked unless plainValue() says it is an ordinary word. A trailing particle, period, comma, quote or bracket stays
   // outside the mask (hunter2로 → [REDACTED:secret]로); ! and ? stay inside, as they may belong to the secret.
   // "키" alone needs a word boundary on both sides (키보드, 키워드, 키우다, 단축키 are not keys).
-  ["secret", new RegExp(String.raw`(?<=(?:(?<![A-Za-z0-9_.\-])(?:${LONG_EN})(?![A-Za-z0-9_\-])|(?:${LONG_KO})|(?<![가-힣A-Za-z0-9])키)(?:[ \t]*값)?(?:(?<=[가-힣])(?=[A-Za-z0-9])|[ \t]*(?:[:=：]|(?:${KO_SEP})(?![가-힣]))[ \t]*|[ \t]+(?:is|was|=)[ \t]+|[ \t]*\(|[ \t]+)["'\x60<\[(]?)(?![=:：]|\[?REDACTED:)[^\s()\[\]<>"'\x60]+?(?=(?:${PARTICLE_TAIL})?[.,…'"\x60)\]>]*(?:\s|$))`, "gi"),
-    (m) => !plainValue(m) && !FUNCTION_WORDS.has(m.toLowerCase())],
+  ["secret", new RegExp(String.raw`(?<=(?:(?<![A-Za-z0-9_.\-])(?:${LONG_EN})(?![A-Za-z0-9_\-])|(?:${LONG_KO})|(?<![가-힣A-Za-z0-9])키)(?:[ \t]*값)?${P_SEP}["'\x60<\[(]?)${P_VAL}`, "gi"), proseKeep],
+  ["secret", new RegExp(String.raw`(?<=(?<![A-Za-z0-9_.\-])(?:pass|key)(?:[ \t]*[:=：][ \t]*|(?:${KO_SEP})(?![가-힣])[ \t]*|[ \t]+(?:is|was)[ \t]+)["'\x60<\[(]?)${P_VAL}`, "gi"), proseKeep],
   // an account with a slash pair after a separator: 계정: admin / hunter2, login is admin / hunter2 — the part after
   // the slash (a bare space is not enough: "login HTTP/1.1")
   ["secret", new RegExp(String.raw`(?<=(?<![A-Za-z0-9가-힣])(?:계정|아이디|로그인|접속\s?정보|account|login|user(?:name)?|id)(?:[ \t]*(?:[:=：]|(?:${KO_SEP})(?![가-힣]))[ \t]*|[ \t]+(?:is|was)[ \t]+)[^\s/]+[ \t]*\/[ \t]*)[^\s/]+`, "gi"),
@@ -315,7 +366,8 @@ const RESIDUAL = [
 // mask (names checked with sensitiveName)
 const RESIDUAL_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "gi");
 const keyResidual = (s) => { const t = String(s);
-  for (const m of t.matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0])) && !plainAssigned(t.slice(m.index, m.index + m[0].length + 400), true)) return true;
+  for (const m of t.matchAll(XML_EL)) if (xmlSecret(m[0])) return true;
+  for (const m of t.matchAll(RESIDUAL_KEY)) if (sensitiveName(leadName(m[0])) && !plainAssigned(t.slice(m.index, m.index + m[0].length + 400))) return true;
   return false; };
 // … and, independent of every rule above, anything that still looks random. Scored locally: every 20-character window
 // of a base64/hex/base64url run of 24+ (so a random token behind a long word path or prefix is not diluted). A window
@@ -393,6 +445,9 @@ function maskBracketValues(text, counts) {
     const start = m.index + m[0].length;
     if (start < last) continue;
     if (!/^(?:proxy-)?authorization|^(?:set-)?cookie/i.test(m[0]) && !sensitiveName(leadName(m[0]))) { BRACKET_KEY.lastIndex = m.index + 1; continue; }
+    // a value that is already a placeholder mask ([REDACTED], [REDACTED:secret]) and nothing after it: leave it
+    const ph = /^\[REDACTED(?::[a-z_]+)?\]/.exec(text.slice(start));
+    if (ph && REST_OK.test(text.slice(start + ph[0].length))) { BRACKET_KEY.lastIndex = start + ph[0].length; continue; }
     const stack = [], pair = { "]": "[", "}": "{" };
     let q = null, i = start, closed = false;
     // One state machine for the value and for anything after it: the value ends at its matching close when only
@@ -440,11 +495,12 @@ export function redactDeep(v) {
   const walk = (x) => {
     if (typeof x === "string") { const r = redactText(x); for (const [k, n] of Object.entries(r.counts)) counts[k] = (counts[k] ?? 0) + n; return r.text; }
     if (Array.isArray(x)) return x.map(walk);
-    if (x && typeof x === "object") return Object.fromEntries(Object.entries(x).map(([k, y]) => {
-      // anything stored under a sensitive key name (string, number, array, object) is masked whole
-      if (SENSITIVE_KEY.test(k) && !isEmpty(y)) { counts.secret = (counts.secret ?? 0) + 1; return [k, MASK]; }
+    if (x && typeof x === "object") { const pair = pairSecret(x); return Object.fromEntries(Object.entries(x).map(([k, y]) => {
+      // anything stored under a sensitive key name (string, number, array, object) is masked whole, and so is the value
+      // of a name/value pair whose name is sensitive
+      if ((SENSITIVE_KEY.test(k) || (pair && PAIR_VALUE.includes(k))) && !isEmpty(y)) { counts.secret = (counts.secret ?? 0) + 1; return [k, MASK]; }
       return [k, walk(y)];
-    }));
+    })); }
     return x;
   };
   const value = walk(v);
@@ -464,6 +520,7 @@ export function residualSecrets(v) {
     else if (x && typeof x === "object") for (const [k, y] of Object.entries(x)) {
       test(k);
       if (SENSITIVE_KEY.test(k) && !isEmpty(y) && y !== MASK) found.add("sensitive_key:" + k);
+      if (PAIR_VALUE.includes(k) && pairSecret(x) && !isEmpty(y) && y !== MASK) found.add("sensitive_pair:" + k);
       walk(y);
     }
   };

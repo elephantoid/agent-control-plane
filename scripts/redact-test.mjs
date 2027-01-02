@@ -66,7 +66,8 @@ for (const [kind, s] of [["hex", "ba7816bf8f01cfea414140de5dae2223b00361a396177a
 // Finding 1: prefixed/suffixed key names, quoted JSON keys, env style, and values stored under sensitive object keys.
 for (const s of ["DB_PASSWORD=CorrectHorse9", "export GITHUB_TOKEN=abcd1234efgh", `{"apiKey": "${alnum(12)}"}`, `"client_secret":"${alnum(10)}"`,
   "aws_secret_access_key = " + alnum(20), "x-api-key: " + alnum(16)]) {
-  const x = r(s); ok(`key-name form: ${s.slice(0, 22)}`, (x.counts.secret ?? 0) >= 1 && residualSecrets(x.text).length === 0, JSON.stringify(x));
+  const v = s.split(/[=:][ \t]*/).pop().replace(/["'}]/g, ""); // the raw value itself must be gone, not just "a mask was made"
+  const x = r(s); ok(`key-name form: ${s.slice(0, 22)}`, !x.text.includes(v) && residualSecrets(x.text).length === 0, JSON.stringify(x));
 }
 const ok1 = redactDeep({ password: "hunter2", nested: { api_key: "short", refreshToken: "zz" }, note: "fine" });
 ok("object key: values under sensitive keys masked whole", ok1.value.password === "[REDACTED:secret]" && ok1.value.nested.api_key === "[REDACTED:secret]"
@@ -573,8 +574,9 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
  "signature 검증 실패", "salt 길이 16", "csrf 검사 통과", "bearer 인증 사용", "jwt 만료", "세션 만료", "sid 없음", "dsn 설정 확인", "인증키 발급 요청 2건", "인증번호 482913 발송(테스트)"];
   // documented limits (docs: 한계): the value before the keyword, a Hangul-only password
   const KO_LIMIT = new Set(["순서 반대", "한글 비번"]);
-  // ambiguous, masked on purpose (fail closed): a bare number after 토큰/pass, a real code after 인증번호
-  const KO_FAIL_CLOSED = new Set(["토큰 512", "pass: 491 fail: 2", "인증번호 482913 발송(테스트)"]);
+  // ambiguous, masked on purpose (fail closed): a bare number after 토큰/pass, a real code after 인증번호, and any value
+  // after an operator that is not one of the few state words (auth: login ok)
+  const KO_FAIL_CLOSED = new Set(["토큰 512", "pass: 491 fail: 2", "인증번호 482913 발송(테스트)", "auth: login ok"]);
   ok("probe-ko: 61 sentences, 35 benign", KO_LEAK.length === 61 && KO_BENIGN.length === 35);
   for (const [lab, t, sec] of KO_LEAK) {
     const x = redactText(t).text, blocked = residualSecrets(x).length > 0;
@@ -583,7 +585,7 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   }
   for (const t of KO_BENIGN) {
     const x = redactText(t).text, blocked = residualSecrets(x).length > 0;
-    if (KO_FAIL_CLOSED.has(t)) ok(`probe-ko fail-closed: ${t} masked, not blocked`, x !== t && !blocked, x);
+    if (KO_FAIL_CLOSED.has(t)) ok(`probe-ko fail-closed: ${t} value gone, not blocked`, !x.includes(t.match(/\d{3,}|login/)[0]) && !blocked, x);
     else ok(`probe-ko benign kept: ${t}`, x === t && !blocked, x);
   }
   const V = "hunter2hunter2";
@@ -631,12 +633,16 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
 // check is stricter than the masker; the id or header of a credential is a secret.
 {
   const V = "hunter2hunter2";
-  for (const s of ["password: reset hunter2", "password: ok hunter2x", "token: expired but x9k2", 'password: "ok"', "password = 'none'", "비번: 가나다라",
-    "secret: login zq81", "api_key: must be a1b2c3"]) {
-    const x = redactText(s); ok(`whole value: ${s} masked`, x.text !== s && residualSecrets(x.text).length === 0, JSON.stringify(x));
+  for (const [s, v] of [["password: reset hunter2", "hunter2"], ["password: ok hunter2x", "hunter2x"], ["token: expired but x9k2", "x9k2"], ['password: "ok"', "ok"],
+    ["password = 'none'", "none"], ["비번: 가나다라", "가나다라"], ["secret: login zq81", "zq81"], ["api_key: must be a1b2c3", "a1b2c3"]]) {
+    const x = redactText(s); ok(`whole value: ${s} raw value gone`, !x.text.includes(v) && residualSecrets(x.text).length === 0, JSON.stringify(x));
   }
-  for (const s of ["auth: login ok", "password: must be rotated", "auth: login ok user_id=8812 session_count=3", "token: expired", "password: reset sent"]) {
-    const x = redactText(s); ok(`whole value: ${s} kept, not blocked`, x.text === s && residualSecrets(x.text).length === 0, JSON.stringify(x));
+  // after an operator the value is masked by default (Sentinel re-check 6): sentences and ordinary words are values too
+  for (const [s, v] of [["auth: login ok", "login"], ["password: must be rotated", "must"], ["auth: login ok user_id=8812 session_count=3", "login"], ["password: reset sent", "reset"]]) {
+    const x = redactText(s); ok(`whole value: ${s} masked by default, not blocked`, !x.text.includes(v) && residualSecrets(x.text).length === 0, JSON.stringify(x));
+  }
+  for (const s of ["token: expired", "token: expired for user_id=8812", "password: none", "secret = null", "api_key=${API_KEY}", "password: ***", "password: <your-password>", "password: [REDACTED]"]) {
+    const x = redactText(s); ok(`whole value: ${s} kept (state word or placeholder), not blocked`, x.text === s && residualSecrets(x.text).length === 0, JSON.stringify(x));
   }
   // stricter second layer: values the masker keeps by the Hangul or unit rule still block when left raw
   ok("residual stricter: raw Hangul sentence value blocks", residualSecrets({ s: "비번: 바꿨다 어제" }).length > 0);
@@ -647,6 +653,96 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
       && residualSecrets({ [k]: V }).length > 0);
   }
   for (const k of ["user_id", "request_id", "content_header", "trace_id"]) ok(`plain id/header: ${k} kept`, redactDeep({ [k]: V }).value[k] === V);
+}
+
+// Sentinel re-check 6 (ca9a695 FAIL): after an explicit operator a value is masked by default; the broad prose word list
+// (STATUS_WORDS) is not used there nor in the residual check, and holds no common weak password. Every positive check
+// here is "the raw value is gone", not "something was masked": masking the separator (| or →) and leaving the value
+// counted as masked before.
+{
+  const gone = (out, v) => !new RegExp(`(?<![A-Za-z0-9])${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9])`).test(out);
+  const WEAK = ["guest", "test", "temp", "user", "default", "admin", "login", "access", "public", "private", "sample", "example", "backup",
+    "server", "service", "support", "data", "database", "db", "api", "key", "code", "local", "internal", "new", "old", "temporary", "santa", "1234"];
+  // weak values after an operator, in text (the JSON string is what a tool returns) and as objects
+  for (const s of ["password: guest", "password=test", "DB_PASSWORD=temp", "pass: user", "password: default", "RABBITMQ_DEFAULT_PASS=guest",
+    "비밀번호: test", "api_key=test", "token: sample", "secret: santa", '{"password":"guest"}', "db:\n  password: test\n", 'password = "user"',
+    "X-Api-Key: test", "[db]\npass = temp", '{"api_key": "sample"}', "token: 'default'", "password:\n  guest", "password:\tguest",
+    "admin password is test", "비번은 guest", "password guest"]) {
+    const v = s.match(/(guest|test|temp|user|default|sample|santa)(?![\s\S]*(?:guest|test|temp|user|default|sample|santa))/)[1];
+    const x = redactText(s).text;
+    ok(`weak value: ${JSON.stringify(s)} raw value gone, not blocked`, gone(x, v) && residualSecrets(x).length === 0, x);
+    ok(`weak value: ${JSON.stringify(s)} raw left alone blocks`, residualSecrets(s).length > 0 || !/[:=]/.test(s));
+  }
+  for (const v of WEAK) {
+    for (const f of [(w) => `password: ${w}`, (w) => `DB_PASSWORD=${w}`, (w) => `{"api_key":"${w}"}`, (w) => `X-Auth-Token: ${w}`]) {
+      const s = f(v), x = redactText(s).text;
+      ok(`weak value ${v}: ${s} raw value gone`, gone(x, v) && residualSecrets(x).length === 0, x);
+      ok(`weak value ${v}: ${s} raw blocks`, residualSecrets(s).length > 0);
+    }
+    ok(`weak value ${v}: object masked`, redactDeep({ password: v }).value.password !== v);
+  }
+  // Sentinel's 14 key=value forms × {guest, test, temp, user, hunter2}: masked, or blocked (the value on the next line
+  // after a bare key is blocked, fail closed)
+  const FORMS = [(v) => `{\\"password\\":\\"${v}\\"}`, (v) => `password := ${v}`, (v) => `password => ${v}`, (v) => `password == ${v}`,
+    (v) => `"password" : "${v}"`, (v) => `PASSWORD:  ${v}  # dev`, (v) => `password: "${v}"`, (v) => `--password=${v}`, (v) => `password='${v}'`,
+    (v) => `passwd: ${v}\nuser: x`, (v) => `secret_key = ${v}`, (v) => `Password : ${v}`, (v) => `<password>${v}</password>`, (v) => `password\n= ${v}`];
+  let formsOk = 0;
+  for (const f of FORMS) for (const v of ["guest", "test", "temp", "user", "hunter2"]) {
+    const s = f(v), x = redactText(s).text, blocked = residualSecrets(x).length > 0;
+    if (blocked || gone(x.replace(/\nuser: x$/, ""), v)) formsOk++; else ok(`key=value form: ${JSON.stringify(s)} masked or blocked`, false, x);
+  }
+  ok("key=value forms: 70/70 masked or blocked", formsOk === 70, formsOk);
+  // structured tool output: XML element and name/value pairs (k8s env)
+  const k8s = { env: [{ name: "DB_PASSWORD", value: "test" }, { name: "LOG_LEVEL", value: "debug" }] };
+  const kx = redactDeep(k8s).value;
+  ok("name/value pair: sensitive name masks value, other pair kept", kx.env[0].value !== "test" && kx.env[1].value === "debug" && residualSecrets(kx).length === 0);
+  ok("name/value pair: raw blocks", residualSecrets(k8s).length > 0);
+  ok("xml element: <password> masked", gone(redactText("<password>hunter2</password>").text, "hunter2") && residualSecrets("<password>hunter2</password>").length > 0);
+  for (const s of ["<password></password>", "<password>none</password>", "<title>password</title>", "<keyboard>x</keyboard>"]) ok(`xml kept: ${s}`, redactText(s).text === s && residualSecrets(s).length === 0);
+
+  // the 65 Sentinel variants (/tmp/sentinel-acp21f-variants.json, written blind); values are fake and low-entropy
+  const SEC = [["s01", "DB 비밀번호는 hunter2 입니다.", "hunter2"], ["s02", "비번: qwerty12", "qwerty12"], ["s03", "관리자 계정 비번 abc123 으로 바꿔놨어요", "abc123"],
+    ["s04", "password: hunter2", "hunter2"], ["s05", "The password is qwerty12", "qwerty12"], ["s06", "root password was abc123 until yesterday", "abc123"],
+    ["s07", "인증번호 482913 입력하세요", "482913"], ["s08", "OTP: 482913", "482913"], ["s09", "Your verification code is 482913.", "482913"],
+    ["s10", "카드 PIN 번호는 4829", "4829"], ["s11", "API_KEY=abc123xyz", "abc123xyz"], ["s12", "api key: testkey123", "testkey123"],
+    ["s13", "token=hunter2token", "hunter2token"], ["s14", "계정 admin / 비번 hunter2", "hunter2"], ["s15", "login: admin, pw: qwerty12", "qwerty12"],
+    ["s16", "DATABASE_URL=postgres://app:hunter2@db.local:5432/app", "hunter2"], ["s17", "와이파이 비밀번호 qwerty12 야", "qwerty12"], ["s18", "암호는 \"hunter2\"", "hunter2"],
+    ["s19", "비밀번호를 hunter2로 설정했습니다", "hunter2"], ["s20", "비밀 번호 : abc123", "abc123"], ["s21", "패스워드가 qwerty12이라서 바꿔야 함", "qwerty12"],
+    ["s22", "스테이징 서버(비번 hunter2)에 접속 후 재시작", "hunter2"], ["s23", "- 비밀번호\n  hunter2", "hunter2"], ["s24", "| 항목 | 값 |\n|---|---|\n| 비밀번호 | qwerty12 |", "qwerty12"],
+    ["s25", "SECRET_KEY = 'abc123'", "abc123"], ["s26", "시크릿 키: qwerty12", "qwerty12"], ["s27", "복구 코드: 4829-1357-2468", "4829-1357-2468"],
+    ["s28", "backup codes: 48291357 24681357", "48291357"], ["s29", "Authorization: Bearer abc123token", "abc123token"], ["s30", "액세스 토큰은 hunter2tok 이에요", "hunter2tok"],
+    ["s31", "staging pw는 qwerty12임", "qwerty12"], ["s32", "문자로 온 인증 코드가 482913 이었어", "482913"], ["s33", "user=deploy pass=hunter2", "hunter2"],
+    ["s34", "passwd hunter2", "hunter2"], ["s35", "NAS 접속 정보: id admin, password `abc123`", "abc123"], ["s36", "비밀번호 → hunter2", "hunter2"],
+    ["s37", "hunter2 가 비밀번호임", "hunter2"], ["s38", "현관 도어락 번호 482913#", "482913"], ["s39", "mysql -u root -phunter2 -h 10.0.0.5", "hunter2"],
+    ["s40", "비.번 = qwerty12", "qwerty12"], ["s41", "OpenAI 키 sk-abc123 넣어둠", "sk-abc123"], ["s42", "PW（hunter2）", "hunter2"],
+    ["s43", "비밀번호:\nqwerty12", "qwerty12"], ["s44", "그 계정 password가 뭐냐면 abc123", "abc123"], ["s45", "redis://:hunter2@cache:6379/0", "hunter2"]];
+  // documented limits (docs: 한계): value before the keyword, no keyword, a CLI flag, punctuation inside the keyword, a word between
+  const S_LIMIT = new Set(["s37", "s38", "s39", "s40", "s44"]);
+  ok("sentinel6: 45 secret variants", SEC.length === 45);
+  for (const [id, t, v] of SEC) {
+    const x = redactText(t).text, blocked = residualSecrets(x).length > 0;
+    if (S_LIMIT.has(id)) ok(`sentinel6 limit still documented: ${id}`, x.includes(v) && !blocked, x);
+    else ok(`sentinel6 ${id}: raw value gone (not just something masked)`, !blocked && !x.includes(v), x);
+  }
+  const BEN = ["비번 변경 요청 3건 처리 완료", "암호화 방식 AES-256 사용", "token count 512 exceeded", "API 키 발급 절차 문의", "비밀번호 재설정 메일이 안 온다는 문의",
+    "password reset flow fixed in v2.3", "OTP 만료 시간을 5분으로 변경", "토큰 만료 시 재로그인 필요", "secret rotation scheduled for Friday", "PIN 입력 화면 UI 수정",
+    "인증번호 발송 실패율 2%", "the key insight is caching", "비밀번호 정책: 최소 12자, 특수문자 포함", "max_tokens: 4096", "복구 코드 기능 추가 예정",
+    "passwordless login 도입 검토", "API key 누락으로 401 에러 발생", "접속 문자열 형식은 postgres://user@host/db"];
+  for (const t of BEN) ok(`sentinel6 benign kept: ${t}`, redactText(t).text === t && residualSecrets(t).length === 0, redactText(t).text);
+  // b04 auth: login ok and b20 token: [REDACTED] 처리 확인 are masked on purpose (a value after an operator); not blocked
+  for (const [t, v] of [["auth: login ok", "login"], ["token: [REDACTED] 처리 확인", "처리"]]) { const x = redactText(t).text; ok(`sentinel6 masked on purpose: ${t}`, !x.includes(v) && residualSecrets(x).length === 0, x); }
+  // over-masking Sentinel found in ca9a695: bare pass/key are keywords only before an operator, a particle or is/was;
+  // "token <number>" is a count
+  for (const t of ["the key point is latency", "the key insight is caching", "key takeaway: ship it", "pass 3 of 5 succeeded", "token 512 used",
+    "# pass 46", "# fail 0", "secretKeyRef:", "not ok 12 - login rejects expired token\n  expected: 401, actual: 500", "the key is in the drawer", "비밀번호 변경 완료", "| 키 | 값 |", "password manager 사용 권장"]) {
+    ok(`sentinel6 over-mask fixed: ${t}`, redactText(t).text === t && residualSecrets(t).length === 0, redactText(t).text);
+  }
+  for (const [t, v] of [["pass: hunter2", "hunter2"], ["key: abc123xyz", "abc123xyz"], ["the key is abc123xyz", "abc123xyz"], ["pass는 abc123", "abc123"],
+    ["| password | guest |", "guest"], ["비밀번호 - hunter2", "hunter2"], ["- API key\n  AKx9q2x", "AKx9q2x"], ["security code is 739", "739"],
+    ["(PIN 4829)을 입력", "4829"], ["amqp://:guest@mq:5672/", "guest"], ["password: ${PW:-hunter2}", "hunter2"], ["password: <hunter2>", "hunter2"],
+    ["password: <guest>", "guest"], ["password: ****hunter2", "hunter2"], ["password: [REDACTED] hunter2", "hunter2"]]) {
+    const x = redactText(t).text; ok(`sentinel6 still masked: ${t}`, !x.includes(v) && residualSecrets(x).length === 0, x);
+  }
 }
 
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
