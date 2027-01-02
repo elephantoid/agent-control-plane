@@ -632,8 +632,17 @@ const LABEL_WORD = /(?:^|[_\-.\s])(?:name|key|field|column|col|header|label|titl
 const LABEL_KEY = { test: (k) => LABEL_WORD.test(k) || LABEL_CAMEL.test(k) };
 // a label may be a short phrase whose last word is a key (Notion title "Prod DB password", "Database root password"):
 // wider than a table key cell (two words), since a wrong label only over-masks
-const labelPrim = (y) => keyPrim(y) || (typeof y === "string" && y.length <= 60 && KEY_CELL.test(y.trim())
-  && y.trim().split(/\s+/).length <= 4 && keyCell(y.trim().split(/\s+/).pop()));
+const labelBare = (y) => y.length <= 60 && KEY_CELL.test(y.trim())
+  && y.trim().split(/\s+/).length <= 4 && keyCell(y.trim().split(/\s+/).pop());
+// a label with punctuation is judged by its words: a parenthesized aside dropped ("DB password (prod)",
+// "비밀번호(운영)"), split at a spaced separator ("DB password / staging", "Password - prod"; not a path /auth/token,
+// nor a sentence's comma), symbols but "/" trimmed at both ends ("Password:", "#password";
+// "/api/auth/token" stays a path, not the resource name "token"); any piece that is a label makes
+// the whole one, since a wrong call only over-masks. A bracketed mask is no aside: "Reset password [REDACTED:secret]"
+// (a text rule's work) stays a masked value, never a key
+const LABEL_ASIDE = /[(（][^()（）]*[)）]/gu, LABEL_SEP = /\s[/|>·•–—-]\s/u, LABEL_TRIM = /^[^\p{L}\p{N}/]+|[^\p{L}\p{N}/]+$/gu;
+const labelPrim = (y) => keyPrim(y) || (typeof y === "string" && y.length <= 120 && (labelBare(y)
+  || y.replace(LABEL_ASIDE, " ").split(LABEL_SEP).some((z) => { const w = z.replace(LABEL_TRIM, ""); return keyPrim(w) || labelBare(w); })));
 function labelHot(v) { // the containers whose primitives must all be cellOk
   const hot = new Set(), arrays = new Map();
   const count = (x) => { if (!x || typeof x !== "object") return 0; let n = Array.isArray(x) && x.length ? 1 : 0; // [] holds no rows

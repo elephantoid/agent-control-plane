@@ -1045,6 +1045,14 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ["raw newline in a row cell", '{"columns":["user","password"],"data":[["alice","a\nhunter2zq"]]}'],
     ["raw newline, cut, no marker", '{"columns":["password"],"data":[["line1\nhunter2zq'],
     ["indented JSON in text", "응답:\n{\n \"meta\": {\"columns\": [\"password\"]},\n \"data\": [[\"hunter2zq\"]]\n}\n끝"],
+    // Sentinel acp22c L2/L3: a newline notice after the cut; labels with punctuation (aside, separator, symbols)
+    ["cut + newline notice", '[{"key":{"name":"DB_PASSWORD"},"value":{"text":"hunter2zq\n… output truncated'],
+    ["Notion title with an aside", { results: [{ properties: { Name: { title: [{ plain_text: "DB password (prod)" }] }, Value: { rich_text: [{ plain_text: "hunter2zq" }] } } }] }],
+    ["label with a colon", [{ label: "Password:", value: "hunter2zq" }]],
+    ["label with a separator", [{ label: "DB password / staging", value: "hunter2zq" }]],
+    ["label with a hash", [{ label: "#password", value: "hunter2zq" }]],
+    ["Korean label with an aside", [{ 항목: "비밀번호(운영)", 값: "hunter2zq" }]],
+    ["label with a dash note", [{ label: "API key - legacy", value: "hunter2zq" }]],
   ]) for (const [mode, x] of modes(v)) { const r = send(x); ok(`label rule review: ${name}/${mode} masked, not blocked`, r.ok && !JSON.stringify(r.input).includes("hunter2zq"), JSON.stringify(r.reason ?? r.input?.inputs[0].result).slice(0, 200)); }
   { const full = JSON.stringify({ meta: { columns: ["user", "password"] }, data: [["alice", "hunter2zq"]] }), a = full.indexOf("hunter2zq"), bad = [];
     for (let cut = a + 4; cut <= full.length; cut++) { const x = full.slice(0, cut), part = x.slice(a, Math.min(cut, a + 9)), r = send(x);
@@ -1065,6 +1073,14 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   { const t0 = performance.now(); send('{"a":' + " ".repeat(11000) + '"x'); send('["x",'.repeat(2000) + " ".repeat(1500));
     ok("truncated JSON: repair is linear (long whitespace tail, many openers) < 200 ms", performance.now() - t0 < 200); }
   { const r = send("[".repeat(6000)); ok("JSON scan over its work budget → 입력 과대, nothing sent (not a silent stop)", r.ok === false && r.reason === "입력 과대" && r.input === null, JSON.stringify(r.reason)); }
+  // a punctuated label is judged by its words, but a path, a sentence's comma or a text rule's bracketed mask is no
+  // separator or aside: these rows stay as they are
+  for (const [name, v] of [
+    ["path /api/auth/token", [{ level: "info", path: "/api/tasks", status: 200 }, { level: "warn", msg: "auth failed", path: "/api/auth/token", status: 401 }]],
+    ["comma in a log message", [{ level: "info", msg: "ok" }, { level: "warn", msg: "api key header missing, falling back to session", status: 401 }]],
+    ["title masked mid-phrase", [{ id: 1, name: "alpha", status: "ok" }, { id: 2, name: "beta", status: "fail", title: "Reset password flow" }]],
+  ]) { const r = redactDeep(v).value, rows = JSON.stringify(r); ok(`label rule: ${name} makes no label (other fields stay)`, rows.includes('"status":200') || rows.includes('"ok"') || rows.includes('"alpha"'), rows);
+    ok(`label rule: ${name} masks at most one field`, (rows.match(/REDACTED/g) ?? []).length <= 1, rows); }
   // safety net (Atlas, Sentinel acp22b N1): a masked name field may have named a secret: its value is masked (masker)
   // and an unmasked one blocks (residual check)
   ok("pair: a masked name field flags its value in the residual check", residualSecrets({ Key: "[REDACTED:secret]", Value: "prod" }).length > 0);
