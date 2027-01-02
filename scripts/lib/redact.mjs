@@ -8,13 +8,16 @@ const digits = (m) => m.replace(/\D/g, "");
 // Sensitive key names, also inside longer names. Shared by the key=value rule, the residual check and object keys.
 const WORDS = String.raw`password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token|credential|비밀번호|패스워드`;
 const KEY = String.raw`[A-Za-z0-9_\-가-힣]*(?:${WORDS})[A-Za-z0-9_\-가-힣]*`; // DB_PASSWORD, "apiKey", DB_비밀번호, -비밀번호
-// key, optional (escaped) closing quote, separator, then a value: a whole quoted string (escaped quotes too) or a bare run.
-const SEP = String.raw`\\*["']?[ \t]*[:=][ \t]*`;
-// A value, tried in order: triple-quoted; quoted and closed by the same quote at the same escape depth (so \" inside
-// "…", or \\\" inside \"…\", does not end it); an unterminated quote (masked to end of line); a bare run.
-const VALUE = String.raw`(?:"""[\s\S]*?"""|'''[\s\S]*?'''|(?<e>\\*)(?<q>["'])[\s\S]*?(?<!\\)\k<e>\k<q>|\\*["'][^\r\n]*|[^\s"',;]+)`;
-// Skip only a value that is exactly one mask; "[REDACTED:github_token] plus more" is still masked whole.
-const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>|\[REDACTED:[a-z_]+\](?=[\s,;}\]]|$))`;
+// Whole operators (:=, ==, ===, =>, =, :), so an operator character is never taken for the value.
+const OP = String.raw`(?::=|={1,3}>?|=>|:)`;
+const SEP = String.raw`\\*["']?[ \t]*${OP}[ \t]*`;
+// A value, tried in order. Anything after a sensitive key is masked at least to the end of its line.
+//   triple-quoted; quoted and closed by the same quote at the same escape depth (\" inside "…" does not end it);
+//   an unterminated quote (to the end of the string);   (YAML block scalars: maskBlockScalars, before the rules)
+//   nothing on this line, so the next line; otherwise the rest of the line.
+const VALUE = String.raw`(?:"""[\s\S]*?"""|'''[\s\S]*?'''|(?<e>\\*)(?<q>["'])[\s\S]*?(?<!\\)\k<e>\k<q>|\\*["'][\s\S]*|\r?\n[ \t]*[^\r\n]+|[^\r\n]+)`;
+// Skip only a value that is exactly one mask: quoted with a matching close, or bare with nothing but a delimiter after it.
+const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>|\[REDACTED:[a-z_]+\][ \t]*(?=[,;}\]]|\r?\n|$))`;
 const NOT_DONE = String.raw`(?!${MASKED})`;
 const SENSITIVE_KEY = new RegExp(WORDS, "i"); // object keys: unanchored (userPassword, tokenValue, 비밀번호_확인)
 const MASK = "[REDACTED:secret]";
@@ -54,11 +57,26 @@ const RESIDUAL = [
   /\bAIza[0-9A-Za-z_-]{10,}/, /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{10,}/, /\b[sr]k_live_/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./,
   /\b(?:agt|own|run|lse)_[A-Za-z0-9]{8,}/, /\bwhsec_[A-Za-z0-9+/=]{8,}/,
   // looser than the masker: after a sensitive key and separator, any quote run, then any non-space that is not exactly a mask
-  new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})${SEP}(?!${MASKED})["'\\]*\S`, "i"),
+  new RegExp(String.raw`(?<![A-Za-z0-9_\-가-힣])(?:${KEY})\\*["']?\s*${OP}\s*(?!${MASKED})["'\\]*\S`, "i"),
 ];
 
+// YAML block scalar under a sensitive key (`password: |`, `>-`, `|+`, `>2` …): mask the indicator line and every
+// following line that is blank or indented deeper than the key. Line-based, because indentation needs counting.
+const BLOCK = new RegExp(String.raw`^([ \t]*)((?:-[ \t]+)?)(?:${KEY})[ \t]*:[ \t]*[|>][+-]?\d*[ \t]*(?:#.*)?\r?$`, "i");
+function maskBlockScalars(text, counts) {
+  const lines = text.split("\n"), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(BLOCK);
+    if (!m) { out.push(lines[i]); continue; }
+    const indent = m[1].length + m[2].length;
+    out.push(m[1] + m[2] + MASK); counts.secret = (counts.secret ?? 0) + 1;
+    while (i + 1 < lines.length && (lines[i + 1].trim() === "" || lines[i + 1].match(/^[ \t]*/)[0].length > indent)) i++;
+  }
+  return out.join("\n");
+}
 export function redactText(s) {
-  let text = String(s); const counts = {};
+  const counts = {};
+  let text = maskBlockScalars(String(s), counts);
   for (const [kind, re, keep] of RULES) {
     text = text.replace(re, (m) => { if (keep && !keep(m)) return m; counts[kind] = (counts[kind] ?? 0) + 1; return `[REDACTED:${kind}]`; });
   }

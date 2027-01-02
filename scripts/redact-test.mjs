@@ -116,6 +116,29 @@ for (const s of [`password = """multi\nline secret value"""`, `secret = '''abc d
 }
 ok("r3-4: residual flags a raw triple-quoted value", residualSecrets(`password = """abc"""`).length > 0);
 
+// Round 4, finding 1: whole operators, and a short first word does not end the value.
+for (const s of ["password := hunter2 horse", "password == hunter2 horse", "secret => hunter2 horse", "api_key === hunter2 horse",
+  "password: my long passphrase here", "token = a b c"]) {
+  const x = r(s); ok(`r4-1: operator/short word: ${s}`, !/hunter2|horse|long passphrase|a b c/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+ok("r4-1: residual flags text after a bare mask on the same line", residualSecrets("password: [REDACTED:secret] horse").length > 0);
+// Round 4, finding 2: value on the next line.
+for (const s of ["password:\n  hunter2horse", "secret =\n\"hunter2 horse\"", "비밀번호:\nqwer1234"]) {
+  const x = r(s); ok(`r4-2: next-line value: ${JSON.stringify(s)}`, !/hunter2|horse|qwer1234/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+ok("r4-2: residual flags a raw next-line value", residualSecrets("password:\n  hunter2").length > 0);
+// Round 4, finding 3: YAML block scalars.
+for (const ind of ["|", ">", "|-", ">-", "|+", ">2"]) {
+  const s = `db:\n  password: ${ind}\n    line one secret\n    line two secret\n  user: kim`;
+  const x = r(s); ok(`r4-3: YAML block scalar ${ind}`, !/line one|line two/.test(x.text) && x.text.includes("user: kim") && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+ok("r4-3: residual flags a raw block scalar", residualSecrets("password: |\n  secret line").length > 0);
+// Round 4, finding 4: unterminated multi-line quote is masked to the end of the string.
+{
+  const s = `password: "line one\nline two\nline three`;
+  const x = r(s); ok("r4-4: unterminated multi-line quote masked to end", !/line one|line two|line three/.test(x.text) && residualSecrets(x.text).length === 0, JSON.stringify(x));
+}
+
 // Finding 2: residual runs on decoded strings, so a newline/tab before the secret cannot hide it.
 const SHORT = { "sk-": "sk-ant-" + alnum(12), gh: "ghp_" + alnum(12), pw: "password=abc", pk: "-----BEGIN " + "PRIVATE KEY-----", whsec: "whsec_" + alnum(10) };
 for (const [k, v] of Object.entries(SHORT)) for (const pre of ["\n", "\t", "\r\n", "x\n"]) {
