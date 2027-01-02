@@ -8,7 +8,7 @@ const B = "(?<![0-9A-Za-z])", E = "(?![0-9A-Za-z])";
 const luhn = (d) => { let s = 0; for (let i = 0; i < d.length; i++) { let n = +d[d.length - 1 - i]; if (i % 2) { n *= 2; if (n > 9) n -= 9; } s += n; } return s % 10 === 0; };
 const digits = (m) => m.replace(/\D/g, "");
 // Sensitive key names, also inside longer names. Shared by the key=value rule, the residual check and object keys.
-const WORDS = String.raw`password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token|credential|account[_-]?key|shared[_-]?access[_-]?(?:key|signature)|authorization|cookie|비밀번호|패스워드`;
+const WORDS = String.raw`password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token|credential|account[_-]?key|shared[_-]?access[_-]?(?:key|signature)|authorization|cookie|비밀번호|패스워드`;
 const KEY = String.raw`[A-Za-z0-9_\-가-힣]*(?:${WORDS})[A-Za-z0-9_\-가-힣]*`; // DB_PASSWORD, "apiKey", DB_비밀번호, -비밀번호
 // Whole operators (:=, ==, ===, =>, =, :), so an operator character is never taken for the value.
 const OP = String.raw`(?::=|={1,3}>?|=>|:)`;
@@ -29,24 +29,15 @@ const NEXT_KEY = String.raw`(?:${QKEY}|[A-Za-z_][A-Za-z0-9_.-]*[ \t]*(?::|=))`; 
 const AFTER = String.raw`(?=[ \t}\]]*(?:\r?\n|$)|[ \t}\]]*,[ \t]*(?:$|${QKEY}|\r?\n[ \t]*(?:[}\]]|${NEXT_KEY})))`;
 const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>${AFTER}|\[REDACTED:[a-z_]+\][ \t]*${AFTER})`;
 const NOT_DONE = String.raw`(?![ \t]*${MASKED})`; // [ \t]* so SEP cannot backtrack a space to dodge it
-// WORDS/KEY only pre-filter; a name counts as sensitive when a sensitive word is a whole word of it, split at _ - . and
-// camelCase (DB_PASSWORD, apiKey, x-api-key, userPassword, AWS_SECRET_ACCESS_KEY, csrftoken), not a part of another word
-// (tokenizer, Secretary). Korean names keep substring matching (비밀번호_확인).
-const WHOLE = new Set(["password", "passwords", "passwd", "pwd", "passphrase", "secret", "secrets", "token", "tokens", "credential",
-  "credentials", "authorization", "cookie", "cookies", "apikey", "apikeys", "accesskey", "accesstoken", "authtoken", "privatekey",
-  "accountkey", "secretkey", "clientsecret", "sharedaccesskey", "sharedaccesssignature"]);
-const SUFFIX = /^[a-z]{2,}(?:token|tokens|secret|secrets|password|passwd)$/; // csrftoken, dbpassword, clientsecret
+// Deny by default: a name is sensitive when it contains any sensitive word (WORDS, after NFKC), except for an explicit
+// list of benign words that only look like one (tokenizer, tokenized, Secretary, secretariat). Those are cut out first,
+// so a sensitive word next to them still counts (tokenizer_secret, tokenizerPassword). Used by the masker AND the residual
+// check, so a new name fails closed in both.
+const SENSITIVE_RE = new RegExp(WORDS, "i");
+const BENIGN = /tokeni[sz](?:e|es|ed|er|ers|ing|ation|ations)(?![a-z])|secretar(?:y|ies|iat|iats)(?![a-z])/g;
 export function sensitiveName(name) {
-  const n = String(name ?? "");
-  if (/비밀번호|패스워드/.test(n)) return true;
-  const w = n.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase()
-    .split(/[^a-z0-9]+/).map((x) => x.replace(/\d+$/, "")).filter(Boolean);
-  for (let i = 0; i < w.length; i++) {
-    if (WHOLE.has(w[i]) || SUFFIX.test(w[i])) return true;
-    if (i + 1 < w.length && WHOLE.has(w[i] + w[i + 1])) return true;
-    if (i + 2 < w.length && WHOLE.has(w[i] + w[i + 1] + w[i + 2])) return true;
-  }
-  return false;
+  const n = String(name ?? "").normalize("NFKC").toLowerCase().replace(BENIGN, " ");
+  return SENSITIVE_RE.test(n);
 }
 const leadName = (m) => (String(m).match(/^[A-Za-z0-9_\-가-힣]+/) ?? [""])[0];
 const SENSITIVE_KEY = { test: (k) => sensitiveName(k) }; // object keys

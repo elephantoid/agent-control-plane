@@ -397,6 +397,17 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     && redactText("tokenizer: bpe, password=hunter2x").text.startsWith("tokenizer: bpe"));
   ok("word-bounded key: object keys", redactDeep({ tokenizer: "bpe", Secretary: "김", userPassword: "x1" }).value.tokenizer === "bpe"
     && redactDeep({ userPassword: "x1" }).value.userPassword === "[REDACTED:secret]");
+  // deny by default: run-together names and names with digits count; only the explicit benign list is exempt
+  for (const k of ["CURLOPT_USERPWD", "dbpwd", "myapikey", "openaiapikey", "awssecretaccesskey", "secretaccesskey", "tokenvalue",
+    "oauth2token", "db2password", "DBpassword", "sessioncookie", "tokenizerPassword", "tokenizer_secret", "masterpassphrase"]) {
+    ok(`deny-by-default: ${k} masked in text`, !redactText(`${k}=hunter2x`).text.includes("hunter2x"), redactText(`${k}=hunter2x`).text);
+    ok(`deny-by-default: ${k} masked as object key`, redactDeep({ [k]: "hunter2x" }).value[k] === "[REDACTED:secret]");
+    ok(`deny-by-default: residual flags raw ${k}`, residualSecrets({ s: `${k}=hunter2x` }).length > 0 && residualSecrets({ [k]: "hunter2x" }).length > 0);
+  }
+  // full-width object keys are normalised in sensitiveName, so the masker and the residual check agree
+  const fwKey = "\uFF50\uFF41\uFF53\uFF53\uFF57\uFF4F\uFF52\uFF44"; // ｐａｓｓｗｏｒｄ
+  ok("NFKC: full-width object key masked", redactDeep({ [fwKey]: "hunter2x" }).value[fwKey] === "[REDACTED:secret]");
+  ok("NFKC: residual flags a raw full-width object key", residualSecrets({ [fwKey]: "hunter2x" }).length > 0);
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
   ok("image: base64 PNG masked, not blocked", send(`이미지 ${png}`).ok && redactText(`data:image/png;base64,${png}`).text === "[REDACTED:image]");
   // NFKC: full-width digits, ＠ and dashes
