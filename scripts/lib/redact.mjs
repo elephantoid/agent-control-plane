@@ -307,6 +307,10 @@ const lineEnd = (t, i) => { const j = t.indexOf("\n", i); return j < 0 ? t.lengt
 const indentOf = (line) => /^[ \t]*/.exec(line)[0].length;
 const keyCol = (t, i) => i - lineStart(t, i); // a "- " before the key on its line counts as indentation
 const bsBefore = (t, j) => { let n = 0; while (j - n > 0 && t[j - n - 1] === "\\") n++; return n; };
+// Is the quote at j a string delimiter at escape depth bs (the backslashes before a delimiter: 0 in JSON, 1 in JSON
+// escaped once, 3 twice)? Escaped backslashes before it add multiples of 2(bs+1): at depth 0 any even run delimits
+// ("a\\" closes), at depth 1 runs of 1, 5, 9 …; a run of 1 at depth 0 or 3 at depth 1 is an escaped quote.
+const delim = (t, j, bs) => bsBefore(t, j) % (2 * (bs + 1)) === bs;
 // one forward pass: for every position the innermost open bracket outside quotes (-1: none), and each open's close
 function structure(t, depth) {
   const encl = new Int32Array(t.length + 1), close = new Map(), stack = [];
@@ -314,8 +318,10 @@ function structure(t, depth) {
   for (let j = 0; j < t.length; j++) {
     encl[j] = stack.length ? stack[stack.length - 1] : -1;
     const c = t[j];
+    if (c === "\n" && q === '"') { q = null; continue; } // a JSON string never holds a raw newline: a stray quote stops here
     if (c === '"' || c === "'") {
-      if (bsBefore(t, j) !== depth) continue;
+      if (!delim(t, j, depth)) continue;
+      if (q === "'" && c === "'" && depth === 0 && t[j + 1] === "'") { encl[j + 1] = encl[j]; j++; continue; } // YAML ''
       if (q === c) { q = null; continue; }
       if (q === null && (c === '"' || /[,:{\[][ \t\r\n]*\\*$/.test(t.slice(Math.max(0, j - 8 - depth), j)))) q = c;
       continue;
@@ -325,7 +331,7 @@ function structure(t, depth) {
     else if ((c === "}" || c === "]") && stack.length) close.set(stack.pop(), j);
   }
   encl[t.length] = stack.length ? stack[stack.length - 1] : -1;
-  return { encl, close };
+  return { encl, close, ambiguous: q !== null }; // a string still open at the end: the quote state is not trustworthy
 }
 function blockSpan(t, at) {
   const col = keyCol(t, at), ls = lineStart(t, at);
@@ -360,15 +366,15 @@ function valueEnd(t, i, flow, col, depth) {
     for (let j = i + bs + 1; j < t.length; j++) {
       if (t[j] !== q) continue;
       if (q === "'" && bs === 0 && t[j + 1] === "'") { j++; continue; } // YAML '' inside '…'
-      if (bsBefore(t, j) === bs) return [i, j + 1];
+      if (delim(t, j, bs)) return [i, j + 1];
     }
     return [i, t.length]; // unterminated: to the end
   }
   if (t[i] === "[" || t[i] === "{") {
     let d = 0, qq = null;
     for (let j = i; j < t.length; j++) { const c = t[j];
-      if (qq) { if (c === qq && bsBefore(t, j) === depth) qq = null; continue; }
-      if ((c === '"' || c === "'") && bsBefore(t, j) === depth) qq = c; else if (c === "[" || c === "{") d++; else if ((c === "]" || c === "}") && --d === 0) return [i, j + 1]; }
+      if (qq) { if (c === qq && delim(t, j, depth)) qq = null; continue; }
+      if ((c === '"' || c === "'") && delim(t, j, depth)) qq = c; else if (c === "[" || c === "{") d++; else if ((c === "]" || c === "}") && --d === 0) return [i, j + 1]; }
     return [i, t.length];
   }
   if (flow) { FLOW_END.lastIndex = i; const m = FLOW_END.exec(t); return [i, m ? m.index : t.length]; }
@@ -388,6 +394,8 @@ function pairValues(t) {
     const depth = m[1].length || m[3].replace(/["']/g, "").length;
     if (!structs.has(depth)) structs.set(depth, structure(t, depth));
     const st = structs.get(depth), open = st.encl[m.index], flow = open >= 0;
+    // fail closed on an uncertain quote state: a string left open, or a name right after { or , outside any bracket
+    if (st.ambiguous || (!flow && /[{,][ \t\r\n]*$/.test(t.slice(Math.max(0, m.index - 40), m.index)))) unbounded = true;
     let a, b;
     if (flow) { a = open; b = st.close.get(open) ?? t.length; if (!st.close.has(open)) unbounded = true; }
     else { let ok; [a, b, ok] = blockSpan(t, m.index); if (!ok) unbounded = true; }

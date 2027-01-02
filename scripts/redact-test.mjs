@@ -822,4 +822,18 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   }
 }
 
+// security review of 14bf6f7: delimiter quotes by escape depth (an escaped backslash before a closing quote), a stray
+// quote before the JSON (reset at a newline; an open string at the end blocks), YAML '' inside a flow mapping
+{
+  for (const t of ['{"name":"api_key","note":"a\\\\","m":{"x":"}"},"value":"hunter2"}', '{\\"name\\":\\"api_key\\",\\"note\\":\\"a\\\\\\\\\\",\\"value\\":\\"hunter2\\"}',
+    'he said "hi\n{"name":"api_key","value":"hunter2"}', "it's a log {\"name\":\"api_key\",\"value\":\"hunter2\"}", "{name: api_key, note: 'it''s }', value: hunter2}"]) {
+    const x = redactText(t).text;
+    ok(`review 14bf6f7: ${JSON.stringify(t)} raw value gone, not blocked`, !x.includes("hunter2") && residualSecrets(x).length === 0, x);
+    ok(`review 14bf6f7: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
+  }
+  for (const t of ['he said "hi {"name":"api_key","value":"hunter2"}', 'a "b" c" {"name":"api_key","meta":{"z":1},"value":"hunter2"}']) {
+    const x = redactText(t).text; ok(`review 14bf6f7: uncertain quote state masks and blocks: ${JSON.stringify(t)}`, !x.includes("hunter2") && residualSecrets(x).length > 0, x);
+  }
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
