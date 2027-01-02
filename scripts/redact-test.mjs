@@ -23,7 +23,7 @@ const POS = [
   ["google_api_key", "AIza" + alnum(35)],
   ["api_key", "sk-ant-api03-" + alnum(40)], ["api_key", "sk-proj-" + alnum(30)], ["api_key", "sk_live_" + alnum(24)],
   ["jwt", `eyJ${alnum(12)}.eyJ${alnum(16)}.${alnum(20)}`],
-  ["token", "agt_" + alnum(40)], ["token", "Authorization: Bearer " + alnum(32)],
+  ["token", "agt_" + alnum(40)], ["token", "Bearer " + alnum(32)], ["auth_header", "Authorization: Bearer " + alnum(32)],
   ["credential_url", "postgres://admin:hunter22@db.internal:5432/app"],
   ["secret", "password=CorrectHorse9"], ["secret", "api_key: \"" + alnum(12) + "\""], ["secret", "비밀번호: qwer1234!"],
 ];
@@ -35,8 +35,10 @@ for (const [kind, s] of POS) {
 const NEG = [
   ["date", "2027-01-02"], ["datetime", "2027-01-02T10:00:00+09:00"], ["dotted date", "2027.01.02"], ["compact date", "20270102"],
   ["version", "v1.2.3"], ["long version", "10.0.19041.1234"], ["semver pre", "2.0.0-rc.1"],
-  ["sha256", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"], ["git sha", "675042b041484c34477590aacba487997fd650f6"],
-  ["uuid", "a5a6d993-d4ac-4515-b333-e96ec5a549fb"], ["task id", "tsk_e4e336c8326cf31ecb5ab93265068903"],
+  ["task id", "tsk_e4e336c8326cf31ecb5ab93265068903"], ["request id", "req_0123456789abcdef0123456789abcdef"],
+  ["short git sha", "675042b"], ["path", "tmp/sentinel-acp21-probes/probe-e2e-b.mjs"], ["camel", "handoffSourceInputsDigestValue"],
+  ["snake", "approval_required_external_effect"], ["git remote", "git@github.com:org/repo.git"], ["order no", "주문 2027-0102-123456"],
+  ["release no", "release 1234-5678-9012"], ["isbn", "ISBN 978-89-1234-567-8"], ["url query short", "https://x.io/a?page=2&q=blind-review"],
   ["count", "503 오류 120건, 지연 350ms"], ["ip", "127.0.0.1:8787"], ["non-luhn 16 digits", "1234 5678 9012 3456"],
   ["city no address", "서울시 강남구 회의에서"], ["token word", "token 만료 시간은 3600초"], ["password word", "password 정책을 검토한다"],
   ["scikit", "sk-learn 을 쓴다"], ["cron", "*/10 * * * *"], ["money", "₩1,234,567"], ["short number pair", "12-34"],
@@ -53,7 +55,13 @@ ok("residual: truncated private key (no END)", residualSecrets(redactDeep({ s: "
 ok("residual: short sk- key below the mask length", residualSecrets(redactDeep({ s: "sk-ant-" + alnum(12) }).value).length > 0);
 ok("short password value: masked now, and residual flags it raw", !redactText("password=abc").text.includes("abc") && residualSecrets({ s: "password=abc" }).length > 0);
 ok("residual: short github token", residualSecrets(redactDeep({ s: "ghp_" + alnum(12) }).value).length > 0);
-ok("residual: negatives stay clean", residualSecrets(NEG.map(([, s]) => s)).length === 0);
+ok("residual: negatives stay clean", residualSecrets(NEG.map(([, s]) => s)).length === 0, JSON.stringify(residualSecrets(NEG.map(([, s]) => s))));
+// Opaque hex ids and UUIDs are masked (never sent raw), so the fail-closed entropy check does not stop every review
+// that mentions a commit; sha256/git sha/uuid are therefore masked, not negatives.
+for (const [kind, s] of [["hex", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"], ["hex", "675042b041484c34477590aacba487997fd650f6"],
+  ["id", "a5a6d993-d4ac-4515-b333-e96ec5a549fb"], ["hex", "lse_0123456789abcdef0123456789abcdef"]]) {
+  const x = redactDeep({ s }); ok(`opaque id masked, residual clean: ${s.slice(0, 12)}`, x.value.s.includes(`[REDACTED:`) && !/[0-9a-f]{24}/.test(x.value.s) && residualSecrets(x.value).length === 0, JSON.stringify(x.value));
+}
 
 // Finding 1: prefixed/suffixed key names, quoted JSON keys, env style, and values stored under sensitive object keys.
 for (const s of ["DB_PASSWORD=CorrectHorse9", "export GITHUB_TOKEN=abcd1234efgh", `{"apiKey": "${alnum(12)}"}`, `"client_secret":"${alnum(10)}"`,
@@ -163,4 +171,101 @@ for (const [k, v] of Object.entries(SHORT)) for (const pre of ["\n", "\t", "\r\n
   }
 }
 
+
+// Sentinel re-check of PR #21 (be4374a), /tmp/sentinel-acp21-probes/probe-c.mjs, ported. Every case goes through the real
+// send path (prepareReview): it must be masked or blocked, never sent as is. Known gaps kept out: personal names, IPv4.
+{
+  const { prepareReview } = await import("./lib/blind-review.mjs");
+  const b64 = (s) => Buffer.from(s).toString("base64");
+  const ghp = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+  const leaks = {
+    "휴대폰 010-1234-5678": "연락처 010-1234-5678",
+    "휴대폰 공백 010 1234 5678": "연락처 010 1234 5678",
+    "휴대폰 붙임 01012345678": "연락처 01012345678",
+    "휴대폰 점 010.1234.5678": "연락처 010.1234.5678",
+    "+82 10-1234-5678": "tel +82 10-1234-5678",
+    "+82-10-1234-5678": "tel +82-10-1234-5678",
+    "+821012345678": "tel +821012345678",
+    "유선 02-123-4567": "대표 02-123-4567",
+    "대표번호 1588-1234": "고객센터 1588-1234",
+    "전각 하이픈 010–1234–5678": "연락처 010–1234–5678",
+    "한글 숫자 사이 공백 0 1 0 - 1234 - 5678": "연락처 010 - 1234 - 5678",
+    "도로명 주소": "주소: 서울특별시 강남구 테헤란로 123, 4층",
+    "도로명 주소(시 생략)": "주소: 강남구 테헤란로 123",
+    "도로명 주소(서울 약칭)": "주소: 서울 강남구 테헤란로 123",
+    "지번 주소": "서울시 마포구 합정동 123-45",
+    "아파트 동호수": "래미안아파트 101동 1203호",
+    "주민번호": "주민 900101-1234567",
+    "주민번호 공백": "주민 900101 1234567",
+    "이메일": "hong.gildong@example.co.kr",
+    "이메일 공백 변형": "hong [at] example.com",
+    "GitHub PAT": `token ${ghp}`,
+    "GitHub PAT 줄바꿈 분할": `${ghp.slice(0, 20)}\n${ghp.slice(20)}`,
+    "AWS key": "AKIA" + "IOSFODNN7EXAMPLE",
+    "AWS secret(40자)": "aws_secret_access_key " + "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY",
+    "AWS secret = 형": "aws_secret_access_key=" + "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY",
+    "JWT": `jwt ${jwt}`,
+    "base64(ghp)": `blob ${b64(ghp)}`,
+    "base64(password=...)": `blob ${b64("password=hunter2hunter2")}`,
+    "URL ?token=": "https://api.example.com/x?token=abcd1234efgh5678ijkl",
+    "URL ?access_token=": "https://api.example.com/x?access_token=abcd1234efgh5678ijkl",
+    "URL ?key=": "https://maps.example.com/api?key=abcd1234efgh5678ijkl",
+    "URL ?sig=": "https://bucket.s3.amazonaws.com/f?X-Amz-Signature=abcd1234efgh5678ijkl9876",
+    "Slack webhook URL": "https://hooks.slack" + ".com/services/T00000000/B00000000/" + "X".repeat(24),
+    "Discord webhook": "https://discord" + ".com/api/webhooks/123456789012345678/" + "abcdefghijklmnopqrstuvwxyzABCDEF",
+    "Anthropic key": "sk-ant-api03-" + "a".repeat(40),
+    "OpenAI key": "sk-proj-" + "b".repeat(40),
+    "Stripe live": "sk_live_" + "c".repeat(24),
+    "Google API": "AIza" + "d".repeat(35),
+    "GitLab PAT": "glpat-" + "e".repeat(20),
+    "npm token": "npm_" + "f".repeat(36),
+    "HuggingFace": "hf_" + "g".repeat(34),
+    "Twilio SID/Auth": "AC" + "0123456789abcdef".repeat(2) + " auth 0123456789abcdef0123456789abcdef",
+    "SendGrid": "SG." + "h".repeat(22) + "." + "i".repeat(43),
+    "Azure conn string": "DefaultEndpointsProtocol=https;AccountName=x;AccountKey=" + "j".repeat(44) + "==;",
+    "Basic auth header": "Authorization: Basic " + b64("admin:hunter2hunter2"),
+    "Cookie session": "Cookie: session=" + "k".repeat(32),
+    "ACP agt_ 토큰": "agt_" + "0a".repeat(32),
+    "ACP own_/run_ 토큰": "own_" + "1b".repeat(16) + " run_" + "2c".repeat(16),
+    "PEM 개인키(END 없음)": "-----BEGIN PRIVATE KEY-----\nMIIEv" + "Q".repeat(60),
+    "PEM RSA 개인키": "-----BEGIN RSA PRIVATE KEY-----\nMIIE" + "R".repeat(60) + "\n-----END RSA PRIVATE KEY-----",
+    "OpenSSH 개인키": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3Bl" + "S".repeat(60) + "\n-----END OPENSSH PRIVATE KEY-----",
+    "JSON 키 \"password\": \"...\"": '{"password": "hunter2hunter2"}',
+    "JSON 키 \"client_secret\"": '{"client_secret": "zzzzzzzzzzzzzzzzzzzz"}',
+    "YAML api_key": "api_key: 'abcd efgh'",
+    "비밀번호 공백포함": "비밀번호: hunter 2 hunter",
+    "카드(Luhn ok)": "카드 4111 1111 1111 1111",
+    "카드(Luhn ok 하이픈)": "카드 4111-1111-1111-1111",
+    "계좌": "계좌 110-123-456789",
+    "여권번호": "여권 M12345678",
+  };
+  for (const [name, s] of Object.entries(leaks)) {
+    const p = prepareReview({ title: "t", brief_origin: "owner", args: { brief: "b" }, rules: "", inputs: [{ step: "x", from: "a", result: s }] });
+    ok(`probe-c: ${name} is masked or blocked`, !p.ok || JSON.stringify(p.input) !== JSON.stringify({ topic: "t", work_order: "b", rules: "", inputs: [{ step: "x", from: "a", result: s }] }), JSON.stringify(p.input ?? p.reason));
+  }
+  // partial leaks in be4374a: the tail of a value with spaces stayed
+  for (const [s, tail] of [["api_key: 'abcd efgh'", "efgh"], ["비밀번호: hunter 2 hunter", "2 hunter"], ['{"password": "hunter2hunter2"}', "hunter2"],
+    ['{"client_secret": "zzzzzzzzzzzzzzzzzzzz"}', "zzzz"], ["own_" + "1b".repeat(16) + " run_" + "2c".repeat(16), "1b1b"]])
+    ok(`probe-c: no tail of ${s.slice(0, 16)}`, !redactText(s).text.includes(tail), redactText(s).text);
+  const over = {
+    "타임스탬프 20270102-1234567": "빌드 20270102-1234567 실패",
+    "주문번호 2027-0102-123456": "주문 2027-0102-123456",
+    "버전/커밋 숫자열": "release 1234-5678-9012",
+    "로그 수치 4111111111111111 (Luhn우연)": "bytes=4111111111111111",
+    "트레이스ID 16자리": "trace 4532015112830366",
+    "날짜+시간 2027-01-02 10:52:30": "2027-01-02 10:52:30 503",
+    "포트/카운트 010 1234 5678 아님": "count 010 1234 5678",
+    "token: 단어": "token: expired 라는 로그",
+    "secret = 설명": "secret = rotation policy",
+    "password 설명문": "password: must be rotated",
+    "주소 같은 일반 문장": "서울시 강남구 일대 접속 503",
+    "이메일 같은 git 주소": "git@github.com:org/repo.git",
+    "ISBN/전화 비슷": "ISBN 978-89-1234-567-8",
+    "한국 도로명(일반 문장)": "강남구 테헤란로 123 지점 장애",
+  };
+  // over-masking reduced (the rest is kept on purpose: X1 fail-closed wins, see docs/acp-mailbox-mac-routine.md)
+  for (const k of ["주문번호 2027-0102-123456", "버전/커밋 숫자열", "이메일 같은 git 주소", "ISBN/전화 비슷", "타임스탬프 20270102-1234567", "날짜+시간 2027-01-02 10:52:30", "주소 같은 일반 문장"])
+    ok(`probe-c over-mask kept as is: ${k}`, redactText(over[k]).text === over[k], redactText(over[k]).text);
+}
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

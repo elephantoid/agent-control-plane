@@ -748,7 +748,7 @@ export class Ledger extends DurableObject<Env> {
       .concat(this.handoffText(taskId))
       // a handoff also carries the proposer's upstream inputs (handoff_source): gate them like any dependency output
       .concat((() => { const hs = this.handoffSource(JSON.parse(this.one<any>("SELECT args_json FROM tasks WHERE id=?", taskId)?.args_json ?? "{}"));
-        return hs ? decodeStrings(hs.inputs) : []; })());
+        return hs ? decodeStrings([hs.brief?.text ?? "", hs.inputs]) : []; })());
   }
   /** A handoff task's title/brief/deliverable were written by an agent: treat them like upstream output. */
   handoffText(taskId: string): string[] {
@@ -761,12 +761,35 @@ export class Ledger extends DurableObject<Env> {
     return this.sql.exec(`SELECT p.step, p.assignee, p.result_json FROM task_deps d JOIN tasks p ON p.id=d.depends_on WHERE d.task_id=? ORDER BY p.rowid`, taskId).toArray()
       .map((x: any) => ({ step: x.step, from: x.assignee, result: x.result_json ? JSON.parse(x.result_json) : null }));
   }
-  /** Handoff only: what the proposer itself read (its own task's dependency outputs, never its result) and the origin
-   *  task's title, so a blind second reviewer gets material and an owner-side topic. null for other tasks. */
+  /** Handoff only: owner-side raw material for a blind second reviewer, never an agent's conclusion. Walks the handoff
+   *  chain back from the proposer task (handoff_from → … → the chain root) and collects
+   *    - brief: the root task's args.brief, only if the root's brief came from the owner, the rule planner or the system
+   *      (never planner_llm or agent_handoff);
+   *    - inputs: dependency outputs of every task in the chain whose producer is a tool (action ≠ agent.work). Results
+   *      of agent.work tasks (every agent in the chain, the proposer included) are left out.
+   *  Plus the origin task's title as an owner-side topic. null for other tasks. Bounded by the chain depth (≤ 2). */
   handoffSource(args: any) {
     if (!args?.handoff_from) return null;
     const from = String(args.handoff_from), origin = String(args.origin_task ?? from);
-    return { task_id: from, inputs: this.depRows(from), origin_task: origin,
+    const inputs: { task_id: string; step: string | null; from: string | null; kind: "tool"; result: unknown }[] = [];
+    const seen = new Set<string>();
+    let brief: { task_id: string; brief_origin: BriefOrigin; text: string } | null = null;
+    let cur: string | null = from;
+    for (let hop = 0; cur && hop < 8 && !seen.has(cur); hop++) {
+      seen.add(cur);
+      for (const x of this.sql.exec(`SELECT p.id, p.step, p.assignee, p.action, p.result_json FROM task_deps d JOIN tasks p ON p.id=d.depends_on
+          WHERE d.task_id=? ORDER BY p.rowid`, cur).toArray() as any[]) {
+        if (x.action === "agent.work" || inputs.some((i) => i.task_id === x.id)) continue;
+        inputs.push({ task_id: x.id, step: x.step ?? null, from: x.assignee ?? null, kind: "tool", result: x.result_json ? JSON.parse(x.result_json) : null });
+      }
+      const ta: any = JSON.parse(this.one<any>("SELECT args_json FROM tasks WHERE id=?", cur)?.args_json ?? "{}");
+      const bo = briefOrigin(ta);
+      if (bo === "agent_handoff") { cur = ta.handoff_from ? String(ta.handoff_from) : null; continue; }
+      if ((bo === "owner" || bo === "planner" || bo === "system") && typeof ta.brief === "string" && ta.brief.trim() !== "")
+        brief = { task_id: cur, brief_origin: bo, text: ta.brief };
+      break;
+    }
+    return { task_id: from, brief, inputs, origin_task: origin,
       origin_title: this.one<any>("SELECT title FROM tasks WHERE id=?", origin)?.title ?? null };
   }
   approvalPayload(taskId: string) {
@@ -930,7 +953,7 @@ export class Ledger extends DurableObject<Env> {
     const tools = [
       { name: "agent_checkin", description: "Check in: records that you are alive and returns how many tasks are ready for you, whether the ledger is paused, and your registered capabilities.", inputSchema: { type: "object", properties: {} }, annotations: { title: "Check in", ...RW, idempotentHint: true } },
       { name: "get_assigned_tasks", description: "List queued tasks assigned to you whose dependencies are done (alias: list_my_tasks).", inputSchema: { type: "object", properties: {} }, annotations: { title: "My tasks", ...RO } },
-      { name: "claim_task", description: "Only when your user or scheduled-task prompt asked you to run the ACP routine: atomically claim your oldest ready task. Returns brief, inputs from earlier steps, rules, any approved_effect, handoff_source (handoff tasks: the proposer's own upstream inputs and the origin title) and a lease.", inputSchema: { type: "object", properties: {} }, annotations: { title: "Claim task", ...RW } },
+      { name: "claim_task", description: "Only when your user or scheduled-task prompt asked you to run the ACP routine: atomically claim your oldest ready task. Returns brief, inputs from earlier steps, rules, any approved_effect, handoff_source (handoff tasks: the chain root's owner/planner brief, tool outputs upstream of the chain, and the origin title; never an agent's result) and a lease.", inputSchema: { type: "object", properties: {} }, annotations: { title: "Claim task", ...RW } },
       { name: "get_task_context", description: "Re-read a task you hold (brief, inputs, rules, approved_effect) without claiming again.", inputSchema: { type: "object", required: leaseReq, properties: lease }, annotations: { title: "Task context", ...RO } },
       { name: "update_task_status", description: "Report that you started working on a claimed task.", inputSchema: { type: "object", required: [...leaseReq, "status"], properties: { ...lease, status: { type: "string", enum: ["started"] } } }, annotations: { title: "Update status", ...RW, idempotentHint: true } },
       { name: "submit_result", description: "Report the outcome of a claimed task.", inputSchema: { type: "object", required: [...leaseReq, "status"],

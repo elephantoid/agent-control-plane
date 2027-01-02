@@ -10,22 +10,30 @@ export function isHandoff(task) {
 }
 const agentId = (s) => String(s ?? "").trim().toLowerCase().replace(/^agent:/, "");
 
-// Whitelist, not blacklist: topic and raw material only, never the proposing agent's conclusion or the first pass.
-// On a handoff the title, brief, deliverable and acceptance are all proposer text (rulesFor, handoffText), so the topic
-// comes only from owner-side text: opts.ownerTopic, else task.handoff_source.origin_title (origin task title, set by the
-// server), else empty. Raw material is task.handoff_source.inputs: what the proposer itself read, never its result.
+// Whitelist, not blacklist: topic and raw material only, never an agent's conclusion or the first pass.
+// On a handoff the title, brief, deliverable and acceptance are all proposer text (rulesFor, handoffText), and every
+// dependency output is an agent's result, so the reviewer gets only what the server put in task.handoff_source:
+//   topic  opts.ownerTopic, else handoff_source.origin_title (origin task title), else empty;
+//   inputs the chain root's owner/planner/system brief (handoff_source.brief) and tool outputs upstream of the chain
+//          (handoff_source.inputs, kind "tool"). task.inputs (the proposer's result) is never used on a handoff.
+// Other tasks keep their own title, brief and dependency outputs (the owner's work order and upstream material).
+const TRUSTED_BRIEF = new Set(["owner", "planner", "system"]);
 export function reviewerInput(task, opts = {}) {
   const args = task?.args ?? {};
-  const handoff = isHandoff(task);
-  const proposer = handoff ? agentId(args.handoff_by) : null;
+  const row = (x) => ({ step: x?.step ?? null, from: x?.from ?? null, result: x?.result ?? null });
+  if (!isHandoff(task)) return {
+    topic: String(task?.title ?? ""), work_order: String(args.brief ?? ""), rules: String(task?.rules ?? ""),
+    inputs: (Array.isArray(task?.inputs) ? task.inputs : []).map(row),
+  };
+  const hs = task?.handoff_source ?? {};
+  const brief = hs.brief && TRUSTED_BRIEF.has(String(hs.brief.brief_origin)) && typeof hs.brief.text === "string" && hs.brief.text.trim() !== ""
+    ? [{ step: "brief", from: String(hs.brief.brief_origin), result: hs.brief.text }] : [];
   return {
-    topic: handoff ? String(opts.ownerTopic ?? task?.handoff_source?.origin_title ?? "") : String(task?.title ?? ""),
-    work_order: handoff ? null : String(args.brief ?? ""),
+    topic: String(opts.ownerTopic ?? hs.origin_title ?? ""),
+    work_order: null,
     rules: String(task?.rules ?? ""),
-    inputs: [...(handoff && Array.isArray(task?.handoff_source?.inputs) ? task.handoff_source.inputs : []), ...(Array.isArray(task?.inputs) ? task.inputs : [])]
-      // Fail closed: a handoff with no known proposer passes no inputs at all.
-      .filter((x) => !handoff || (proposer !== "" && agentId(x?.from) !== proposer))
-      .map((x) => ({ step: x?.step ?? null, from: x?.from ?? null, result: x?.result ?? null })),
+    // kind is re-checked here: anything not marked as a tool output is dropped (fail closed)
+    inputs: [...brief, ...(Array.isArray(hs.inputs) ? hs.inputs : []).filter((x) => x?.kind === "tool").map(row)],
   };
 }
 
@@ -38,23 +46,35 @@ export function reviewVerdict(res) {
   return { ok: true, reason: null };
 }
 
-// Quote check for the union merge: a quote counts only if it is non-blank and appears verbatim (whitespace-collapsed)
-// in some string of the material. Findings without such a quote are dropped.
+// Quote check for the union merge. Both passes are checked against the same allow-list text: the reviewer input's
+// work order and input results (what the reviewer saw), never the claim, the topic or the rules. A quote counts only if
+//   - with masks removed it still has at least MIN_QUOTE characters of its own,
+//   - it is not (part of) the rules text or the topic,
+//   - it appears verbatim, whitespace-collapsed and masked, in one allow-list string.
+export const MIN_QUOTE = 12;
 const squash = (s) => String(s).replace(/\s+/g, " ").trim();
+const MASK_RX = /\[REDACTED(?::[a-z_]+)?\]/g;
 function strings(v, out = []) {
-  if (typeof v === "string") out.push(squash(v));
+  if (typeof v === "string") out.push(squash(redactText(v).text));
   else if (Array.isArray(v)) v.forEach((x) => strings(x, out));
   else if (v && typeof v === "object") Object.values(v).forEach((x) => strings(x, out));
   return out;
 }
-// Both sides are compared masked: the reviewer only ever saw masked text, and a first-pass quote of an email or key
-// matches the masked material once masked itself.
-export function quoteFound(quote, material) {
-  const q = typeof quote === "string" ? squash(redactText(quote).text) : "";
-  return q !== "" && strings(material).some((s) => squash(redactText(s).text).includes(q));
+export function allowList(input) {
+  return strings([input?.work_order ?? "", (Array.isArray(input?.inputs) ? input.inputs : []).map((x) => x?.result ?? null)]).filter(Boolean);
 }
-export function keepQuoted(findings, material) {
-  return (Array.isArray(findings) ? findings : []).filter((f) => quoteFound(f?.quote, material));
+export function quoteFound(quote, input) {
+  if (typeof quote !== "string") return false;
+  const q = squash(redactText(quote).text);
+  if (squash(q.replace(MASK_RX, " ")).length < MIN_QUOTE) return false;
+  const outside = [squash(redactText(String(input?.rules ?? "")).text), squash(redactText(String(input?.topic ?? "")).text)];
+  if (outside.some((s) => s !== "" && s.includes(q))) return false;
+  return allowList(input).some((s) => s.includes(q));
+}
+export function keepQuoted(findings, input) {
+  const all = Array.isArray(findings) ? findings : [];
+  const kept = all.filter((f) => quoteFound(f?.quote, input));
+  return { kept, dropped: all.length - kept.length };
 }
 
 // Step 4b end to end, before anything is sent: whitelist → "원자료 없음" check → mask → residual-secret check.

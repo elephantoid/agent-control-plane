@@ -167,16 +167,26 @@ if (mode === "hybrid" && LOOPBACK) {
     await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: c.id, kind: "cancel" } });
   }
   const CAN = "CANARY-PROPOSAL-7f3";
-  const W = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "OWNER-TOPIC-7f3 접속 로그 분석", action: "agent.work", args: { brief: "지난주 접속 로그 분석", risk: "read_only" }, assignee: "sentinel" } })).j.task;
+  const W = (await call("POST", "/api/v1/tasks", { tok: O, body: { title: "OWNER-TOPIC-7f3 접속 로그 분석", action: "agent.work", args: { brief: "OWNER-BRIEF-RAW-7f3 지난주 접속 로그: 503 x120", risk: "read_only" }, assignee: "sentinel" } })).j.task;
   const w = (await tool(SN, "claim_task")).v.task;
   ok("non-handoff claim: handoff_source null", w?.id === W.id && w.handoff_source === null);
   await tool(SN, "update_task_status", { ...L(w), status: "started" });
   const h1 = (await tool(SN, "propose_task_handoff", { ...L(w), capability: "data", title: `${CAN} 원인은 캐시 만료, 롤백 추천`, purpose: `${CAN} 결론 검증`, done_when: `${CAN}` })).v;
-  await tool(SN, "submit_result", { ...L(w), status: "succeeded", text: "RAW-W-7f3 원자료: 503 x120 (sentinel 이 읽고 정리)" });
+  // an external-effect handoff waits for the owner: its approval payload (and so the digest) binds the owner brief too
+  const hx = (await tool(SN, "propose_task_handoff", { ...L(w), capability: "data", title: "결제 submit 요청", purpose: "결제를 submit 한다", done_when: "결제 완료" })).v;
+  const hxv = (await call("GET", `/api/v1/tasks?id=${hx?.task_id}`, { tok: O })).j?.task?.approval_view;
+  ok("approval payload of a handoff binds handoff_source.brief (digest covers it)", hx?.reason === "approval_required:external_effect"
+    && String(hxv?.payload ?? "").includes("OWNER-BRIEF-RAW-7f3") && /^[0-9a-f]{64}$/.test(hxv?.inputs_digest ?? ""), JSON.stringify(hx));
+  if (hx?.task_id) await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: hx.task_id, kind: "cancel" } });
+  await tool(SN, "submit_result", { ...L(w), status: "succeeded", text: "LEAK-RESULT-7f3 결론: 캐시 만료 (sentinel 의 결과)" });
   const c1 = (await tool(NW, "claim_task")).v?.task;
   ok("depth-1 handoff: handoff_source names the proposer task and origin title", c1?.id === h1?.task_id && c1.handoff_source?.task_id === W.id
     && c1.handoff_source.origin_title === "OWNER-TOPIC-7f3 접속 로그 분석", JSON.stringify(c1?.handoff_source));
-  ok("depth-1 handoff: proposer task had no deps → empty source inputs", Array.isArray(c1?.handoff_source?.inputs) && c1.handoff_source.inputs.length === 0);
+  ok("depth-1 handoff: source carries the proposer task's owner brief (X2)", c1?.handoff_source?.brief?.brief_origin === "owner"
+    && c1.handoff_source.brief.task_id === W.id && c1.handoff_source.brief.text === "OWNER-BRIEF-RAW-7f3 지난주 접속 로그: 503 x120", JSON.stringify(c1?.handoff_source));
+  ok("depth-1 handoff: proposer task had no tool deps → no source inputs", Array.isArray(c1?.handoff_source?.inputs) && c1.handoff_source.inputs.length === 0);
+  { const { prepareReview } = await import("./lib/blind-review.mjs"); const p1 = prepareReview(c1);
+    ok("depth-1 handoff (probe-e2e-b): the reviewer runs on the owner brief", p1.ok === true && JSON.stringify(p1.input).includes("OWNER-BRIEF-RAW-7f3"), JSON.stringify(p1.reason)); }
   ok("depth-1 handoff: no proposer text in handoff_source", !JSON.stringify(c1?.handoff_source ?? {}).includes(CAN));
   await tool(NW, "update_task_status", { ...L(c1), status: "started" });
   const h2 = (await tool(NW, "propose_task_handoff", { ...L(c1), capability: "data", title: `${CAN} 2차 제안`, purpose: `${CAN} 추천` })).v;
@@ -184,14 +194,15 @@ if (mode === "hybrid" && LOOPBACK) {
   if (h2?.assignee !== "sentinel") await call("POST", "/api/v1/decisions", { tok: O, body: { task_id: h2?.task_id, kind: "assign", assignee: "sentinel" } });
   const c2 = (await tool(SN, "claim_task")).v?.task;
   const hs = c2?.handoff_source;
-  ok("depth-2 handoff: source = the proposer task's own upstream inputs", c2?.id === h2?.task_id && hs?.task_id === c1?.id
-    && hs.inputs.length === 1 && hs.inputs[0].from === "sentinel" && JSON.stringify(hs.inputs).includes("RAW-W-7f3"), JSON.stringify(hs));
+  ok("depth-2 handoff: source walks the chain back to the owner brief", c2?.id === h2?.task_id && hs?.task_id === c1?.id
+    && hs.brief?.task_id === W.id && hs.brief?.brief_origin === "owner" && hs.brief.text.includes("OWNER-BRIEF-RAW-7f3"), JSON.stringify(hs));
+  ok("depth-2 handoff: no agent result anywhere in the chain is in handoff_source (LEAK-RESULT, CANARY)", hs?.inputs?.length === 0
+    && !JSON.stringify(hs ?? {}).includes("LEAK-RESULT") && !JSON.stringify(hs ?? {}).includes(CAN), JSON.stringify(hs));
   ok("depth-2 handoff: origin title stays owner-side", hs?.origin_title === "OWNER-TOPIC-7f3 접속 로그 분석");
-  ok("depth-2 handoff CANARY: proposer result/title/brief absent from handoff_source", !JSON.stringify(hs ?? {}).includes(CAN));
   ok("depth-2 handoff: proposer result still arrives in task.inputs (client drops it)", JSON.stringify(c2?.inputs ?? []).includes(CAN));
   const ri = reviewerInput(c2);
-  ok("reviewerInput on a real handoff claim: raw source kept, no CANARY", JSON.stringify(ri).includes("RAW-W-7f3") && !JSON.stringify(ri).includes(CAN)
-    && ri.topic === "OWNER-TOPIC-7f3 접속 로그 분석", JSON.stringify(ri));
+  ok("reviewerInput on a real depth-2 claim (probe-e2e-b): owner brief kept, no LEAK-RESULT, no CANARY", JSON.stringify(ri).includes("OWNER-BRIEF-RAW-7f3")
+    && !JSON.stringify(ri).includes("LEAK-RESULT") && !JSON.stringify(ri).includes(CAN) && ri.topic === "OWNER-TOPIC-7f3 접속 로그 분석", JSON.stringify(ri));
   ok("get_task_context carries the same handoff_source", JSON.stringify((await tool(SN, "get_task_context", L(c2))).v?.task?.handoff_source) === JSON.stringify(hs));
   await tool(SN, "submit_result", { ...L(c2), status: "succeeded", text: "OK" });
 
