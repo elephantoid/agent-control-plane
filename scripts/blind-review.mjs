@@ -107,7 +107,15 @@ if (cmd === "inbox") {
 
 if (["prepare", "review", "finish"].includes(cmd)) {
   if (!TASK_ID.test(String(id ?? ""))) out({ ok: false, reason: "실패", detail: "task_id argument required" });
-  if (!inboxOk()) out({ ok: false, reason: "inbox 권한", detail: "run `inbox` first: the inbox must be a 0700 directory owned by you" });
+  if (!inboxOk()) {
+    // the claim holds the lease_token: do not leave it in a folder others can read. Only our own regular file, never a link.
+    let removed = false;
+    if (cmd === "prepare") try {
+      const p = file("claim", id), st = lstatSync(p);
+      if (st.isFile() && (process.getuid?.() ?? st.uid) === st.uid) { unlinkSync(p); removed = true; }
+    } catch {}
+    out({ ok: false, reason: "inbox 권한", detail: "run `inbox` first: the inbox must be a 0700 directory owned by you", claim_removed: removed });
+  }
   if (!lock()) out({ ok: false, reason: "실패", detail: "inbox lock busy" });
 }
 

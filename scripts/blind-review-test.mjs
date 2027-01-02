@@ -151,7 +151,18 @@ process.stdout.write(JSON.stringify(process.env.STUB_OUT ? JSON.parse(process.en
   fs.mkdirSync(inbox, { recursive: true, mode: 0o755 }); fs.chmodSync(inbox, 0o755);
   fs.writeFileSync(`${inbox}/claim-${T}.json`, JSON.stringify({ task: withSource }));
   const p0 = cli(["prepare", T]);
-  ok("4-b: prepare stops when the inbox is not 0700, claim untouched", p0.ok === false && p0.reason === "inbox 권한" && fs.existsSync(`${inbox}/claim-${T}.json`), JSON.stringify(p0));
+  ok("4-b: prepare stops when the inbox is not 0700", p0.ok === false && p0.reason === "inbox 권한", JSON.stringify(p0));
+  ok("4-b: the stopped prepare removes its own claim (no lease_token left in a 0755 folder)", !fs.existsSync(`${inbox}/claim-${T}.json`) && p0.claim_removed === true);
+  // another task's claim and a symlinked claim are left alone; review/finish never delete claims
+  fs.writeFileSync(`${inbox}/claim-other.json`, "{}"); fs.writeFileSync(`${home}/target.json`, "KEEP");
+  fs.symlinkSync(`${home}/target.json`, `${inbox}/claim-${T}.json`);
+  const p0b = cli(["prepare", T]);
+  ok("4-b: a symlinked claim is not followed or removed, other tasks' claims stay", p0b.reason === "inbox 권한" && p0b.claim_removed === false
+    && fs.lstatSync(`${inbox}/claim-${T}.json`).isSymbolicLink() && fs.readFileSync(`${home}/target.json`, "utf8") === "KEEP" && fs.existsSync(`${inbox}/claim-other.json`));
+  fs.unlinkSync(`${inbox}/claim-${T}.json`); fs.unlinkSync(`${inbox}/claim-other.json`);
+  fs.writeFileSync(`${inbox}/claim-${T}.json`, "{}");
+  ok("4-b: review and finish stop on the 0755 inbox without touching the claim", cli(["review", T, home]).reason === "inbox 권한"
+    && cli(["finish", T]).reason === "inbox 권한" && fs.existsSync(`${inbox}/claim-${T}.json`));
   ok("4-b: inbox command tightens the inbox to 0700", cli(["inbox"]).ok === true && (fs.statSync(inbox).mode & 0o777) === 0o700);
   fs.unlinkSync(`${inbox}/claim-${T}.json`);
   ok("CLI: prepare without a task_id is refused", cli(["prepare"]).ok === false && cli(["finish"]).ok === false);

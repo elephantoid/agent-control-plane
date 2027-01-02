@@ -7,8 +7,12 @@
 const B = "(?<![0-9A-Za-z])", E = "(?![0-9A-Za-z])";
 const luhn = (d) => { let s = 0; for (let i = 0; i < d.length; i++) { let n = +d[d.length - 1 - i]; if (i % 2) { n *= 2; if (n > 9) n -= 9; } s += n; } return s % 10 === 0; };
 const digits = (m) => m.replace(/\D/g, "");
-// Sensitive key names, also inside longer names. Shared by the key=value rule, the residual check and object keys.
-const WORDS = String.raw`password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token|credential|account[_-]?key|shared[_-]?access[_-]?(?:key|signature)|authorization|cookie|비밀번호|패스워드`;
+// Sensitive key names. LONG words count wherever they appear in a name (DB_PASSWORD, csrftoken, DB 비번); SHORT words
+// only as a whole segment of it (pin, auth, pass, otp: not pinned, author, passport, compass). WORDS is the pre-filter
+// for the key=value rules; sensitiveName() decides. Separator variants (pass_word, "api key", p@ssword) are listed.
+const LONG = String.raw`password|pass[ _.\-]word|p@ss(?:word)?|passwd|passwort|mot[ _.\-]?de[ _.\-]?passe|pwd|passphrase|passcode|secret|api[ _.\-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|priv[_-]?key|ssh[_-]?key|token|credential|account[_-]?key|shared[_-]?access[_-]?(?:key|signature)|authorization|cookie|session[_-]?id|connection[_-]?string|csrf|xsrf|jwt|bearer|hmac|pincode|비밀번호|패스워드|암호|비번|토큰|인증키|인증번호`;
+const SHORT = ["pw", "pass", "auth", "pin", "otp", "sid", "sig", "signature", "salt", "dsn", "cred", "creds", "session"];
+const WORDS = `${LONG}|${SHORT.join("|")}`;
 const KEY = String.raw`[A-Za-z0-9_\-가-힣]*(?:${WORDS})[A-Za-z0-9_\-가-힣]*`; // DB_PASSWORD, "apiKey", DB_비밀번호, -비밀번호
 // Whole operators (:=, ==, ===, =>, =, :), so an operator character is never taken for the value.
 const OP = String.raw`(?::=|={1,3}>?|=>|:)`;
@@ -29,17 +33,35 @@ const NEXT_KEY = String.raw`(?:${QKEY}|[A-Za-z_][A-Za-z0-9_.-]*[ \t]*(?::|=))`; 
 const AFTER = String.raw`(?=[ \t}\]]*(?:\r?\n|$)|[ \t}\]]*,[ \t]*(?:$|${QKEY}|\r?\n[ \t]*(?:[}\]]|${NEXT_KEY})))`;
 const MASKED = String.raw`(?:(?<e2>\\*)(?<q2>["'])\[REDACTED:[a-z_]+\]\k<e2>\k<q2>${AFTER}|\[REDACTED:[a-z_]+\][ \t]*${AFTER})`;
 const NOT_DONE = String.raw`(?![ \t]*${MASKED})`; // [ \t]* so SEP cannot backtrack a space to dodge it
-// Deny by default: a name is sensitive when it contains any sensitive word (WORDS, after NFKC), except for an explicit
-// list of benign words that only look like one (tokenizer, tokenized, Secretary, secretariat). Those are cut out first,
-// so a sensitive word next to them still counts (tokenizer_secret, tokenizerPassword). Used by the masker AND the residual
-// check, so a new name fails closed in both.
-const SENSITIVE_RE = new RegExp(WORDS, "i");
-const BENIGN = /tokeni[sz](?:e|es|ed|er|ers|ing|ation|ations)(?![a-z])|secretar(?:y|ies|iat|iats)(?![a-z])/g;
+// NFKC, then Cyrillic/Greek lookalikes inside a word that also has Latin letters become Latin (раssword → password).
+// Only mixed-script words change, so Korean, Russian or Greek text is left as it is.
+const CONFUSABLE = { "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "і": "i", "ѕ": "s", "ј": "j", "ԁ": "d", "һ": "h",
+  "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X", "Ѕ": "S", "І": "I",
+  "α": "a", "ο": "o", "ρ": "p", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "τ": "t", "Α": "A", "Β": "B", "Ε": "E", "Ο": "O", "Ρ": "P", "Τ": "T" };
+const CONF_RE = new RegExp(`[${Object.keys(CONFUSABLE).join("")}]`, "g");
+export const normalize = (x) => String(x ?? "").normalize("NFKC").replace(/[\p{L}\p{N}_@.-]+/gu,
+  (w) => /[A-Za-z]/.test(w) && /[\u0370-\u03ff\u0400-\u04ff\u0500-\u052f]/.test(w) ? w.replace(CONF_RE, (c) => CONFUSABLE[c]) : w);
+// A name is sensitive when a LONG word is in it or a SHORT word is one of its segments (split at _ - . space and
+// camelCase, after NFKC), unless it only describes a secret: a descriptor as the last segment (password_changed_at,
+// token_count, secretRef, pin_code_length, credentialType), has_/is_ first (has_password), a plural tokens as an LLM count
+// (max_tokens, prompt_tokens, tokens_per_sec), or an explicit benign word (tokenizer, Secretary, passwordless, 암호화). This is a
+// word list with benign exceptions, not deny-all: a name with none of the words passes. Used by the masker AND the
+// residual check, so both agree.
+const LONG_RE = new RegExp(LONG, "i"), SHORT_SET = new Set(SHORT);
+const BENIGN = /tokeni[sz](?:e|es|ed|er|ers|ing|ation|ations)(?![a-z])|secretar(?:y|ies|iat|iats)(?![a-z])|passwordless|암호화/g;
+const META_LAST = /^(?:counts?|at|on|policy|policies|length|len|min|max|type|types|kind|name|names|ref|refs|consent|banner|valid|validity|version|per|sec|secs|ms|ttl|expiry|expires|expired|enabled|required|url|uri|endpoint|method|mode|provider|scheme|hint|format|strength|rule|rules|label|path|file|status|changed|updated|created|rotated|set|present|configured)$/;
+const TOKEN_COUNT = /^(?:max|min|prompt|completion|total|input|output|cached|reasoning|num|used|remaining|context|generated)$/;
+const META_FIRST = /^(?:has|is|use|uses|enable|enabled|require|requires|allow|show|num|no)$/;
 export function sensitiveName(name) {
-  const n = String(name ?? "").normalize("NFKC").toLowerCase().replace(BENIGN, " ");
-  return SENSITIVE_RE.test(n);
+  const seg = normalize(name).replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase().split(/[^a-z0-9가-힣@]+/).filter(Boolean);
+  if (seg.length > 1 && (META_LAST.test(seg[seg.length - 1].replace(/\d+$/, "")) || META_FIRST.test(seg[0]))) return false;
+  // "tokens" as an LLM count (max_tokens, prompt_tokens, tokens_per_sec), not a list of tokens (refresh_tokens stays)
+  const body = seg.filter((x, i) => !(x === "tokens" && (TOKEN_COUNT.test(seg[i - 1] ?? "") || seg[i + 1] === "per"))).join("_").replace(BENIGN, " ");
+  return LONG_RE.test(body) || seg.some((x) => SHORT_SET.has(x.replace(/\d+$/, "")));
 }
-const leadName = (m) => (String(m).match(/^[A-Za-z0-9_\-가-힣]+/) ?? [""])[0];
+// the key part of a key=value match: everything before the operator
+const leadName = (m) => String(m).match(/^[^:=\n"'\\]*/)[0].trimEnd();
 const SENSITIVE_KEY = { test: (k) => sensitiveName(k) }; // object keys
 const MASK = "[REDACTED:secret]";
 const isEmpty = (y) => y == null || y === "" || typeof y === "boolean"
@@ -51,7 +73,7 @@ const D = String.raw`(?:[ \t]*[-.‐‑‒–—―−－][ \t]*|[ \t]+)`;
 // "Naver"/"receiver" do not exempt). A bank/account word within 20 characters before always wins over the exemption.
 const BANK = String.raw`(?:계좌|은행|입금|예금|송금|account|bank|acct|iban)`;
 const NOT_ACCOUNT = String.raw`(?:(?<=${BANK}[^\n]{0,20})|(?<!(?<![A-Za-z가-힣])(?:release|version|build|order|tracking|isbn|issn|주문|버전|빌드|송장|운송장)[ \t:#=no.]{0,4}))`;
-export // IP (owner decision 2027-01-02): public IPv4/IPv6 are masked; private and reserved ranges stay (log analysis needs them).
+// IP (owner decision 2027-01-02): public IPv4/IPv6 are masked; private and reserved ranges stay (log analysis needs them).
 const V4_KEEP = [[10 << 24, 8], [172 << 24 | 16 << 16, 12], [192 << 24 | 168 << 16, 16], [127 << 24, 8], [169 << 24 | 254 << 16, 16],
   [100 << 24 | 64 << 16, 10], [0, 8], [224 << 24, 3], // 0/8 and 224/3 (multicast, 240/4 reserved, netmasks 255.x)
   [192 << 24 | 2 << 8, 24], [198 << 24 | 51 << 16 | 100 << 8, 24], [203 << 24 | 113 << 8, 24]]; // documentation ranges
@@ -85,6 +107,7 @@ const keepV6 = (m) => {
   const g = v6Groups(m); if (!g) return false;
   if (g.every((x) => x === 0) || (g.slice(0, 7).every((x) => x === 0) && g[7] === 1)) return false; // :: and ::1
   if ((g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80) return false; // fc00::/7, fe80::/10
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return false; // 2001:db8::/32 documentation range, like the IPv4 ones
   if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return v4Public(`${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`);
   return true;
 };
@@ -93,13 +116,15 @@ const keepV6 = (m) => {
 const TITLE = "과장|부장|차장|대리|사원|주임|선임|책임|수석|팀장|실장|본부장|부사장|사장|회장|이사|상무|전무|대표|원장|소장|국장|센터장|파트장|그룹장|교수|박사|선생|변호사|기자|매니저|연구원|씨|님";
 const PARTICLE = "(?:들)?(?:께서|께|에게|한테|이랑|랑|이나|으로|로|은|는|이|가|을|를|의|도|만|과|와|에|이다|입니다|이에요|예요|요)?";
 const AFTER_TITLE = String.raw`(?:님)?${PARTICLE}(?![가-힣])`;
-const SURNAME = "남궁|황보|제갈|선우|독고|사공|서문|[김이박최정강조윤장임한오서신권황안송류유전홍고문양손배백허남심노하곽성차주우구민진나지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용예봉경봉사부]";
+const SURNAME2 = "남궁|황보|제갈|선우|독고|사공|서문";
+const SURNAME1 = "[김이박최정강조윤장임한오서신권황안송류유전홍고문양손배백허남심노하곽성차주우구민진나지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용예봉경봉사부]";
+const SURNAME = `${SURNAME2}|${SURNAME1}`;
 // words that precede 님/씨 or a title but are not names
-const NOT_NAME = new RegExp(String.raw`^(?:정말|진짜|이번|이제|이미|조금|우리|모두|정도|전혀|원래|주로|가장|계속|지금|오늘|다시|그냥|아주|매우|전부|이건|이게|이런|소위|일부|역시|사실|당시|신규|기존|전임|후임|현직|전직|담당|해당|관련|신임|수석|책임|선임|부|차|대|)$|(?:고객|회원|사용자|이용자|관리자|운영자|담당자|개발자|작성자|신청자|판매자|구매자|주문자|참가자|참석자|보호자|시청자|구독자|청취자|방문자|독자|작가|기사|선생|부모|사모|하나|주인|선배|후배|동기|멘토|강사|어머|아버|할머|할아버|장모|장인|고모|이모|삼촌|형수|아드|여러|아저|아가|마음|호박|수박|${TITLE})$`);
+const NOT_NAME = new RegExp(String.raw`^(?:정말|진짜|이번|이제|이미|조금|우리|모두|정도|전혀|원래|주로|가장|계속|지금|오늘|다시|그냥|아주|매우|전부|이건|이게|이런|소위|일부|역시|사실|당시|신규|기존|전임|후임|현직|전직|담당|해당|관련|신임|수석|책임|선임|부|차|대|)$|(?:고객|회원|사용자|이용자|관리자|운영자|담당자|개발자|작성자|신청자|판매자|구매자|주문자|참가자|참석자|보호자|시청자|구독자|청취자|방문자|독자|작가|기사|선생|부모|사모|하나|주인|선배|후배|동기|멘토|강사|어머|아버|할머|할아버|장모|장인|고모|이모|삼촌|형수|아드|여러|아저|아가|마음|호박|수박|부처|하느|공주|왕자|도련|임금|스승|조상|신령|사부|팀|부|과|처|청|본부|센터|그룹|파트|연구원|사업부|위원회|${TITLE})$`);
 const EN_NOT_NAME = /^(?:Who|Strange|Seuss|Oz|No|Pepper|Evil|Bean|Freeze|Octopus|Jekyll|Hyde|Frankenstein)$/;
 const keepName = (m) => !NOT_NAME.test(m);
 const ROLE_NOT_NAME = /^(?:연락처|이메일|전화번|변경됨|미지정|미배정|확인중|부재중|전원이|정보는|정보가|정보를|목록에|이름은|이름이|성명은|주소록)$/;
-const RULES = [
+export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
   ["webhook_url", /https?:\/\/(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|(?:[a-z]+\.)?discord(?:app)?\.com\/api\/webhooks\/|[a-z0-9-]+\.webhook\.office\.com\/)[^\s"'<>`]*/gi],
   ["auth_header", /(?<![A-Za-z0-9-])(?:proxy-)?authorization\\*["']?[ \t]*:(?![ \t]*["'\\]*\[REDACTED:[a-z_]+\]["'\\]*[ \t]*[}\],]*[ \t]*(?:\r?\n|$))[ \t]*[^\r\n]+/gi],
@@ -154,8 +179,11 @@ const RULES = [
   ["address", /\b\d{1,5}\s+(?:[A-Z][a-z]+\s)+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr)\b\.?/g],
   // names with a title: full name + title (김민수 과장, 홍길동 씨, 김민수님), given name + 님/씨 (민수님, 민수 씨),
   // role word + name (담당자 이영희), Mr./Ms./Dr. + name
-  ["name", new RegExp(String.raw`(?<![가-힣])(?:${SURNAME})[가-힣]{1,2}(?=[ \t]*(?:${TITLE})${AFTER_TITLE})`, "g"), keepName],
-  ["name", new RegExp(String.raw`(?<![가-힣])[가-힣]{2,3}(?=[ \t]?(?:님|씨)${PARTICLE}(?![가-힣]))`, "g"), keepName],
+  // a full name before a title is surname + 2 syllables (a compound surname + 1-2): 인사 팀장, 기획 실장 are 2-syllable nouns
+  ["name", new RegExp(String.raw`(?<![가-힣])(?:(?:${SURNAME2})[가-힣]{1,2}|(?:${SURNAME1})[가-힣]{2})(?=[ \t]*(?:${TITLE})${AFTER_TITLE})`, "g"), keepName],
+  // a given name with 님 or a spaced 씨 (민수님, 민수 씨); 씨 attached only to a full name (홍길동씨, not 고추씨, 포도씨)
+  ["name", new RegExp(String.raw`(?<![가-힣])[가-힣]{2,3}(?=(?:님|[ \t]씨)${PARTICLE}(?![가-힣]))`, "g"), keepName],
+  ["name", new RegExp(String.raw`(?<![가-힣])(?:(?:${SURNAME2})[가-힣]{1,2}|(?:${SURNAME1})[가-힣]{2})(?=씨${PARTICLE}(?![가-힣]))`, "g"), keepName],
   ["name", new RegExp(String.raw`(?<=(?:담당자|담당|작성자|요청자|신청자|수신인|수신자|발신인|발신자|보낸\s?사람|받는\s?사람|성명|이름)[ \t]*[:：]?[ \t]*)(?:${SURNAME})[가-힣]{2}(?=${PARTICLE}(?![가-힣]))`, "g"),
     (m) => keepName(m) && !ROLE_NOT_NAME.test(m) && !/[는을를의과와에]$/.test(m)], // full names only (3 syllables);
     // 담당자 변경, 작성자 정보를 (noun + particle) are not names
@@ -281,8 +309,8 @@ function maskBracketValues(text, counts) {
 }
 export function redactText(s) {
   const counts = {};
-  // NFKC first: full-width digits and ＠, compatibility dashes and spaces become the ASCII forms the rules know.
-  let text = maskBracketValues(maskBlockScalars(String(s).normalize("NFKC"), counts), counts);
+  // normalize first: NFKC (full-width digits and ＠, compatibility dashes and spaces become ASCII) and mixed-script lookalikes.
+  let text = maskBracketValues(maskBlockScalars(normalize(s), counts), counts);
   for (const [kind, re, keep] of RULES) {
     if (!keep) { text = text.replace(re, () => { counts[kind] = (counts[kind] ?? 0) + 1; return `[REDACTED:${kind}]`; }); continue; }
     // a skipped match must not swallow what follows it (tokenizer: x, password=y): resume one character later
@@ -315,7 +343,7 @@ export function redactDeep(v) {
 // boundaries), plus any unmasked value under a sensitive key name.
 export function residualSecrets(v) {
   const found = new Set();
-  const test = (s0) => { const s = String(s0).normalize("NFKC");
+  const test = (s0) => { const s = normalize(s0);
     for (const re of RESIDUAL) if (re.test(s)) found.add(String(re));
     if (keyResidual(s)) found.add("sensitive_key_value");
     for (const h of entropyHits(s)) found.add(h); };

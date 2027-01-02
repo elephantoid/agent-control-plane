@@ -445,7 +445,7 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     ["8.8.8.8:53", "[REDACTED:ip]:53"], ["host 211.234.10.20 down", "host [REDACTED:ip] down"], ["1.1.1.1", "[REDACTED:ip]"],
     ["http://8.8.8.8/x", "http://[REDACTED:ip]/x"], ["from 203.0.114.5,", "from [REDACTED:ip],"], ["172.32.0.1", "[REDACTED:ip]"],
     ["100.128.0.1", "[REDACTED:ip]"], ["2001:4860:4860::8888", "[REDACTED:ip]"], ["[2606:4700::1111]:443", "[[REDACTED:ip]]:443"],
-    ["2001:0db8:85a3:0000:0000:8a2e:0370:7334", "[REDACTED:ip]"], ["::ffff:8.8.8.8", "[REDACTED:ip]"], ["ip=8.8.4.4", "ip=[REDACTED:ip]"],
+    ["2404:6800:4004:081a:0000:0000:0000:200e", "[REDACTED:ip]"], ["::ffff:8.8.8.8", "[REDACTED:ip]"], ["ip=8.8.4.4", "ip=[REDACTED:ip]"],
   ];
   for (const [s, want] of IP_POS) { const x = redactText(s); ok(`ip masked: ${s}`, x.text === want && (x.counts.ip ?? 0) >= 1, JSON.stringify(x)); }
   ok("ip: each address counted", redactText("8.8.8.8 → 1.1.1.1, 2606:4700::1111").counts.ip === 3);
@@ -453,7 +453,7 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     "100.127.255.1", "::1", "[::1]:8787", "fe80::1%en0", "fd12:3456::1", "fc00::1", "::ffff:10.0.0.1", "0.0.0.0:8080", "255.255.255.0",
     "224.0.0.251", "v1.2.3.4", "version 1.2.3.4", "version 10.0.0.1", "ver. 8.8.8.8", "버전 1.2.3.4", "release 2.0.1.3", "build=4.5.6.7",
     "Chrome/131.0.6778.86", "agent/1.2.3.4", "pkg@1.2.3.4", "1.2.3.4.5", "999.1.1.1", "12:34:56", "std::io::Result",
-    "aa:bb:cc:dd:ee:ff", "a::before", "2026-01-02T12:34:56Z"];
+    "aa:bb:cc:dd:ee:ff", "a::before", "2026-01-02T12:34:56Z", "2001:db8::1", "[2001:0db8:85a3::8a2e:370:7334]:443"];
   for (const s of IP_NEG) { const x = redactText(s); ok(`ip kept: ${s}`, x.text === s, JSON.stringify(x)); }
   // send path: masked, still sent (no fail-closed block), counted in redactions
   const p = prepareReview({ title: "t", brief_origin: "owner", args: { brief: "b" }, rules: "",
@@ -463,6 +463,52 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
     JSON.stringify(p));
   // the fail-closed residual check is unchanged: names and IPs alone never block
   ok("residual: names and IPs do not block", residualSecrets({ s: "김민수 과장 8.8.8.8" }).length === 0);
+}
+
+// Sentinel re-check 4 (3c7ca95), probe-k ported: 88 key spellings with a low-entropy value, so only the key rule can
+// catch it. Each must be masked as an object key, as `key: value` text and as JSON text, and flagged raw by the residual check.
+{
+  const V = "hunter2hunter2";
+  const K88 = ["password","Password","PASSWORD","passwd","pwd","db_pwd","dbpwd","passphrase","pass_word","pass-word","pass word","p@ssword","pw","pass","Passwort","mot_de_passe",
+    "secret","client_secret","clientSecret","SECRET_KEY","secretKey","api_key","apiKey","API-KEY","x-api-key","api.key","api key","apikey","ApiKey","access_token","AccessToken","accessToken",
+    "access.token","refresh_token","refreshToken","id_token","auth_token","authToken","auth","bearer","jwt","session","session_id","sessionid","sid","csrf","xsrf_token","otp","pin","pincode",
+    "signature","sig","hmac","salt","private_key","privateKey","private-key","privkey","priv_key","ssh_key","credential","credentials","creds","connection_string","connectionString","dsn",
+    "cookie","Set-Cookie","authorization","Authorization","proxy-authorization","x-auth-token","x-amz-security-token","aws_secret_access_key","account_key","AccountKey","sas_token",
+    "비밀번호","패스워드","암호","인증키","토큰","비번","\uFF50\uFF41\uFF53\uFF53\uFF57\uFF4F\uFF52\uFF44","\u0440\u0430ssword","tokenizer_secret","secretary_password","tokenizerPassword"];
+  ok("probe-k: 88 keys", K88.length === 88);
+  for (const k of K88) {
+    const deep = redactDeep({ [k]: V }).value[k] !== V, text = !redactText(`${k}: ${V}`).text.includes(V), json = !redactText(`{"${k}": "${V}"}`).text.includes(V);
+    ok(`probe-k: ${k} masked (object, text, JSON) and flagged raw`, deep && text && json && residualSecrets({ [k]: V }).length > 0, JSON.stringify({ deep, text, json }));
+  }
+  // the task's own list, and Korean sentences
+  for (const s of ["DB 비번: hunter2", "서버 암호: hunter2", "토큰: hunter2", "인증키 = hunter2", "인증번호: 123456", "비밀번호는: hunter2", "api key: hunter2",
+    "PIN: 1234", "otp=123456", "auth: hunter2", "pass: hunter2", "jwt: hunter2", "bearer: hunter2", "session_id=hunter2", "csrf: hunter2",
+    "privkey: hunter2", "ssh_key: hunter2", "connection_string=hunter2", "DSN: hunter2", "pw=hunter2", "pinCode: 1234"]) {
+    const x = redactText(s); ok(`key: ${s} masked`, !/hunter2|1234/.test(x.text) && (x.counts.secret ?? 0) >= 1, JSON.stringify(x));
+  }
+  // short keys are whole segments only: common words that contain them stay
+  for (const s of ["pinned: true", "author: kim", "authority: registry", "passport: required", "compass: north", "spin: 3", "opinion: fine",
+    "bypass: false", "passenger: 2", "salty: no", "signal: SIGTERM", "design: v2", "sidebar: open", "otpauth_enabled: true", "authored_by: kim",
+    "session_count: 12", "sessions: 3", "pin_code_length: 6", "signature_valid: true", "암호화: AES-256", "토큰 수: 1234"]) {
+    const x = redactText(s); ok(`key kept: ${s}`, x.text === s, JSON.stringify(x));
+  }
+  // benign names that only describe a secret (Sentinel 3-a): object keys and text both kept
+  for (const k of ["token_count","max_tokens","prompt_tokens","completion_tokens","total_tokens","tokens_per_sec","password_changed_at","password_policy",
+    "passwordless","secret_name","secretRef","secretName","tokenType","token_type","cookie_consent","cookieBanner","has_password","password_min_length",
+    "credentialType","is_secret","auth_method","token_expires_at","api_key_rotated"]) {
+    ok(`benign key kept: ${k}`, redactDeep({ [k]: "42" }).value[k] === "42" && redactText(`${k}: 42`).text === `${k}: 42` && residualSecrets({ [k]: "hunter2" }).length === 0);
+  }
+  ok("benign: a descriptor does not hide a sensitive word before a real value name", redactDeep({ password_hash: V }).value.password_hash !== V
+    && redactDeep({ refresh_tokens_value: V }).value.refresh_tokens_value !== V && redactDeep({ refresh_tokens: V }).value.refresh_tokens !== V);
+  ok("lookalikes: only mixed-script words are folded", redactText("пароль рос сор").text === "пароль рос сор");
+  // names: spaced titles need a 3-syllable full name; honorific nouns are not names (Sentinel 2b)
+  for (const s of ["국가 대표 선발", "한국 대표로", "기술 이사 회의", "인사 팀장 면담", "전략 실장 보고", "기획 실장", "사업 본부장", "소속 기자", "고추씨를 심었다",
+    "포도씨 기름", "부처님 오신 날", "하느님", "공주님", "왕자님", "정보 이사", "장비 대표 모델", "신입 사원", "연구 책임 연구원", "지원 대리 수령", "조사 연구원",
+    "주문 이사 날짜", "강의 교수님", "인사팀 팀장", "기획부 부장", "이번 달 인사 팀장 면담 후 기획 실장이 요청한"]) {
+    const x = redactText(s); ok(`name kept: ${s}`, x.text === s, JSON.stringify(x));
+  }
+  for (const [s, want] of [["홍길동씨", "[REDACTED:name]씨"], ["김민수과장", "[REDACTED:name]과장"], ["남궁민 팀장", "[REDACTED:name] 팀장"], ["이영희 실장이", "[REDACTED:name] 실장이"]])
+    ok(`name masked: ${s}`, redactText(s).text === want, redactText(s).text);
 }
 
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
