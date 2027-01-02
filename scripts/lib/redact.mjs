@@ -272,7 +272,8 @@ const proseKeep = (m, text, at) => {
 };
 // <name …>value</name> with a secret-like name and a value that is not one of plainAssigned's state words
 // (tag name bounded, judged by sensitiveName in xmlSecret, so a long run of letters after "<" is not rescanned per start)
-const XML_BODY = String.raw`((?:<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|[^<])*)`;
+// each alternative stops at its own terminator, so a run of comments cannot be split two ways (no backtracking blow-up)
+const XML_BODY = String.raw`((?:<!\[CDATA\[(?:(?!\]\]>)[\s\S])*\]\]>|<!--(?:(?!-->)[\s\S])*-->|[^<])*)`;
 const XML_EL = new RegExp(String.raw`<([A-Za-z_][\w.:-]{0,80})(?=[\s>])(?:\s[^<>]*)?>${XML_BODY}<\/\1\s*>`, "g");
 const xmlText = (body) => body.replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
 const xmlSecret = (m) => { const x = new RegExp(`^${XML_EL.source}$`).exec(m);
@@ -286,20 +287,81 @@ const xmlResidual = (t) => { for (const x of t.matchAll(XML_OPEN)) {
   if (v !== "" && !assignOk(v)) return true; } return false; };
 // a name/value pair object (Kubernetes env, AWS tags, form fields): {name: "DB_PASSWORD", value: "x"} masks value
 const PAIR_NAME = ["name", "key", "Name", "Key"], PAIR_VALUE = ["value", "Value"];
-// the same pair in text (JSON, escaped JSON, YAML list item), either order: mask the value
-const PQ = String.raw`\\*["']?`, PV = String.raw`(?:\[REDACTED:[a-z_]+\]|\\*"(?:[^"\\\n]|\\.)*?\\*"|'[^'\n]*'|[^\s,}\]]+)`;
-// within one object or one YAML list item: a "- " on the next line starts a new item, so it never joins a pair
-const PSEP = String.raw`[ \t]*,?[ \t]*(?:\r?\n[ \t]*)?`;
-const PAIR_NV = new RegExp(String.raw`(${PQ}(?:name|key|Name|Key)${PQ}[ \t]*:[ \t]*${PQ}([A-Za-z0-9_.\-]{1,120})${PQ}${PSEP}${PQ}(?:value|Value)${PQ}[ \t]*:[ \t]*)(${PV})`, "g");
-const PAIR_VN = new RegExp(String.raw`(${PQ}(?:value|Value)${PQ}[ \t]*:[ \t]*)(${PV})(${PSEP}${PQ}(?:name|key|Name|Key)${PQ}[ \t]*:[ \t]*${PQ}([A-Za-z0-9_.\-]{1,120})${PQ})`, "g");
-const pvOpen = (v) => { const u = v.replace(/^\\*["']|\\*["']$/g, "").trim(); return u !== "" && u !== MASK && !/^\[REDACTED:[a-z_]+\]$/.test(u) && !assignOk(u); };
-function maskPairs(text, counts) {
-  const hit = () => { counts.secret = (counts.secret ?? 0) + 1; return MASK; };
-  return text.replace(PAIR_NV, (all, pre, n, v) => sensitiveName(n) && pvOpen(v) ? pre + hit() : all)
-    .replace(PAIR_VN, (all, pre, v, post, n) => sensitiveName(n) && pvOpen(v) ? pre + hit() + post : all);
+// The same pair in text (JSON, escaped JSON, YAML/flow, fields in any order and with other fields between): a hand
+// scanner, bounded per match. A name field ("name"/"key") whose value is a secret name marks its own object or list
+// item: from the nearest "{" or "- " item start before it to the nearest "}" or next "- " item after it (at most
+// PAIR_SPAN characters each way). Every "value" field in that span is masked whole: a quoted value to its matching
+// close quote at the same escape depth (YAML '' is a quote inside), a bracketed value to its balanced close, a YAML
+// block scalar (| >) through its more-indented lines, anything else to the end of the line (in a flow object, to , or }).
+// The residual check uses the same finder but accepts only a value that is exactly a mask or a state word, so a layout
+// the masker mishandles blocks the send.
+const PAIR_SPAN = 600;
+const NAME_FIELD = /(?<![A-Za-z0-9_])\\*["']?(?:name|key|Name|Key)\\*["']?[ \t]*[:=][ \t]*\\*["']?([^"'\\\r\n,{}\[\]]{1,200})/g;
+const VALUE_FIELD = /(?<![A-Za-z0-9_])\\*["']?(?:value|Value)\\*["']?[ \t]*[:=][ \t]*/g;
+function pairSpan(t, at, end) {
+  let a = Math.max(0, at - PAIR_SPAN), b = Math.min(t.length, end + PAIR_SPAN);
+  const head = t.slice(a, at), brace = head.lastIndexOf("{");
+  let item = -1; for (const x of head.matchAll(/(?:^|\n)[ \t]*-[ \t]/g)) item = x.index; // the last list item that starts before it
+  if (Math.max(brace, item) >= 0) a += Math.max(brace, item);
+  const tail = t.slice(end, b), m = /}|\n[ \t]*-[ \t]/.exec(tail);
+  if (m) b = end + m.index;
+  return [a, b, brace >= 0 && brace >= item];
 }
-const pairResidual = (t) => [...t.matchAll(PAIR_NV)].some((x) => sensitiveName(x[2]) && pvOpen(x[3]))
-  || [...t.matchAll(PAIR_VN)].some((x) => sensitiveName(x[4]) && pvOpen(x[2]));
+// end of a value starting at i (after the operator and spaces); flow = inside { }
+function valueEnd(t, i, flow) {
+  const bs = /^\\*/.exec(t.slice(i))[0].length, q = t[i + bs];
+  if (q === '"' || q === "'") {
+    for (let j = i + bs + 1; j < t.length; j++) {
+      if (t[j] !== q) continue;
+      if (q === "'" && bs === 0 && t[j + 1] === "'") { j++; continue; } // YAML '' inside '…'
+      let k = j, n = 0; while (k > 0 && t[k - 1] === "\\") { k--; n++; }
+      if (n === bs) return j + 1;
+    }
+    return t.length; // unterminated: to the end
+  }
+  if (t[i] === "[" || t[i] === "{") {
+    let d = 0, qq = null;
+    for (let j = i; j < t.length; j++) { const c = t[j];
+      if (qq) { if (c === "\\") j++; else if (c === qq) qq = null; continue; }
+      if (c === '"' || c === "'") qq = c; else if (c === "[" || c === "{") d++; else if ((c === "]" || c === "}") && --d === 0) return j + 1; }
+    return t.length;
+  }
+  const eol = t.indexOf("\n", i) < 0 ? t.length : t.indexOf("\n", i);
+  if (/^[|>][+-]?[0-9]?[ \t]*(?:#.*)?$/.test(t.slice(i, eol))) { // block scalar: the following more-indented lines
+    const ls = t.lastIndexOf("\n", i) + 1, ind = /^[ \t]*/.exec(t.slice(ls))[0].length;
+    let j = eol;
+    while (j < t.length) { const nx = t.indexOf("\n", j + 1), line = t.slice(j + 1, nx < 0 ? t.length : nx);
+      if (line.trim() !== "" && /^[ \t]*/.exec(line)[0].length <= ind) break; j = nx < 0 ? t.length : nx; }
+    return j;
+  }
+  if (flow) { const m = /[,}\]\r\n]/.exec(t.slice(i)); return m ? i + m.index : t.length; }
+  return eol;
+}
+function pairValues(t) { // [start, end] of every value field of every sensitive-named pair
+  const out = [];
+  for (const m of t.matchAll(NAME_FIELD)) {
+    if (!sensitiveName(m[1].trim())) continue;
+    const [a, b, flow] = pairSpan(t, m.index, m.index + m[0].length);
+    VALUE_FIELD.lastIndex = a;
+    for (let v; (v = VALUE_FIELD.exec(t)) && v.index < b; ) { const s = v.index + v[0].length; out.push([s, valueEnd(t, s, flow)]); }
+  }
+  return out;
+}
+const PAIR_OK = new RegExp(String.raw`^(?:\\*["']?\[REDACTED:[a-z_]+\]\\*["']?|\\*""\\*|''|)[ \t]*$`);
+const pairValueOk = (raw) => { const v = raw.trim(); return PAIR_OK.test(v) || assignOk(v) || assignOk(v.replace(/^\\*["']|\\*["']$/g, "")); };
+function maskPairs(text, counts) {
+  const spans = pairValues(text).filter(([s, e]) => !pairValueOk(text.slice(s, e))).sort((x, y) => x[0] - y[0]);
+  let out = "", last = 0;
+  for (const [s, e] of spans) { if (s < last) continue; out += text.slice(last, s) + MASK; last = e; counts.secret = (counts.secret ?? 0) + 1; }
+  return out + text.slice(last);
+}
+// residual: after the masker, a pair value must be exactly a mask or a state word, up to the end of its line or the
+// next structural character; anything else (text after a mask, a value the masker did not reach) blocks
+const PAIR_AFTER = /^[ \t]*(?:[,}\]][ \t,}\]]*(?:\\*["']?[A-Za-z_][\w-]*\\*["']?[ \t]*[:=].*)?)?\r?$/;
+const pairResidual = (t) => pairValues(t).some(([s, e]) => {
+  const eol = t.indexOf("\n", e) < 0 ? t.length : t.indexOf("\n", e);
+  return !pairValueOk(t.slice(s, e)) || (e < eol && !PAIR_AFTER.test(t.slice(e, eol)));
+});
 const pairSecret = (o) => PAIR_NAME.some((n) => typeof o[n] === "string" && sensitiveName(o[n]));
 export const RULES = [
   ["private_key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],

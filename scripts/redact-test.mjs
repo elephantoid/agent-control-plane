@@ -766,4 +766,26 @@ ok("JSON: quoted next key still ends the value", redactText('{"password": ["a"],
   }
 }
 
+// security review of cbefdc6: pair values are masked whole (escape depth, YAML '' and block scalars, line ends, other
+// fields between name and value, any name characters); the residual check accepts only an exact mask or state word
+{
+  for (const [t, v] of [['{"name":"DB_PASSWORD","value":"ab\\"cd hunter2"}', "hunter2"], ['{\\"name\\":\\"DB_PASSWORD\\",\\"value\\":\\"ab\\\\\\"cd hunter2\\"}', "hunter2"],
+    ["- name: DB_PASSWORD\n  value: hunter2 extra words", "extra"], ["- name: DB_PASSWORD\n  value: |\n    hunter2\n    line2\n- name: X\n  value: y", "hunter2"],
+    ["- name: DB_PASSWORD\n  value: 'it''s hunter2'", "hunter2"], ['{"name":"DB_PASSWORD","type":"x","value":"hunter2"}', "hunter2"],
+    ['{"name":"app/db:password","value":"hunter2"}', "hunter2"], ["{name: DB_PASSWORD, value: hunter2 x, other: 1}", "hunter2"],
+    ['{"value":"hunter2","type":"x","name":"api_key"}', "hunter2"]]) {
+    const x = redactText(t).text;
+    ok(`review cbefdc6: ${JSON.stringify(t)} raw value gone, not blocked`, !x.includes(v) && residualSecrets(x).length === 0, x);
+    ok(`review cbefdc6: raw ${JSON.stringify(t)} blocks`, residualSecrets(t).length > 0);
+  }
+  for (const t of ["- name: DB_PASSWORD\n  value: [REDACTED:secret] hunter2", '{"name":"DB_PASSWORD","value":"[REDACTED:secret]" hunter2}', "- name: DB_PASSWORD\n  value: |\n    hunter2"]) {
+    ok(`review cbefdc6: residual blocks ${JSON.stringify(t)}`, residualSecrets(t).length > 0);
+  }
+  const k8sText = "env:\n- name: DB_HOST\n  value: 10.0.5.2\n- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: orders-db\n      key: password\n";
+  ok("review cbefdc6: a nested key: password never reaches the previous item's value", redactText(k8sText).text.includes("value: 10.0.5.2"), redactText(k8sText).text);
+  ok("review cbefdc6: block scalar keeps the next item", redactText("- name: DB_PASSWORD\n  value: |\n    hunter2\n- name: LOG\n  value: debug").text.endsWith("- name: LOG\n  value: debug"));
+  const t0 = Date.now(); redactText("<password>" + "<!--a-->".repeat(5000) + "x<"); residualSecrets("<password>" + "<!--a-->".repeat(5000) + "x<");
+  ok("review cbefdc6: XML comment runs stay linear", Date.now() - t0 < 500, Date.now() - t0);
+}
+
 console.log(`# ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
